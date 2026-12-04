@@ -531,7 +531,9 @@ data "aws_iam_policy_document" "task_cost_explorer" {
     resources = ["arn:aws:iam::*:role/qontinui-spend-*"]
 
     # Never a role in THIS account (the hosting bill is the pinned tenant's,
-    # read through the task role itself) — enforced here as well as in code.
+    # read through the task role itself). This condition only withholds THIS
+    # Allow; a same-account trust policy naming the task role would still be
+    # enough on its own, so DenySameAccountSpendRoles below is what enforces it.
     condition {
       test     = "StringNotEquals"
       variable = "aws:ResourceAccount"
@@ -544,6 +546,18 @@ data "aws_iam_policy_document" "task_cost_explorer" {
       variable = "sts:ExternalId"
       values   = ["false"]
     }
+  }
+
+  # An explicit Deny wins over any same-account trust policy, which an Allow
+  # condition cannot: a qontinui-spend-* role in THIS account is never assumable
+  # by the web task, whatever its trust policy says.
+  statement {
+    sid    = "DenySameAccountSpendRoles"
+    effect = "Deny"
+    actions = [
+      "sts:AssumeRole",
+    ]
+    resources = ["arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/qontinui-spend-*"]
   }
 }
 

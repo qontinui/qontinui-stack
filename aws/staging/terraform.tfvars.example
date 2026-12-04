@@ -42,4 +42,5 @@ coord_image_uri = "<aws-account-id>.dkr.ecr.us-east-1.amazonaws.com/qontinui-coo
 
 # The tenant that owns this AWS account's bill — the only tenant the web
 # backend's AWS Cost Explorer task-role arm serves. Required, no default.
-spend_aws_task_role_tenant_id = "c231d9da-0ca8-4fe4-bd81-0e3d6c20339a"
+# Use YOUR tenant's id: a copied value shows this account's bill to that tenant.
+spend_aws_task_role_tenant_id = "00000000-0000-0000-0000-000000000000"
