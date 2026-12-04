@@ -343,13 +343,15 @@ resource "aws_cloudwatch_metric_alarm" "coord_worker_panic" {
 # Why 5 GB and not 10: storage autoscaling (the postgres module's
 # max_allocated_storage) grows the disk once free space is <=10% of allocated
 # storage for >=5 min — ~20 GiB at the 200 GiB allocated on 2026-11-19 — so free space dipping to
-# ~10% of allocated is the ROUTINE autoscale trigger, and a 10 GB alarm would page on every
-# normal growth step. Below 5 GB for 3 x 5 min means autoscaling did NOT rescue
+# ~10% of allocated is the ROUTINE autoscale trigger. A threshold at or near that
+# trigger would page on every normal growth step; 5 GB sits well below it (a
+# quarter of the trigger at 200 GiB), so it pages only when the trigger fired and
+# nothing followed. Below 5 GB for 3 x 5 min means autoscaling did NOT rescue
 # it: the ceiling was reached, or growth outran the wait before the next storage
 # modification (6 h, or until storage optimization finishes, whichever is
 # longer). An RDS that runs out of storage enters the `storage-full` status and
 # becomes unavailable, taking coord down. The gap widens as allocation grows
-# (10% of 150 GiB is 15 GiB), which only makes the page rarer.
+# (10% of 300 GiB is 30 GiB), which only makes the page rarer.
 #
 # treat_missing_data = "missing": an RDS that stops reporting at all is a
 # down-database case, and paging on missing data here would be noise. Other
