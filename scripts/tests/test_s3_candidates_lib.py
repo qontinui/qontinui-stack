@@ -104,6 +104,43 @@ class DecideTests(unittest.TestCase):
         self.assertEqual(lib.main(args), 0)
         self.assertEqual(json.loads(out.read_text())["pick"], "alpha")
 
+    def test_a_subset_run_neither_picks_nor_falsifies(self) -> None:
+        # --candidate alpha with alpha failing must not read as "nobody passes"
+        # (beta was never run), and a passing alpha must not be "the pick".
+        pins = self.dir / "pins.toml"
+        pins.write_text('[[candidate]]\nname = "alpha"\nversion = "1"\ngovernance = "forkable"\n'
+                        '[[candidate]]\nname = "beta"\nversion = "2"\ngovernance = "forkable"\n')
+        out = self.dir / "decision.json"
+        args = ["decide", "--pins", str(pins), "--results-dir", str(self.dir), "--out", str(out), "--ran", "alpha"]
+        self._controls()
+        self._write("alpha", _candidate("alpha", 30.0, failing=("presign",)))
+        self.assertEqual(lib.main(args), lib.DECIDE_PARTIAL_EXIT)
+        result = json.loads(out.read_text())
+        self.assertTrue(result["partial"])
+        self.assertFalse(result["premise_falsified"])
+        self.assertEqual(result["ran"], ["alpha"])
+        self._write("alpha", _candidate("alpha", 30.0))
+        self.assertEqual(lib.main(args), lib.DECIDE_PARTIAL_EXIT)
+        result = json.loads(out.read_text())
+        self.assertEqual(result["ranking"], ["alpha"])
+        self.assertIsNone(result["pick"])
+        # The full set is a real decision again.
+        self._write("beta", _candidate("beta", 50.0))
+        self.assertEqual(lib.main(args[:-2]), 0)
+        self.assertEqual(json.loads(out.read_text())["pick"], "alpha")
+
+    def test_a_start_failure_is_surfaced_not_unknown(self) -> None:
+        self._controls()
+        rec = _candidate("alpha", 30.0)
+        rec.update({"idle": None, "conformance": None, "start_failure": {"verdict": "FAIL"}})
+        self._write("alpha", rec)
+        row = next(r for r in lib.decide(PINS, self.dir)["candidates"] if r["name"] == "alpha")
+        self.assertTrue(row["start_failure"])
+        self.assertEqual(row["licence_screen"], "PASS")
+        sh = (_MODULE_PATH.parent / "s3-candidates.sh").read_text()
+        start = sh.index('write_fail "${OUT_DIR}/${name}.start.json"')
+        self.assertIn('assemble_record "$name"', sh[start:start + 200])
+
 
 class CooldownTests(unittest.TestCase):
     def test_cooldown(self) -> None:

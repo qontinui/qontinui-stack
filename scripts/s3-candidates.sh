@@ -37,10 +37,11 @@
 #   scripts/s3-candidates.sh --out-dir DIR [--work-dir DIR] [--bin-cache DIR]
 #                            [--candidate NAME]... [--idle-secs N] [--skip-clients]
 #
-# Exit: 0 a pick was made; 4 no candidate passes all seven (premise falsified,
-#       D8 — halt); 2 usage / preflight; 3 a pin failed verification (sha256
-#       mismatch or cooldown); 5 a download failed (network, not a mismatch);
-#       1 the controls were void, or a step of the run itself failed.
+# Exit: 0 a pick was made; 4 no candidate is eligible (premise falsified,
+#       D8 — halt); 6 a --candidate subset ran (ranked, nothing picked);
+#       2 usage / preflight; 3 a pin failed verification (sha256 mismatch or
+#       cooldown); 5 a download failed (network, not a mismatch); 1 the
+#       controls were void, or a step of the run itself failed.
 
 set -euo pipefail
 
@@ -59,7 +60,7 @@ IDLE_SECS=30
 SKIP_CLIENTS=0
 CANDIDATES=()
 
-usage() { sed -n '2,43p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,44p' "$0" | sed 's/^# \{0,1\}//'; }
 need_value() { [ $# -ge 2 ] && [ -n "$2" ] || { echo "s3-candidates: $1 needs a value" >&2; usage >&2; exit 2; }; }
 
 while [ $# -gt 0 ]; do
@@ -76,6 +77,7 @@ while [ $# -gt 0 ]; do
 done
 
 [ -n "$OUT_DIR" ] || { echo "s3-candidates: --out-dir is required" >&2; exit 2; }
+case "$IDLE_SECS" in ''|*[!0-9]*) echo "s3-candidates: --idle-secs must be a whole number of seconds" >&2; exit 2 ;; esac
 for tool in curl sha256sum tar python3 uv openssl; do
     command -v "$tool" >/dev/null 2>&1 || { echo "s3-candidates: $tool is required" >&2; exit 2; }
 done
@@ -526,7 +528,8 @@ run_candidate() {
         log "$name failed to start; see $d/server.log and $d/setup.log"
         write_fail "${OUT_DIR}/${name}.start.json" "start or setup failed" "$d"
         [ -n "$CAND_PID" ] && stop_pid "$CAND_PID"
-        return 0
+        assemble_record "$name"
+        return
     fi
     log "$name up at $ENDPOINT (pid $CAND_PID); idling ${IDLE_SECS}s before the RSS read"
     sleep "$IDLE_SECS"
@@ -551,7 +554,14 @@ run_candidate() {
         write_unknown "${OUT_DIR}/${name}.client-sccache.json" "--skip-clients"
     fi
     stop_pid "$CAND_PID"
-    # One record per candidate, assembled from the parts (decide reads it).
+    assemble_record "$name"
+}
+
+# One record per candidate, assembled from the parts (decide reads it). Every
+# path out of run_candidate that records a result calls it, a start failure
+# included, so decision.json never shows a measured candidate as UNKNOWN.
+assemble_record() {
+    local name="$1"
     python3 -I - "$OUT_DIR" "$name" <<'PY' || { log "$name: could not assemble its record"; return 1; }
 import json, sys
 from pathlib import Path
@@ -629,4 +639,5 @@ for name in "${CANDIDATES[@]}"; do
     esac
 done
 
-lib decide --pins "$PINS" --results-dir "$OUT_DIR" --out "${OUT_DIR}/decision.json"
+lib decide --pins "$PINS" --results-dir "$OUT_DIR" --out "${OUT_DIR}/decision.json" \
+    --ran "$(IFS=,; printf '%s' "${CANDIDATES[*]}")"
