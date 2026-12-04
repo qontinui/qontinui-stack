@@ -92,13 +92,22 @@ python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' \
 mkdir -p "$OUT_DIR"
 OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 if [ -z "$WORK_DIR" ]; then WORK_DIR="$(mktemp -d -t s3-candidates.XXXXXX)"; fi
-mkdir -p "$WORK_DIR"; WORK_DIR="$(cd "$WORK_DIR" && pwd)"
+mkdir -p "$WORK_DIR"; chmod 700 "$WORK_DIR"; WORK_DIR="$(cd "$WORK_DIR" && pwd)"
 echo "s3-candidates: work dir ${WORK_DIR} (holds this run's throwaway credentials and logs; delete it after the run)" >&2
 BIN_CACHE="${BIN_CACHE:-${WORK_DIR}/bin-cache}"
 mkdir -p "$BIN_CACHE"
 
 lib() { python3 -I "$LIB" "$@"; }
 uvpy() { uv run --quiet --no-project --with "boto3==${BOTO3_PIN}" python "$@"; }
+# boto3 is the one dependency uv fetches at run time. Resolve it ONCE here, so a
+# failed fetch is the header's exit 5, then run every later uv call offline:
+# a network failure mid-run must never be read as a VOID control or as a
+# candidate's start failure.
+if ! uvpy -I -c 'import boto3' >/dev/null 2>&1; then
+    echo "s3-candidates: DOWNLOAD FAILED: uv could not provide boto3==${BOTO3_PIN} (retry when the index answers)" >&2
+    exit 5
+fi
+export UV_OFFLINE=1
 log() { printf '[s3-candidates] %s\n' "$*" >&2; }
 
 mapfile -t PINNED_CANDIDATES < <(lib names --pins "$PINS" --section candidate)
