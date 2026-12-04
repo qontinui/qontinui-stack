@@ -146,13 +146,17 @@ class LicenceTests(unittest.TestCase):
         spdx, hits = lib.classify_licence("   Apache License\n      Version 2.0, January 2004")
         self.assertEqual((spdx, hits), ("Apache-2.0", []))
 
-    def _run_licence(self, text: str | None) -> tuple[int, Path]:
+    def _run_licence(self, text: str | None, pinned_sha: str | None = None) -> tuple[int, Path]:
         """Run `licence` as s3-candidates.sh does (a subprocess), so an uncaught
-        exception surfaces as its real exit status."""
+        exception surfaces as its real exit status. The pin matches ``text``
+        unless ``pinned_sha`` says otherwise."""
+        import hashlib
         import subprocess
         tmp = Path(tempfile.mkdtemp())
         pins = tmp / "pins.toml"
-        pins.write_text('[[candidate]]\nname = "alpha"\nlicense_url = "u"\nlicense_sha256 = "x"\n')
+        if pinned_sha is None:
+            pinned_sha = hashlib.sha256((text or "").encode()).hexdigest()
+        pins.write_text(f'[[candidate]]\nname = "alpha"\nlicense_url = "u"\nlicense_sha256 = "{pinned_sha}"\n')
         lic = tmp / "LICENSE"
         if text is not None:
             lic.write_text(text)
@@ -168,6 +172,19 @@ class LicenceTests(unittest.TestCase):
         code, out = self._run_licence("Business Source License 1.1\nLicensor: x")
         self.assertEqual(code, lib.LICENCE_EXCLUDED_EXIT)
         self.assertEqual(json.loads(out.read_text())["screen"], "EXCLUDED")
+
+    def test_a_licence_that_does_not_match_its_pin_is_a_pin_failure(self) -> None:
+        # An otherwise acceptable licence whose bytes changed since pinning must
+        # stop the run (the script maps this exit to 3), never read as a
+        # recorded exclusion that lets another candidate be picked.
+        apache = "   Apache License\n      Version 2.0, January 2004"
+        code, _ = self._run_licence(apache)
+        self.assertEqual(code, 0)
+        code, _ = self._run_licence(apache, pinned_sha="0" * 64)
+        self.assertEqual(code, lib.LICENCE_PIN_MISMATCH_EXIT)
+        self.assertNotEqual(code, lib.LICENCE_EXCLUDED_EXIT)
+        sh = (_MODULE_PATH.parent / "s3-candidates.sh").read_text()
+        self.assertIn(f"        {lib.LICENCE_PIN_MISMATCH_EXIT}) log \"REFUSING $name: its LICENSE does not match the pinned sha256\"; return 3 ;;", sh)
 
     def test_a_crash_is_not_read_as_an_exclusion(self) -> None:
         # No LICENSE file: the step crashes (FileNotFoundError, exit 1) and

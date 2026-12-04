@@ -121,6 +121,9 @@ def classify_licence(text: str) -> tuple[str, list[str]]:
 # what an uncaught Python exception exits with: a crash must not be read as
 # "screened out".
 LICENCE_EXCLUDED_EXIT = 3
+# Exit of `licence` when the fetched LICENSE does not match its pinned sha256:
+# a pin failure (the runner stops with exit 3), never a recorded exclusion.
+LICENCE_PIN_MISMATCH_EXIT = 6
 
 
 def cmd_licence(a: argparse.Namespace) -> int:
@@ -144,6 +147,9 @@ def cmd_licence(a: argparse.Namespace) -> int:
     }
     Path(a.out).write_text(json.dumps(record, indent=2) + "\n")
     print(f"licence {a.name}: {spdx} screen={record['screen']}")
+    if not pinned_ok:
+        print(f"licence {a.name}: LICENSE sha256 {digest} does not match the pin", file=sys.stderr)
+        return LICENCE_PIN_MISMATCH_EXIT
     return 0 if not excluded else LICENCE_EXCLUDED_EXIT
 
 
