@@ -19,7 +19,8 @@ Subcommands (``python3 -I s3_candidates_lib.py <cmd> ...``):
   http-put URL FILE / http-get URL OUT                   plain-HTTP helpers (print status)
   s3-wait-key (needs boto3)                              poll until a key under a prefix exists
   s3-count (needs boto3)                                 count objects under a prefix
-  decide --pins F --results-dir D --out J                apply D8's rule to the run's records
+  decide --pins F --results-dir D --out J [--ran A,B]    apply D8's rule to the run's records
+                                                         (exit 6: ranked, nothing picked)
 """
 
 from __future__ import annotations
@@ -124,7 +125,8 @@ LICENCE_EXCLUDED_EXIT = 3
 # Exit of `licence` when the fetched LICENSE does not match its pinned sha256:
 # a pin failure (the runner stops with exit 3), never a recorded exclusion.
 LICENCE_PIN_MISMATCH_EXIT = 6
-# Exit of `decide` for a --candidate subset run: ranked, but no pick.
+# Exit of `decide` when an input was not measured (a --candidate subset run,
+# or a client round trip UNKNOWN): ranked, but no pick.
 DECIDE_PARTIAL_EXIT = 6
 
 
@@ -390,8 +392,13 @@ def decide(pins: dict, results_dir: Path, ran: list[str] | None = None) -> dict:
     both_clients = [r for r in eligible if all(v == "PASS" for v in r["client_round_trips"].values())]
     if eligible and not both_clients:
         notes.append("rule 3 could not discriminate: no eligible candidate has both client round trips PASS")
-    if any("UNKNOWN" in r["client_round_trips"].values() for r in eligible):
-        notes.append("at least one client round trip is UNKNOWN; UNKNOWN ranks below PASS and is never read as PASS")
+    # Rule 3 cannot be applied while a client round trip of an eligible
+    # candidate is unmeasured (--skip-clients, no cargo, a client binary with a
+    # layout error): like a subset run, that ranks but picks nothing.
+    unmeasured = any("UNKNOWN" in r["client_round_trips"].values() for r in eligible)
+    if unmeasured:
+        notes.append("PROVISIONAL: at least one eligible candidate's client round trip is UNKNOWN, so rule 3 "
+                     "was not measured; the ranking is shown, nothing is picked")
 
     def key(r: dict) -> tuple:
         clients_pass = sum(1 for v in r["client_round_trips"].values() if v == "PASS")
@@ -434,8 +441,9 @@ def decide(pins: dict, results_dir: Path, ran: list[str] | None = None) -> dict:
         "candidates": rows,
         "eligible_after_rule_1": [r["name"] for r in eligible],
         "ranking": [r["name"] for r in ranked],
-        "pick": ranked[0]["name"] if ranked and not partial else None,
-        "runner_up": ranked[1]["name"] if len(ranked) > 1 and not partial else None,
+        "pick": ranked[0]["name"] if ranked and not partial and not unmeasured else None,
+        "runner_up": ranked[1]["name"] if len(ranked) > 1 and not partial and not unmeasured else None,
+        "provisional": unmeasured,
         "ran": ran,
         "partial": partial,
         "notes": notes,
@@ -462,6 +470,9 @@ def cmd_decide(a: argparse.Namespace) -> int:
         return 4
     if result["partial"]:
         print(f"PARTIAL run ({result['ran']}): ranked, nothing picked", file=sys.stderr)
+        return DECIDE_PARTIAL_EXIT
+    if result["provisional"]:
+        print("PROVISIONAL run (a client round trip was not measured): ranked, nothing picked", file=sys.stderr)
         return DECIDE_PARTIAL_EXIT
     return 0
 

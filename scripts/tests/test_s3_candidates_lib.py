@@ -129,6 +129,22 @@ class DecideTests(unittest.TestCase):
         self.assertEqual(lib.main(args[:-2]), 0)
         self.assertEqual(json.loads(out.read_text())["pick"], "alpha")
 
+    def test_an_unmeasured_client_round_trip_ranks_but_picks_nothing(self) -> None:
+        # --skip-clients (or no cargo) leaves rule 3 unmeasured: no D8 pick.
+        pins = self.dir / "pins.toml"
+        pins.write_text('[[candidate]]\nname = "alpha"\nversion = "1"\ngovernance = "forkable"\n')
+        out = self.dir / "decision.json"
+        args = ["decide", "--pins", str(pins), "--results-dir", str(self.dir), "--out", str(out)]
+        self._controls()
+        rec = _candidate("alpha", 30.0)
+        rec["clients"]["sccache"] = {"verdict": "UNKNOWN"}
+        self._write("alpha", rec)
+        self.assertEqual(lib.main(args), lib.DECIDE_PARTIAL_EXIT)
+        result = json.loads(out.read_text())
+        self.assertTrue(result["provisional"])
+        self.assertEqual(result["ranking"], ["alpha"])
+        self.assertIsNone(result["pick"])
+
     def test_a_start_failure_is_surfaced_not_unknown(self) -> None:
         self._controls()
         rec = _candidate("alpha", 30.0)
@@ -189,7 +205,9 @@ class LicenceTests(unittest.TestCase):
         unless ``pinned_sha`` says otherwise."""
         import hashlib
         import subprocess
-        tmp = Path(tempfile.mkdtemp())
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        tmp = Path(tmpdir.name)
         pins = tmp / "pins.toml"
         if pinned_sha is None:
             pinned_sha = hashlib.sha256((text or "").encode()).hexdigest()
