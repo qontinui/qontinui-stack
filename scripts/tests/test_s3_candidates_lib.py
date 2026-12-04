@@ -242,6 +242,19 @@ class LicenceTests(unittest.TestCase):
         cleared = sh.index('rm -f "${OUT_DIR}/decision.json"')
         self.assertLess(cleared, sh.index("if ! run_controls; then"))
 
+    def test_help_prints_the_whole_exit_table(self) -> None:
+        import subprocess
+        proc = subprocess.run(["bash", str(_MODULE_PATH.parent / "s3-candidates.sh"), "--help"],
+                              capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0)
+        self.assertTrue(proc.stdout.rstrip().endswith("or a step of the run itself failed."), proc.stdout[-200:])
+        self.assertNotIn("set -euo pipefail", proc.stdout)
+
+    def test_a_store_that_dies_while_idle_is_recorded_not_fatal(self) -> None:
+        sh = (_MODULE_PATH.parent / "s3-candidates.sh").read_text()
+        rss = sh.index('if ! lib rss --pid "$CAND_PID"')
+        self.assertIn('assemble_record "$name"', sh[rss:rss + 700])
+
     def test_run_controls_uses_the_lib_rule(self) -> None:
         sh = (_MODULE_PATH.parent / "s3-candidates.sh").read_text()
         self.assertIn("lib.controls_are_valid(verdicts)", sh)
