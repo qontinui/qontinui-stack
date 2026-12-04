@@ -237,6 +237,11 @@ class LicenceTests(unittest.TestCase):
         self.assertIn(f"        {lib.LICENCE_EXCLUDED_EXIT}) log \"$name EXCLUDED by the licence screen", sh)
         self.assertNotIn('        1) log "$name EXCLUDED', sh)
 
+    def test_stale_results_are_cleared_before_the_controls_can_void_the_run(self) -> None:
+        sh = (_MODULE_PATH.parent / "s3-candidates.sh").read_text()
+        cleared = sh.index('rm -f "${OUT_DIR}/decision.json"')
+        self.assertLess(cleared, sh.index("if ! run_controls; then"))
+
     def test_run_controls_uses_the_lib_rule(self) -> None:
         sh = (_MODULE_PATH.parent / "s3-candidates.sh").read_text()
         self.assertIn("lib.controls_are_valid(verdicts)", sh)

@@ -414,7 +414,9 @@ def main(argv: list[str] | None = None) -> int:
     passed = sum(1 for r in records if r.executed and r.verdict == PASS)
     # Distinct operations, not executions: --ops put,put,put,... must not pass.
     distinct_passed = {r.op for r in records if r.executed and r.verdict == PASS}
-    ok = distinct_passed == set(ALL_OPS) and passed == executed
+    # And every listed operation must have run and passed, so a duplicate that
+    # never executed cannot hide behind a passing copy of itself.
+    ok = distinct_passed == set(ALL_OPS) and all(r.executed and r.verdict == PASS for r in records)
     result = {
         "schema": SCHEMA,
         "label": args.label,
