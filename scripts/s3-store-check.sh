@@ -75,6 +75,10 @@ check() {
         s3api head-bucket --bucket "$b" >/dev/null || die "[$label] bucket $b missing (object-store-init did not create it)"
     done
     body="$(mktemp)"; echo "anonymous-access probe" >"$body"
+    # Remove the probes on every exit, a failed assertion included: this check may
+    # be run by hand against a live stack, and qontinui-dev is anonymously readable.
+    trap 's3api delete-object --bucket qontinui-dev --key ci/anon-probe.txt >/dev/null 2>&1 || true
+          s3api delete-object --bucket "${SESSION_OUTPUT_COLD_BUCKET:-qontinui-session-output-cold}" --key ci/anon-probe.txt >/dev/null 2>&1 || true' EXIT
     s3api put-object --bucket qontinui-dev --key ci/anon-probe.txt --body "$body" >/dev/null
     s3api put-object --bucket "${SESSION_OUTPUT_COLD_BUCKET:-qontinui-session-output-cold}" \
         --key ci/anon-probe.txt --body "$body" >/dev/null
@@ -85,10 +89,6 @@ check() {
     [ "$code" = 403 ] || die "[$label] anonymous LIST on qontinui-dev answered $code, want 403"
     code="$(http_code "$ENDPOINT/${SESSION_OUTPUT_COLD_BUCKET:-qontinui-session-output-cold}/ci/anon-probe.txt")"
     [ "$code" = 403 ] || die "[$label] anonymous GET on the cold-tier bucket answered $code, want 403"
-    # Remove the probes: this check may be run by hand against a live stack.
-    s3api delete-object --bucket qontinui-dev --key ci/anon-probe.txt >/dev/null
-    s3api delete-object --bucket "${SESSION_OUTPUT_COLD_BUCKET:-qontinui-session-output-cold}" \
-        --key ci/anon-probe.txt >/dev/null
 
     log "[$label] sccache stats server against this store"
     QONTINUI_S3_TEST_ENDPOINT="$ENDPOINT" QONTINUI_S3_TEST_REQUIRED=1 \

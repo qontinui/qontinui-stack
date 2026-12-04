@@ -293,11 +293,12 @@ class StubListingTests(unittest.TestCase):
                 self.assertTrue(self._wait_for(lambda: stats._totals.walks >= 2))
             with mock.patch.object(stats, "CACHE_TTL_SECS", 60.0):
                 after = stats.bucket_stats()
-        self.assertEqual(after["objects"], 5, "the good totals survive a failed walk")
-        self.assertEqual(after["size_bytes"], sum(FIVE.values()))
+        self.assertNotIn("objects", after, "stale totals are never served as current")
+        self.assertNotIn("size_bytes", after)
+        self.assertEqual(after["last_good"]["objects"], 5, "the good totals survive a failed walk")
+        self.assertEqual(after["last_good"]["size_bytes"], sum(FIVE.values()))
         self.assertTrue(after["stale"])
-        self.assertIn("403", after["last_error"])
-        self.assertNotIn("error", after)
+        self.assertIn("403", after["error"])
 
     def test_a_good_walk_clears_the_stale_marker(self) -> None:
         with _ListStub(FIVE) as stub, mock.patch.dict(os.environ, self._env(stub)), \
@@ -311,7 +312,9 @@ class StubListingTests(unittest.TestCase):
             with mock.patch.object(stats, "CACHE_TTL_SECS", 60.0):
                 after = stats.bucket_stats()
         self.assertNotIn("stale", after)
-        self.assertNotIn("last_error", after)
+        self.assertNotIn("error", after)
+        self.assertNotIn("last_good", after)
+        self.assertEqual(after["objects"], 5)
 
     def test_error_only_when_no_walk_ever_succeeded(self) -> None:
         with _ListStub(FIVE) as stub, mock.patch.dict(os.environ, {**self._env(stub), "AWS_SECRET_ACCESS_KEY": "wrong"}):
@@ -429,11 +432,12 @@ class StubListingTests(unittest.TestCase):
     def test_prometheus_payload_omits_gauges_on_error(self) -> None:
         text = stats._prometheus_payload({"bucket": {"error": "HTTP 403"}, "local": {}})
         self.assertNotIn("sccache_bucket_objects", text)
+        self.assertNotIn("sccache_bucket_totals_stale", text, "never counted is not 'fresh'")
 
     def test_prometheus_payload_does_not_export_stale_totals_as_live(self) -> None:
         text = stats._prometheus_payload({"bucket": {
-            "objects": 5, "size_bytes": 4454, "age_secs": 900.0,
-            "stale": True, "last_error": "HTTP 403"}, "local": {}})
+            "error": "HTTP 403", "stale": True,
+            "last_good": {"objects": 5, "size_bytes": 4454, "age_secs": 900.0}}, "local": {}})
         self.assertNotIn("sccache_bucket_objects", text)
         self.assertNotIn("sccache_bucket_size_bytes", text)
         self.assertIn('sccache_bucket_totals_stale{bucket="qontinui-sccache"} 1', text)

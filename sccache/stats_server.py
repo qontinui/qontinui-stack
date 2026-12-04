@@ -185,11 +185,14 @@ class _Totals:
     result under a lock held only for the read, never across a walk. A result
     older than CACHE_TTL_SECS starts a refresh and is still served.
 
-    A FAILED walk never erases the last good totals: readers keep getting them,
-    with ``age_secs`` measured from that good walk, ``stale: true`` and the
-    failure in ``last_error``. Only when no walk has ever succeeded is the
-    answer error-only. Failures count as attempts for the TTL, so a failing
-    store is not hammered."""
+    A FAILED walk never erases the last good totals, but it never serves them as
+    current either: the answer becomes ``{error, stale: true, last_good:
+    {objects, size_bytes, age_secs}}``, so ``objects`` is absent at the top level
+    exactly as when no walk has ever succeeded. That matters because coord's
+    scraper reads ``/stats`` and keeps only the top-level ``objects`` /
+    ``size_bytes``; a stale marker beside live-looking totals would be dropped
+    and a dead store would export a frozen count. Failures count as attempts
+    for the TTL, so a failing store is not hammered."""
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
@@ -252,8 +255,7 @@ class _Totals:
                 out = dict(self.good)
                 out["age_secs"] = round(time.monotonic() - self.good_at, 1)
                 if self.last_error is not None:
-                    out["stale"] = True
-                    out["last_error"] = self.last_error
+                    return {"error": self.last_error, "stale": True, "last_good": out}
                 return out
             if self.last_error is not None:
                 return {"error": self.last_error}
@@ -264,8 +266,9 @@ _totals = _Totals()
 
 
 def bucket_stats(wait_secs: float | None = None) -> dict:
-    """Return { objects, size_bytes, age_secs[, stale, last_error] }, or
-    { error } when no walk has ever succeeded, for the sccache bucket, from the
+    """Return { objects, size_bytes, age_secs } after a good latest walk,
+    { error, stale: true, last_good } after a failed one that followed a good
+    one, or { error } when no walk has ever succeeded, for the sccache bucket, from the
     background walks. Never blocks on a walk beyond the first-result wait."""
     return _totals.get(wait_secs)
 
@@ -317,16 +320,15 @@ def _prometheus_payload(stats: dict) -> str:
     bucket = stats.get("bucket", {})
     objects = bucket.get("objects")
     size = bucket.get("size_bytes")
-    # A failed walk keeps the last good totals for /stats (marked `stale`), but a
-    # bare Prometheus gauge carries no such marker and coord reads only the
-    # number. So a stale total is NOT exported as a gauge — the series goes absent,
-    # exactly as before any walk succeeded — and the staleness is exported instead.
-    stale = bool(bucket.get("stale"))
-    lines.append("# HELP sccache_bucket_totals_stale 1 when the latest bucket walk failed and only older totals exist.")
-    lines.append("# TYPE sccache_bucket_totals_stale gauge")
-    lines.append(f'sccache_bucket_totals_stale{{bucket="{BUCKET}"}} {1 if stale else 0}')
-    if stale:
-        objects = size = None
+    # After a failed walk bucket_stats() moves the older totals under
+    # `last_good`, so `objects` is absent here and the gauges go absent, exactly
+    # as before any walk succeeded. The staleness series is emitted only when
+    # some totals exist (current or older), so its 0 always means "current".
+    if isinstance(objects, int) or isinstance(bucket.get("last_good"), dict):
+        stale = 1 if bucket.get("stale") else 0
+        lines.append("# HELP sccache_bucket_totals_stale 1 when the latest bucket walk failed and only older totals exist.")
+        lines.append("# TYPE sccache_bucket_totals_stale gauge")
+        lines.append(f'sccache_bucket_totals_stale{{bucket="{BUCKET}"}} {stale}')
     if isinstance(objects, int):
         lines.append("# HELP sccache_bucket_objects Object count in the shared sccache object-store bucket.")
         lines.append("# TYPE sccache_bucket_objects gauge")
