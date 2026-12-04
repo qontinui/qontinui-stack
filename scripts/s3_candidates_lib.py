@@ -124,6 +124,8 @@ LICENCE_EXCLUDED_EXIT = 3
 # Exit of `licence` when the fetched LICENSE does not match its pinned sha256:
 # a pin failure (the runner stops with exit 3), never a recorded exclusion.
 LICENCE_PIN_MISMATCH_EXIT = 6
+# Exit of `decide` for a --candidate subset run: ranked, but no pick.
+DECIDE_PARTIAL_EXIT = 6
 
 
 def cmd_licence(a: argparse.Namespace) -> int:
@@ -327,7 +329,7 @@ def controls_are_valid(controls: dict) -> bool:
     return broken_ok and good_ok
 
 
-def decide(pins: dict, results_dir: Path) -> dict:
+def decide(pins: dict, results_dir: Path, ran: list[str] | None = None) -> dict:
     """Apply D8's rule, in order, to every candidate record in ``results_dir``.
 
     1. All seven operations pass (an exclusion: a candidate failing it cannot be picked).
@@ -335,10 +337,19 @@ def decide(pins: dict, results_dir: Path) -> dict:
     3. Both real clients complete a put/get round trip.
     4. Lower idle RSS.
     5. Fewer processes.
+
+    ``ran`` names the candidates this run executed (default: every pinned
+    one). A subset run is PARTIAL: it ranks what ran, but picks nothing and
+    falsifies nothing, because the candidates it skipped were never measured.
     """
+    pinned = [e["name"] for e in pins.get("candidate", [])]
+    ran = list(pinned) if ran is None else [n for n in pinned if n in set(ran)]
+    partial = set(ran) != set(pinned)
     rows = []
     for entry in pins.get("candidate", []):
         name = entry["name"]
+        if name not in ran:
+            continue
         rec = _read(results_dir / f"{name}.json") or {}
         lic = rec.get("licence") or {}
         conf = rec.get("conformance") or {}
@@ -357,6 +368,7 @@ def decide(pins: dict, results_dir: Path) -> dict:
                 "conformance_executed": conf.get("executed"),
                 "operations": {o["op"]: o["verdict"] for o in conf.get("operations", [])},
                 "client_round_trips": client_verdicts,
+                "start_failure": bool(rec.get("start_failure")),
                 "idle_rss_mib": rss.get("idle_rss_mib"),
                 "processes": rss.get("processes"),
             }
@@ -369,9 +381,11 @@ def decide(pins: dict, results_dir: Path) -> dict:
     notes = []
     foundation = [r for r in eligible if r["governance"] == "foundation"]
     if not foundation:
+        screened = [s.get("name", "?") for s in pins.get("screened_out", []) if s.get("governance") == "foundation"]
+        why = f" (foundation-governed but screened out: {', '.join(screened)})" if screened else ""
         notes.append(
-            "rule 2 (foundation-governed over forkable) is INERT for this run: with Ceph RGW screened out "
-            "by footprint, no eligible candidate is foundation-governed"
+            f"rule 2 (foundation-governed over forkable) is INERT for this run: no eligible candidate is "
+            f"foundation-governed{why}"
         )
     both_clients = [r for r in eligible if all(v == "PASS" for v in r["client_round_trips"].values())]
     if eligible and not both_clients:
@@ -387,6 +401,10 @@ def decide(pins: dict, results_dir: Path) -> dict:
 
     ranked = sorted(eligible, key=key)
     falsified = not ranked
+    if partial:
+        falsified = False
+        notes.insert(0, f"PARTIAL run: only {ran} ran of the pinned {pinned}; the ranking covers those alone, "
+                        "and nothing is picked or falsified")
     controls = {}
     for mode in ("broken", "conforming"):
         ctrl = _read(results_dir / f"control-{mode}.conformance.json") or {}
@@ -416,8 +434,10 @@ def decide(pins: dict, results_dir: Path) -> dict:
         "candidates": rows,
         "eligible_after_rule_1": [r["name"] for r in eligible],
         "ranking": [r["name"] for r in ranked],
-        "pick": ranked[0]["name"] if ranked else None,
-        "runner_up": ranked[1]["name"] if len(ranked) > 1 else None,
+        "pick": ranked[0]["name"] if ranked and not partial else None,
+        "runner_up": ranked[1]["name"] if len(ranked) > 1 and not partial else None,
+        "ran": ran,
+        "partial": partial,
         "notes": notes,
         "controls_valid": controls_valid,
         "void": not controls_valid,
@@ -427,7 +447,8 @@ def decide(pins: dict, results_dir: Path) -> dict:
 
 
 def cmd_decide(a: argparse.Namespace) -> int:
-    result = decide(_load(a.pins), Path(a.results_dir))
+    ran = [n for n in (a.ran or "").split(",") if n] or None
+    result = decide(_load(a.pins), Path(a.results_dir), ran)
     Path(a.out).write_text(json.dumps(result, indent=2) + "\n")
     print(f"ranking={result['ranking']} pick={result['pick']} runner_up={result['runner_up']}")
     for note in result["notes"]:
@@ -436,8 +457,12 @@ def cmd_decide(a: argparse.Namespace) -> int:
         print("controls VOID: this run decides nothing (D8)", file=sys.stderr)
         return 1
     if result["premise_falsified"]:
-        print("NO candidate passes all seven operations: premise FALSIFIED (D8) — halt", file=sys.stderr)
+        print("NO candidate is eligible (licence PASS and all seven operations pass; a candidate that "
+              "failed to start or was excluded counts as not eligible): premise FALSIFIED (D8) — halt", file=sys.stderr)
         return 4
+    if result["partial"]:
+        print(f"PARTIAL run ({result['ran']}): ranked, nothing picked", file=sys.stderr)
+        return DECIDE_PARTIAL_EXIT
     return 0
 
 
@@ -464,7 +489,7 @@ def main(argv: list[str] | None = None) -> int:
     sp = sub.add_parser("http-get"); sp.add_argument("url"); sp.add_argument("out"); sp.set_defaults(fn=cmd_http_get)
     sp = sub.add_parser("s3-wait-key"); s3_args(sp); sp.add_argument("--contains", required=True); sp.add_argument("--secs", type=float, default=30); sp.set_defaults(fn=cmd_s3_wait_key)
     sp = sub.add_parser("s3-count"); s3_args(sp); sp.set_defaults(fn=cmd_s3_count)
-    sp = sub.add_parser("decide"); sp.add_argument("--pins", required=True); sp.add_argument("--results-dir", required=True); sp.add_argument("--out", required=True); sp.set_defaults(fn=cmd_decide)
+    sp = sub.add_parser("decide"); sp.add_argument("--pins", required=True); sp.add_argument("--results-dir", required=True); sp.add_argument("--out", required=True); sp.add_argument("--ran", default=""); sp.set_defaults(fn=cmd_decide)
 
     a = p.parse_args(argv)
     return a.fn(a)
