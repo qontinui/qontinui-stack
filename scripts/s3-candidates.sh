@@ -206,7 +206,8 @@ licence_screen() {
         log "DOWNLOAD FAILED for $name's LICENSE ($PIN_LICENSE_URL)"
         return 5
     fi
-    # exit 3 = screened out (recorded, LICENCE_EXCLUDED_EXIT); 0 = passed;
+    # exit 3 = screened out (recorded, LICENCE_EXCLUDED_EXIT); 6 = the LICENSE
+    # does not match its pin (LICENCE_PIN_MISMATCH_EXIT); 0 = passed;
     # anything else (1 is an uncaught Python exception) is a failure of the step.
     lib licence --pins "$PINS" --name "$name" --file "${d}/LICENSE" --out "${OUT_DIR}/${name}.licence.json"
 }
@@ -337,6 +338,9 @@ bazel_remote_round_trip() {
     local br br_rc=0; br="$(fetch_pinned client bazel-remote)" || br_rc=$?
     if [ "$br_rc" -ne 0 ]; then
         write_unknown "$out" "bazel-remote binary unobtainable (fetch_pinned exit $br_rc: 3 pin refused, 5 download failed, 1 unpack or layout error)"
+        # A pin that failed verification or a failed download stops the run with
+        # its own exit (the header's 3 and 5); only a layout error is recorded.
+        case "$br_rc" in 3|5) return "$br_rc" ;; esac
         return 0
     fi
     local br_version; br_version="$(pin_field client bazel-remote VERSION)"
@@ -350,7 +354,7 @@ bazel_remote_round_trip() {
     local -a s3flags=(--s3.endpoint "$hostport" --s3.bucket "$BUCKET" --s3.prefix "bazel-remote"
         --s3.auth_method access_key --s3.disable_ssl --s3.region "$REGION")
     BAZEL_REMOTE_S3_ACCESS_KEY_ID="$CAND_ACCESS_KEY" BAZEL_REMOTE_S3_SECRET_ACCESS_KEY="$CAND_SECRET_KEY" \
-        "$br" --dir "$d/br-a" --max_size 1 --port "$p1" --grpc_port "$g1" "${s3flags[@]}" >"$d/br-a.log" 2>&1 &
+        "$br" --dir "$d/br-a" --max_size 1 --host 127.0.0.1 --port "$p1" --grpc_port "$g1" "${s3flags[@]}" >"$d/br-a.log" 2>&1 &
     local pa=$!; PIDS+=("$pa")
     lib wait-port 127.0.0.1 "$p1" 30 || { write_fail "$out" "bazel-remote A did not open (see br-a.log)" "$d/br-a.log"; stop_pid "$pa"; return 0; }
     local put_status; put_status="$(lib http-put "http://127.0.0.1:$p1/cas/$sha" "$d/blob.bin")"
@@ -359,7 +363,7 @@ bazel_remote_round_trip() {
             --region "$REGION" --bucket "$BUCKET" --prefix bazel-remote --contains "$sha" --secs 30 2>/dev/null)" || key=""
     stop_pid "$pa"
     BAZEL_REMOTE_S3_ACCESS_KEY_ID="$CAND_ACCESS_KEY" BAZEL_REMOTE_S3_SECRET_ACCESS_KEY="$CAND_SECRET_KEY" \
-        "$br" --dir "$d/br-b" --max_size 1 --port "$p2" --grpc_port "$g2" "${s3flags[@]}" >"$d/br-b.log" 2>&1 &
+        "$br" --dir "$d/br-b" --max_size 1 --host 127.0.0.1 --port "$p2" --grpc_port "$g2" "${s3flags[@]}" >"$d/br-b.log" 2>&1 &
     local pb=$!; PIDS+=("$pb")
     lib wait-port 127.0.0.1 "$p2" 30 || { write_fail "$out" "bazel-remote B did not open (see br-b.log)" "$d/br-b.log"; stop_pid "$pb"; return 0; }
     local get_status; get_status="$(lib http-get "http://127.0.0.1:$p2/cas/$sha" "$d/blob.back")"
@@ -388,6 +392,7 @@ sccache_round_trip() {
     if [ "$sc_rc" -ne 0 ]; then
         SCCACHE_BIN=""
         write_unknown "$out" "sccache binary unobtainable (fetch_pinned exit $sc_rc: 3 pin refused, 5 download failed, 1 unpack or layout error)"
+        case "$sc_rc" in 3|5) return "$sc_rc" ;; esac
         return 0
     fi
     local sc_version; sc_version="$(pin_field client sccache VERSION)"
@@ -416,23 +421,27 @@ EOF
         RUSTC_WRAPPER="$SCCACHE_BIN" CARGO_INCREMENTAL=0
     )
     : >"$d/xdg/none.toml"
+    # Run with the env above EXPORTED in a subshell rather than passed through
+    # env(1)'s argv, so the throwaway secret never appears in a process listing,
+    # and drop any inherited session token/profile that would override the keys.
+    scenv() { ( unset AWS_SESSION_TOKEN AWS_SECURITY_TOKEN AWS_PROFILE; export "${env[@]}"; exec "$@" ); }
     local build_rc=0
     # Chained with &&: under `|| build_rc=$?` set -e is off, so a plain list
     # would report only its last command's status.
     {
-        env "${env[@]}" "$SCCACHE_BIN" --start-server &&
-        env "${env[@]}" "$SCCACHE_BIN" --zero-stats >/dev/null &&
-        env "${env[@]}" CARGO_TARGET_DIR="$d/target-1" cargo build --manifest-path "$crate/Cargo.toml" --offline -q &&
-        env "${env[@]}" "$SCCACHE_BIN" --show-stats --stats-format json >"$d/stats-1.json" &&
-        env "${env[@]}" "$SCCACHE_BIN" --stop-server >/dev/null &&
+        scenv "$SCCACHE_BIN" --start-server &&
+        scenv "$SCCACHE_BIN" --zero-stats >/dev/null &&
+        scenv env CARGO_TARGET_DIR="$d/target-1" cargo build --manifest-path "$crate/Cargo.toml" --offline -q &&
+        scenv "$SCCACHE_BIN" --show-stats --stats-format json >"$d/stats-1.json" &&
+        scenv "$SCCACHE_BIN" --stop-server >/dev/null &&
         # Same target path, emptied: rustc's -L dependency=<target> argument is
         # part of sccache's hash key, so a different path would miss by design.
         rm -rf "$d/target-1" &&
-        env "${env[@]}" "$SCCACHE_BIN" --start-server &&
-        env "${env[@]}" "$SCCACHE_BIN" --zero-stats >/dev/null &&
-        env "${env[@]}" CARGO_TARGET_DIR="$d/target-1" cargo build --manifest-path "$crate/Cargo.toml" --offline -q &&
-        env "${env[@]}" "$SCCACHE_BIN" --show-stats --stats-format json >"$d/stats-2.json" &&
-        env "${env[@]}" "$SCCACHE_BIN" --stop-server >/dev/null
+        scenv "$SCCACHE_BIN" --start-server &&
+        scenv "$SCCACHE_BIN" --zero-stats >/dev/null &&
+        scenv env CARGO_TARGET_DIR="$d/target-1" cargo build --manifest-path "$crate/Cargo.toml" --offline -q &&
+        scenv "$SCCACHE_BIN" --show-stats --stats-format json >"$d/stats-2.json" &&
+        scenv "$SCCACHE_BIN" --stop-server >/dev/null
     } >"$d/sccache-run.log" 2>&1 || build_rc=$?
     # A failed step above may have left the server up: stop it by its own port.
     SCCACHE_SERVER_PORT="$port" "$SCCACHE_BIN" --stop-server >/dev/null 2>&1 || true
@@ -496,7 +505,7 @@ PY
 run_candidate() {
     local name="$1"
     local d="${WORK_DIR}/run-${name}"
-    # run_candidate is called under `if`, where set -e is off, so every step is
+    # run_candidate is called under `||`, where set -e is off, so every step is
     # checked here. A recorded RESULT (licence screened out, store failed to
     # start, conformance below 7/7) continues; a failure of the run itself
     # returns non-zero and stops the run.
@@ -507,6 +516,7 @@ run_candidate() {
     case "$rc" in
         0) ;;
         3) log "$name EXCLUDED by the licence screen (recorded)" ;;
+        6) log "REFUSING $name: its LICENSE does not match the pinned sha256"; return 3 ;;
         5) return 5 ;;
         *) log "$name licence screen could not run (exit $rc)"; return 1 ;;
     esac
@@ -531,8 +541,11 @@ run_candidate() {
     esac
     [ -f "${OUT_DIR}/${name}.conformance.json" ] || { log "$name: conformance wrote no record"; return 1; }
     if [ "$SKIP_CLIENTS" -eq 0 ]; then
-        bazel_remote_round_trip "$name" "$d" "${OUT_DIR}/${name}.client-bazel-remote.json"
-        sccache_round_trip "$name" "$d" "${OUT_DIR}/${name}.client-sccache.json"
+        local crc=0
+        bazel_remote_round_trip "$name" "$d" "${OUT_DIR}/${name}.client-bazel-remote.json" || crc=$?
+        [ "$crc" -eq 0 ] || { stop_pid "$CAND_PID"; return "$crc"; }
+        sccache_round_trip "$name" "$d" "${OUT_DIR}/${name}.client-sccache.json" || crc=$?
+        [ "$crc" -eq 0 ] || { stop_pid "$CAND_PID"; return "$crc"; }
     else
         write_unknown "${OUT_DIR}/${name}.client-bazel-remote.json" "--skip-clients"
         write_unknown "${OUT_DIR}/${name}.client-sccache.json" "--skip-clients"
@@ -603,6 +616,8 @@ fi
 for name in "${PINNED_CANDIDATES[@]}"; do
     rm -f "${OUT_DIR}/${name}".*.json "${OUT_DIR}/${name}.json"
 done
+# Nor may a run that stops early leave an earlier run's pick in place.
+rm -f "${OUT_DIR}/decision.json"
 for name in "${CANDIDATES[@]}"; do
     rc=0
     run_candidate "$name" || rc=$?
