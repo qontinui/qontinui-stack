@@ -6,8 +6,8 @@
 #
 # For each candidate in scripts/s3-candidates.pins.toml it:
 #   1. refuses an entry inside the 14-day release-age cooldown (D5);
-#   2. fetches the release by URL into a FRESH, EMPTY directory and checks
-#      sha256 before anything is unpacked or run (curl + `sha256sum -c`, until
+#   2. fetches the release by URL (or reuses the --bin-cache copy) and checks
+#      sha256 before anything is unpacked, into a FRESH directory, or run (curl + `sha256sum -c`, until
 #      Phase 4's fetch-pinned.sh lands);
 #   3. reads the LICENSE at the pinned tag and screens it (source-available
 #      licences are excluded; the LICENSE sha256 is pinned too);
@@ -27,7 +27,8 @@
 # and finally writes decision.json with D8's rule applied in order.
 #
 # No Docker and no root: everything runs as the invoking user under --work-dir.
-# Credentials are generated per run and passed by environment variable name.
+# Credentials are generated per run and passed by environment variable name,
+# except Garage's `key import`, whose CLI takes the secret only on argv.
 # They are throwaway and are never printed. Nothing under --out-dir carries them:
 # a failure record names the log under --work-dir instead of copying from it.
 # --work-dir itself does hold them (store configs written 0600, store logs), so
@@ -436,8 +437,8 @@ EOF
         scenv env CARGO_TARGET_DIR="$d/target-1" cargo build --manifest-path "$crate/Cargo.toml" --offline -q &&
         scenv "$SCCACHE_BIN" --show-stats --stats-format json >"$d/stats-1.json" &&
         scenv "$SCCACHE_BIN" --stop-server >/dev/null &&
-        # Same target path, emptied: rustc's -L dependency=<target> argument is
-        # part of sccache's hash key, so a different path would miss by design.
+        # Same target path, emptied, so the second build differs from the first
+        # only in what sccache can serve from the bucket.
         rm -rf "$d/target-1" &&
         scenv "$SCCACHE_BIN" --start-server &&
         scenv "$SCCACHE_BIN" --zero-stats >/dev/null &&
@@ -615,19 +616,19 @@ print(f"controls: broken stub failed {failed} (exit {verdicts['broken']['exit_co
 sys.exit(0 if ok else 1)
 PY
 }
-if ! run_controls; then
-    log "control verdicts are wrong: this run is VOID (D8); nothing is decided"
-    exit 1
-fi
-
 # decide() reads a record for EVERY pinned candidate, so clear them all, not
 # only the ones this run selects: a subset rerun into a reused --out-dir must
 # never rank a stale record from an earlier run.
 for name in "${PINNED_CANDIDATES[@]}"; do
     rm -f "${OUT_DIR}/${name}".*.json "${OUT_DIR}/${name}.json"
 done
-# Nor may a run that stops early leave an earlier run's pick in place.
+# Nor may a run that stops early (a VOID control run included) leave an earlier run's pick in place.
 rm -f "${OUT_DIR}/decision.json"
+if ! run_controls; then
+    log "control verdicts are wrong: this run is VOID (D8); nothing is decided"
+    exit 1
+fi
+
 for name in "${CANDIDATES[@]}"; do
     rc=0
     run_candidate "$name" || rc=$?
