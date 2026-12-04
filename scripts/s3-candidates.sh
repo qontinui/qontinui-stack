@@ -174,9 +174,9 @@ fetch_pinned() {
     case "$PIN_ARCHIVE" in
         none) install -m 0755 "$asset" "$bin" || return 1 ;;
         tar.gz) tar -xzf "$asset" -C "${dir}/bin" --no-same-owner || { log "$name: unpack failed"; return 1; } ;;
-        *) log "unknown archive type $PIN_ARCHIVE"; return 3 ;;
+        *) log "unknown archive type $PIN_ARCHIVE"; return 1 ;;
     esac
-    [ -x "$bin" ] || { log "$name: $PIN_BINARY not found after unpack"; return 3; }
+    [ -x "$bin" ] || { log "$name: $PIN_BINARY not found after unpack"; return 1; }
     printf '%s\n' "$bin"
 }
 
@@ -326,7 +326,7 @@ bazel_remote_round_trip() {
     local cand="$1" d="$2" out="$3"
     local br br_rc=0; br="$(fetch_pinned client bazel-remote)" || br_rc=$?
     if [ "$br_rc" -ne 0 ]; then
-        write_unknown "$out" "bazel-remote binary unobtainable (fetch_pinned exit $br_rc: 3 pin refused, 5 download failed)"
+        write_unknown "$out" "bazel-remote binary unobtainable (fetch_pinned exit $br_rc: 3 pin refused, 5 download failed, 1 unpack or layout error)"
         return 0
     fi
     local br_version; br_version="$(pin_field client bazel-remote VERSION)"
@@ -377,7 +377,7 @@ sccache_round_trip() {
     local sc_rc=0; SCCACHE_BIN="$(fetch_pinned client sccache)" || sc_rc=$?
     if [ "$sc_rc" -ne 0 ]; then
         SCCACHE_BIN=""
-        write_unknown "$out" "sccache binary unobtainable (fetch_pinned exit $sc_rc: 3 pin refused, 5 download failed)"
+        write_unknown "$out" "sccache binary unobtainable (fetch_pinned exit $sc_rc: 3 pin refused, 5 download failed, 1 unpack or layout error)"
         return 0
     fi
     local sc_version; sc_version="$(pin_field client sccache VERSION)"
