@@ -39,7 +39,9 @@
 #                            [--candidate NAME]... [--idle-secs N] [--skip-clients]
 #
 # Exit: 0 a pick was made; 4 no candidate is eligible (premise falsified,
-#       D8 — halt); 6 a --candidate subset ran (ranked, nothing picked);
+#       D8 — halt); 6 ranked but nothing picked, because an input was not
+#       measured (a --candidate subset, or a client round trip UNKNOWN:
+#       --skip-clients, no cargo);
 #       2 usage / preflight; 3 a pin failed verification (sha256 mismatch or
 #       cooldown); 5 a download failed (network, not a mismatch); 1 the
 #       controls were void, or a step of the run itself failed.
@@ -298,7 +300,7 @@ EOF
     # until a bucket create succeeds rather than sleeping a guessed interval.
     local i
     for i in $(seq 1 60); do
-        if uvpy - "$ENDPOINT" "$BUCKET" "$REGION" >/dev/null 2>&1 <<'PY'
+        if uvpy -I - "$ENDPOINT" "$BUCKET" "$REGION" >/dev/null 2>&1 <<'PY'
 import os, sys, boto3
 from botocore.config import Config
 c = boto3.client("s3", endpoint_url=sys.argv[1], region_name=sys.argv[3],
@@ -328,7 +330,7 @@ start_versitygw() {
     ENDPOINT="http://127.0.0.1:$s"
     lib wait-port 127.0.0.1 "$s" 30 || { log "versitygw did not open"; return 1; }
     # posix backend: a bucket is a directory the gateway creates via CreateBucket.
-    uvpy - "$ENDPOINT" "$BUCKET" "$REGION" >>"$d/setup.log" 2>&1 <<'PY'
+    uvpy -I - "$ENDPOINT" "$BUCKET" "$REGION" >>"$d/setup.log" 2>&1 <<'PY'
 import os, sys, boto3
 from botocore.config import Config
 c = boto3.client("s3", endpoint_url=sys.argv[1], region_name=sys.argv[3],
@@ -420,7 +422,7 @@ EOF
     local -a env=(
         SCCACHE_BUCKET="$BUCKET" SCCACHE_ENDPOINT="${ENDPOINT#http://}" SCCACHE_S3_USE_SSL=off
         SCCACHE_REGION="$REGION" SCCACHE_S3_KEY_PREFIX="sccache" SCCACHE_SERVER_PORT="$port"
-        SCCACHE_DIR="$d/sccache-local" SCCACHE_IDLE_TIMEOUT=0 SCCACHE_CONF="$d/xdg/none.toml"
+        SCCACHE_DIR="$d/sccache-local" SCCACHE_IDLE_TIMEOUT=600 SCCACHE_CONF="$d/xdg/none.toml"
         SCCACHE_ERROR_LOG="$d/sccache-error.log" SCCACHE_LOG=info
         XDG_CONFIG_HOME="$d/xdg" AWS_ACCESS_KEY_ID="$CAND_ACCESS_KEY" AWS_SECRET_ACCESS_KEY="$CAND_SECRET_KEY"
         AWS_DEFAULT_REGION="$REGION" AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null
@@ -598,7 +600,7 @@ PY
 # [policy: testing/a-test-must-be-able-to-fail]). The stub is the one the unit
 # test uses, so the control and the gate exercise the same code.
 run_controls() {
-    uvpy - "$SCRIPT_DIR" "$OUT_DIR" <<'PY'
+    uvpy -I - "$SCRIPT_DIR" "$OUT_DIR" <<'PY'
 import importlib.util, json, os, sys
 from pathlib import Path
 script_dir, out_dir = Path(sys.argv[1]), Path(sys.argv[2])
