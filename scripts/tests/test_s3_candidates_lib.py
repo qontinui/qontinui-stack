@@ -273,6 +273,16 @@ class LicenceTests(unittest.TestCase):
         rss = sh.index('if ! lib rss --pid "$CAND_PID"')
         self.assertIn('assemble_record "$name"', sh[rss:rss + 700])
 
+    def test_boto3_is_resolved_once_then_uv_runs_offline(self) -> None:
+        # A boto3 fetch failure is exit 5 up front; nothing later may meet the
+        # network and be misread as a VOID control or a candidate failure.
+        sh = (_MODULE_PATH.parent / "s3-candidates.sh").read_text()
+        warm = sh.index("if ! uvpy -I -c 'import boto3'")
+        self.assertIn("exit 5", sh[warm:warm + 300])
+        offline = sh.index("export UV_OFFLINE=1")
+        self.assertLess(warm, offline)
+        self.assertLess(offline, sh.index("if ! run_controls; then"))
+
     def test_run_controls_uses_the_lib_rule(self) -> None:
         sh = (_MODULE_PATH.parent / "s3-candidates.sh").read_text()
         self.assertIn("lib.controls_are_valid(verdicts)", sh)
