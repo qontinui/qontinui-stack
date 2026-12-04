@@ -55,7 +55,9 @@ wait_writable() {
     die "store at $ENDPOINT did not accept a bucket create + PUT within 90 s"
 }
 
-http_code() { curl -s -o /dev/null -w '%{http_code}' "$1"; }
+# `|| true` so a connection failure yields 000 and the caller's die names the probe,
+# instead of set -e ending the script silently inside the command substitution.
+http_code() { curl -s -o /dev/null -w '%{http_code}' "$1" || true; }
 
 check() {
     local label="$1" body code
@@ -83,6 +85,10 @@ check() {
     [ "$code" = 403 ] || die "[$label] anonymous LIST on qontinui-dev answered $code, want 403"
     code="$(http_code "$ENDPOINT/${SESSION_OUTPUT_COLD_BUCKET:-qontinui-session-output-cold}/ci/anon-probe.txt")"
     [ "$code" = 403 ] || die "[$label] anonymous GET on the cold-tier bucket answered $code, want 403"
+    # Remove the probes: this check may be run by hand against a live stack.
+    s3api delete-object --bucket qontinui-dev --key ci/anon-probe.txt >/dev/null
+    s3api delete-object --bucket "${SESSION_OUTPUT_COLD_BUCKET:-qontinui-session-output-cold}" \
+        --key ci/anon-probe.txt >/dev/null
 
     log "[$label] sccache stats server against this store"
     QONTINUI_S3_TEST_ENDPOINT="$ENDPOINT" QONTINUI_S3_TEST_REQUIRED=1 \

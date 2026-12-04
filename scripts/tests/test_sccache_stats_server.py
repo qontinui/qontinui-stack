@@ -430,6 +430,18 @@ class StubListingTests(unittest.TestCase):
         text = stats._prometheus_payload({"bucket": {"error": "HTTP 403"}, "local": {}})
         self.assertNotIn("sccache_bucket_objects", text)
 
+    def test_prometheus_payload_does_not_export_stale_totals_as_live(self) -> None:
+        text = stats._prometheus_payload({"bucket": {
+            "objects": 5, "size_bytes": 4454, "age_secs": 900.0,
+            "stale": True, "last_error": "HTTP 403"}, "local": {}})
+        self.assertNotIn("sccache_bucket_objects", text)
+        self.assertNotIn("sccache_bucket_size_bytes", text)
+        self.assertIn('sccache_bucket_totals_stale{bucket="qontinui-sccache"} 1', text)
+
+    def test_prometheus_payload_marks_fresh_totals_not_stale(self) -> None:
+        text = stats._prometheus_payload({"bucket": {"objects": 5, "size_bytes": 4454}, "local": {}})
+        self.assertIn('sccache_bucket_totals_stale{bucket="qontinui-sccache"} 0', text)
+
 
 LIVE_ENDPOINT = os.environ.get("QONTINUI_S3_TEST_ENDPOINT", "")
 LIVE_REQUIRED = os.environ.get("QONTINUI_S3_TEST_REQUIRED", "") == "1"

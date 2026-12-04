@@ -43,16 +43,19 @@ echo "[sccache] ensuring bucket ${BUCKET} at http://${ENDPOINT}"
 # answers 200 for an existing bucket; otherwise create it. Five tries at 2s
 # intervals covers cold start.
 i=0
-until aws --endpoint-url "http://${ENDPOINT}" s3api head-bucket --bucket "${BUCKET}" >/dev/null 2>&1 \
-    || aws --endpoint-url "http://${ENDPOINT}" s3api create-bucket --bucket "${BUCKET}" >/dev/null 2>&1; do
+bucket_err="$(mktemp)"
+until aws --endpoint-url "http://${ENDPOINT}" s3api head-bucket --bucket "${BUCKET}" >/dev/null 2>"${bucket_err}" \
+    || aws --endpoint-url "http://${ENDPOINT}" s3api create-bucket --bucket "${BUCKET}" >/dev/null 2>"${bucket_err}"; do
     i=$((i + 1))
     if [ "${i}" -ge 5 ]; then
-        echo "[sccache] FATAL: could not reach or create bucket ${BUCKET} at http://${ENDPOINT} after 5 attempts" >&2
+        echo "[sccache] FATAL: could not reach or create bucket ${BUCKET} at http://${ENDPOINT} after 5 attempts; last error:" >&2
+        cat "${bucket_err}" >&2
         exit 1
     fi
     echo "[sccache] bucket attempt ${i} failed; retrying in 2s"
     sleep 2
 done
+rm -f "${bucket_err}"
 echo "[sccache] bucket ${BUCKET} ready"
 
 # Configure local sccache daemon (used in Phase 6 by in-container builders).

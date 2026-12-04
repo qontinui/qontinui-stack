@@ -28,6 +28,14 @@
 # and `docker rm -fv minio-migrate-source` when it reports PASS (-v drops only
 # anonymous volumes; the named MinIO volume is kept).
 #
+# What PASS means: every key is present on both sides with the same size and the
+# same bytes (ETag, or an MD5 of the staged copy for a multipart ETag). It does
+# NOT cover object metadata: the copy goes through a local directory with
+# `aws s3 sync`, which keeps no Content-Type, Cache-Control, Content-Disposition
+# or x-amz-meta-* headers (the CLI re-guesses Content-Type from the extension),
+# and the verifier does not compare them. Where a bucket's objects depend on
+# their metadata, copy and check those headers separately.
+#
 # How the copy works. The aws CLI cannot sync between two endpoints in one
 # command, so each bucket is synced source -> a local staging dir -> dest
 # (`aws s3 sync` both legs). Uploads to the destination are forced single-part
@@ -183,7 +191,7 @@ for key in sorted(set(s) & set(d)):
         if h.hexdigest() != detag:
             problems.append(f"multipart object's bytes differ: {key}")
 status = "FAIL" if problems else "PASS"
-print(f"{status} objects={len(s)} dest_objects={len(d)} etag_plain={plain} etag_multipart_by_md5={multipart}")
+print(f"{status} objects={len(s)} dest_objects={len(d)} etag_plain={plain} etag_multipart_by_md5={multipart} metadata=not-copied-not-verified")
 for p in problems:
     print("  " + p)
 PY

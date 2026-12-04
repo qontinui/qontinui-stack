@@ -317,6 +317,16 @@ def _prometheus_payload(stats: dict) -> str:
     bucket = stats.get("bucket", {})
     objects = bucket.get("objects")
     size = bucket.get("size_bytes")
+    # A failed walk keeps the last good totals for /stats (marked `stale`), but a
+    # bare Prometheus gauge carries no such marker and coord reads only the
+    # number. So a stale total is NOT exported as a gauge — the series goes absent,
+    # exactly as before any walk succeeded — and the staleness is exported instead.
+    stale = bool(bucket.get("stale"))
+    lines.append("# HELP sccache_bucket_totals_stale 1 when the latest bucket walk failed and only older totals exist.")
+    lines.append("# TYPE sccache_bucket_totals_stale gauge")
+    lines.append(f'sccache_bucket_totals_stale{{bucket="{BUCKET}"}} {1 if stale else 0}')
+    if stale:
+        objects = size = None
     if isinstance(objects, int):
         lines.append("# HELP sccache_bucket_objects Object count in the shared sccache object-store bucket.")
         lines.append("# TYPE sccache_bucket_objects gauge")

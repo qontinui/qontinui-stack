@@ -178,7 +178,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: install boto3 and pytest
-        run: python -m pip install --quiet boto3==1.43.126 pytest
+        run: python -m pip install --quiet boto3==1.43.126 pytest==9.2.0
 
       - name: "arm 1: versitygw — start object-store and create the buckets"
         run: |
