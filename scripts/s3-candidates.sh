@@ -59,15 +59,16 @@ IDLE_SECS=30
 SKIP_CLIENTS=0
 CANDIDATES=()
 
-usage() { sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,43p' "$0" | sed 's/^# \{0,1\}//'; }
+need_value() { [ $# -ge 2 ] && [ -n "$2" ] || { echo "s3-candidates: $1 needs a value" >&2; usage >&2; exit 2; }; }
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --out-dir) OUT_DIR="$2"; shift 2 ;;
-        --work-dir) WORK_DIR="$2"; shift 2 ;;
-        --bin-cache) BIN_CACHE="$2"; shift 2 ;;
-        --candidate) CANDIDATES+=("$2"); shift 2 ;;
-        --idle-secs) IDLE_SECS="$2"; shift 2 ;;
+        --out-dir) need_value "$@"; OUT_DIR="$2"; shift 2 ;;
+        --work-dir) need_value "$@"; WORK_DIR="$2"; shift 2 ;;
+        --bin-cache) need_value "$@"; BIN_CACHE="$2"; shift 2 ;;
+        --candidate) need_value "$@"; CANDIDATES+=("$2"); shift 2 ;;
+        --idle-secs) need_value "$@"; IDLE_SECS="$2"; shift 2 ;;
         --skip-clients) SKIP_CLIENTS=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "s3-candidates: unknown argument $1" >&2; usage >&2; exit 2 ;;
@@ -92,9 +93,15 @@ lib() { python3 -I "$LIB" "$@"; }
 uvpy() { uv run --quiet --no-project --with "boto3==${BOTO3_PIN}" python "$@"; }
 log() { printf '[s3-candidates] %s\n' "$*" >&2; }
 
+mapfile -t PINNED_CANDIDATES < <(lib names --pins "$PINS" --section candidate)
+[ "${#PINNED_CANDIDATES[@]}" -gt 0 ] || { echo "s3-candidates: no [[candidate]] entries in $PINS" >&2; exit 2; }
 if [ "${#CANDIDATES[@]}" -eq 0 ]; then
-    mapfile -t CANDIDATES < <(lib names --pins "$PINS" --section candidate)
+    CANDIDATES=("${PINNED_CANDIDATES[@]}")
 fi
+for name in "${CANDIDATES[@]}"; do
+    printf '%s\n' "${PINNED_CANDIDATES[@]}" | grep -qxF -- "$name" \
+        || { echo "s3-candidates: unknown --candidate $name (pinned: ${PINNED_CANDIDATES[*]})" >&2; exit 2; }
+done
 
 # ── process bookkeeping: only PIDs this script started are ever signalled ──
 PIDS=()
@@ -142,10 +149,13 @@ fetch_pinned() {
     local PIN_VERSION PIN_URL PIN_SHA256 PIN_ARCHIVE PIN_BINARY PIN_ASSET
     eval "$(lib pin-env --pins "$PINS" --section "$section" --name "$name")"
     local why
-    if ! why="$(lib cooldown --pins "$PINS" --section "$section" --name "$name")"; then
-        log "REFUSING $name $PIN_VERSION: inside the release-age cooldown ($why)"
-        return 3
-    fi
+    local cd_rc=0
+    why="$(lib cooldown --pins "$PINS" --section "$section" --name "$name")" || cd_rc=$?
+    case "$cd_rc" in
+        0) ;;
+        3) log "REFUSING $name $PIN_VERSION: inside the release-age cooldown ($why)"; return 3 ;;
+        *) log "$name: the cooldown check itself failed (exit $cd_rc)"; return 1 ;;
+    esac
     # The cache saves only the download. The cached asset is re-hashed against
     # the pin on every use and the binary is unpacked afresh from it, so nothing
     # in the cache is trusted on the strength of a file saying it was verified.
@@ -587,8 +597,13 @@ if ! run_controls; then
     exit 1
 fi
 
-for name in "${CANDIDATES[@]}"; do
+# decide() reads a record for EVERY pinned candidate, so clear them all, not
+# only the ones this run selects: a subset rerun into a reused --out-dir must
+# never rank a stale record from an earlier run.
+for name in "${PINNED_CANDIDATES[@]}"; do
     rm -f "${OUT_DIR}/${name}".*.json "${OUT_DIR}/${name}.json"
+done
+for name in "${CANDIDATES[@]}"; do
     rc=0
     run_candidate "$name" || rc=$?
     case "$rc" in

@@ -114,6 +114,30 @@ class CooldownTests(unittest.TestCase):
         entry["cooldown_waiver"] = "CVE-0000-0000"
         self.assertTrue(lib.cooldown_verdict(entry, 14, dt.date(2026, 11, 30))[0])
 
+    def test_only_the_cooldown_verdict_exits_three(self) -> None:
+        """s3-candidates.sh reads exit 3 as 'inside the cooldown' and anything
+        else non-zero as a failed check, so an unknown name must not exit 3."""
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as d:
+            pins = Path(d) / "pins.toml"
+            pins.write_text(
+                'cooldown_days = 14\n[[candidate]]\nname = "alpha"\n'
+                'released_at = "2026-11-10"\npinned_at = "2026-11-20"\n'
+            )
+
+            def run(name: str) -> int:
+                return subprocess.run(
+                    [sys.executable, "-I", str(_MODULE_PATH), "cooldown", "--pins", str(pins),
+                     "--section", "candidate", "--name", name, "--today", "2026-11-30"],
+                    capture_output=True, text=True,
+                ).returncode
+
+            self.assertEqual(run("alpha"), 3)
+            rc = run("nosuch")
+            self.assertNotEqual(rc, 0)
+            self.assertNotEqual(rc, 3)
+
 
 class LicenceTests(unittest.TestCase):
     def test_source_available_markers_are_found(self) -> None:

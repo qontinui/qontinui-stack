@@ -307,6 +307,15 @@ class ConformanceRunTests(unittest.TestCase):
         self.assertEqual(result["executed"], 0)
         self.assertNotEqual(code, 0)
 
+    def test_seven_executions_of_one_operation_never_exit_zero(self) -> None:
+        # The broken stub passes `put`; seven puts are seven executions but one
+        # distinct operation, which must not read as the seven-of-seven pass.
+        with _StubServer("broken") as stub:
+            code, result = self._run(stub.endpoint, "--ops", ",".join(["put"] * 7))
+        self.assertEqual(result["executed"], 7)
+        self.assertEqual(result["verdict"], "FAIL")
+        self.assertNotEqual(code, 0)
+
     def test_a_passing_subset_never_exits_zero(self) -> None:
         with _StubServer("conforming") as stub:
             code, result = self._run(stub.endpoint, "--ops", "put,get")

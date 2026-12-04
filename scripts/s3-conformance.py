@@ -370,7 +370,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument(
         "--ops",
         default=",".join(ALL_OPS),
-        help="comma-separated subset to run (default: all seven). Fewer than seven can never exit 0.",
+        help="comma-separated subset to run (default: all seven). Fewer than seven DISTINCT operations can never exit 0.",
     )
     return p.parse_args(argv)
 
@@ -412,7 +412,9 @@ def main(argv: list[str] | None = None) -> int:
 
     executed = sum(1 for r in records if r.executed)
     passed = sum(1 for r in records if r.executed and r.verdict == PASS)
-    ok = executed >= REQUIRED_EXECUTED and passed == executed
+    # Distinct operations, not executions: --ops put,put,put,... must not pass.
+    distinct_passed = {r.op for r in records if r.executed and r.verdict == PASS}
+    ok = distinct_passed == set(ALL_OPS) and passed == executed
     result = {
         "schema": SCHEMA,
         "label": args.label,

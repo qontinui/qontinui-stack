@@ -11,7 +11,7 @@ Subcommands (``python3 -I s3_candidates_lib.py <cmd> ...``):
 
   pin-env --pins F --section candidate|client --name N   shell-quoted PIN_* assignments
   names --pins F --section candidate                     one name per line
-  cooldown --pins F --section S --name N [--today D]     exit 1 inside the cooldown
+  cooldown --pins F --section S --name N [--today D]     exit 3 inside the cooldown
   licence --pins F --name N --file LICENSE --out J       licence screen record
   ports N                                                N free loopback TCP ports
   rss --pid P --out J                                    idle RSS + process count of P's tree
@@ -103,7 +103,9 @@ def cmd_cooldown(a: argparse.Namespace) -> int:
     today = dt.date.fromisoformat(a.today) if a.today else dt.datetime.now(dt.timezone.utc).date()
     ok, why = cooldown_verdict(entry, int(doc.get("cooldown_days", 14)), today)
     print(why)
-    return 0 if ok else 1
+    # 3 = inside the cooldown. Any other non-zero (an unknown name, a missing
+    # field, a crash) is a failure of the check itself, not a cooldown verdict.
+    return 0 if ok else 3
 
 
 def classify_licence(text: str) -> tuple[str, list[str]]:
