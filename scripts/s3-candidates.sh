@@ -61,7 +61,9 @@ IDLE_SECS=30
 SKIP_CLIENTS=0
 CANDIDATES=()
 
-usage() { sed -n '2,44p' "$0" | sed 's/^# \{0,1\}//'; }
+# The header is every comment line after the shebang, up to the first line
+# that is not a comment, so the range cannot go stale when the header grows.
+usage() { awk 'NR == 1 { next } !/^#/ { exit } { print }' "$0" | sed 's/^# \{0,1\}//'; }
 need_value() { [ $# -ge 2 ] && [ -n "$2" ] || { echo "s3-candidates: $1 needs a value" >&2; usage >&2; exit 2; }; }
 
 while [ $# -gt 0 ]; do
@@ -89,6 +91,7 @@ mkdir -p "$OUT_DIR"
 OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 if [ -z "$WORK_DIR" ]; then WORK_DIR="$(mktemp -d -t s3-candidates.XXXXXX)"; fi
 mkdir -p "$WORK_DIR"; WORK_DIR="$(cd "$WORK_DIR" && pwd)"
+echo "s3-candidates: work dir ${WORK_DIR} (holds this run's throwaway credentials and logs; delete it after the run)" >&2
 BIN_CACHE="${BIN_CACHE:-${WORK_DIR}/bin-cache}"
 mkdir -p "$BIN_CACHE"
 
@@ -534,7 +537,18 @@ run_candidate() {
     fi
     log "$name up at $ENDPOINT (pid $CAND_PID); idling ${IDLE_SECS}s before the RSS read"
     sleep "$IDLE_SECS"
-    lib rss --pid "$CAND_PID" --out "${OUT_DIR}/${name}.idle.json" || { log "$name: idle RSS unreadable"; return 1; }
+    if ! lib rss --pid "$CAND_PID" --out "${OUT_DIR}/${name}.idle.json"; then
+        if ! kill -0 "$CAND_PID" 2>/dev/null; then
+            # The store died while idle: a recorded result for this candidate
+            # (not eligible), like a failed start, not a failure of the run.
+            log "$name exited during the idle wait; recorded as a start failure"
+            rm -f "${OUT_DIR}/${name}.idle.json"
+            write_fail "${OUT_DIR}/${name}.start.json" "exited during the ${IDLE_SECS}s idle wait" "$d"
+            assemble_record "$name"
+            return
+        fi
+        log "$name: idle RSS unreadable"; return 1
+    fi
     rc=0
     uvpy "$CONFORMANCE" --endpoint "$ENDPOINT" --access-key-env CAND_ACCESS_KEY --secret-key-env CAND_SECRET_KEY \
         --bucket "$BUCKET" --region "$REGION" --label "$name" --json-out "${OUT_DIR}/${name}.conformance.json" || rc=$?

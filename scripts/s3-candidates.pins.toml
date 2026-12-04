@@ -59,7 +59,9 @@ license_sha256 = "d789d433cc11da163273d1e39be2e8fa67642f9a58ef220d3f258fa9c14ef6
 governance = "forkable"
 governance_note = "single-maintainer-led project with a commercial enterprise edition; Apache-2.0, forkable; not foundation-governed"
 source_repo = "https://github.com/seaweedfs/seaweedfs"
-# 4.53 (2026-11-08T18:10Z) and 4.54 (2026-11-16) are inside the 14-day cooldown on 2026-11-22.
+# 4.54 (2026-11-16) is inside the 14-day cooldown on 2026-11-22. 4.53 (2026-11-08T18:10Z)
+# is 13.3 days old by timestamp but exactly 14 by the whole-day rule cooldown_verdict
+# applies, so the script would accept it; the rule, not the timestamp, governs.
 
 [[candidate]]
 name = "versitygw"
