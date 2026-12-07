@@ -332,6 +332,12 @@ class StatusReaderVerdicts(unittest.TestCase):
         self.assertEqual(self.m.read_deadman("o/r")["state"], "absent")
         self.m.gh = self._gh(1, "", wf404, repo_visible=False)
         self.assertEqual(self.m.read_deadman("o/r")["state"], "unknown", "a repo it cannot see is not absent")
+        def gh_timeout(args, timeout=60):
+            if args[:1] == ["api"]:
+                raise subprocess.TimeoutExpired(args, timeout)
+            return subprocess.CompletedProcess(args, 1, "", wf404)
+        self.m.gh = gh_timeout
+        self.assertEqual(self.m.read_deadman("o/r")["state"], "unknown", "a repo read that times out")
         self.m.gh = self._gh(1, "", "HTTP 502: Bad Gateway")
         self.assertEqual(self.m.read_deadman("o/r")["state"], "unknown")
         run = [{"databaseId": 7, "status": "completed", "conclusion": "success", "createdAt": self._iso(-300)}]

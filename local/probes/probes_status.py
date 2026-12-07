@@ -232,7 +232,10 @@ def read_deadman(repo: str) -> dict:
         # credential that cannot see the repo gets, so it means ABSENT only when
         # the same credential can read the repository itself.
         if "could not find any workflows" in err or ("404" in err and f"/workflows/{DEADMAN_WORKFLOW}" in err):
-            probe = gh(["api", f"repos/{repo}", "--jq", ".full_name"])
+            try:
+                probe = gh(["api", f"repos/{repo}", "--jq", ".full_name"])
+            except (OSError, subprocess.SubprocessError) as e:
+                return {"state": "unknown", "why": f"workflow 404, and the repository read failed ({e})"}
             if probe.returncode == 0 and probe.stdout.strip().lower() == repo.lower():
                 return {"state": "absent", "why": f"{DEADMAN_WORKFLOW} is not on {repo}'s default branch"}
         return {"state": "unknown", "why": f"gh run list exit {r.returncode}: {r.stderr.strip()[:200]}"}
