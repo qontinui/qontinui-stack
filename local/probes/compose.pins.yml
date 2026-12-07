@@ -1,0 +1,18 @@
+# The image pin for Gatus, the rack prober (local/probes; plan
+# 2026-12-06-in-house-services-beyond-aws-and-github, Phase 6).
+#
+# This compose file is the PIN CARRIER, not how the rack runs Gatus: Gatus
+# publishes no release binaries, so install.sh pulls this exact image by digest,
+# copies the static /gatus binary out of it, checks that binary against
+# probes.pins.toml `binary_sha256`, and runs it as a systemd user service in
+# substrate-probes.slice (256 MiB shared with vmalert). Keeping the pin here puts
+# it under scripts/tests/test_image_pins.py (pinned + 14-day cooldown), the
+# repo's one image-pin lint. `docker compose -f compose.pins.yml up` would also
+# run it, bound to loopback, but nothing on the rack does that.
+services:
+  gatus:
+    image: ghcr.io/twin/gatus:v5.38.0@sha256:085ed63da963728965d00a3c78aa6167e3bf135218485b893201758e079e8415 # released: 2026-10-28 pinned: 2026-12-07
+    ports:
+      - "127.0.0.1:8085:8085"
+    volumes:
+      - ./gatus/config.yaml:/config/config.yaml:ro

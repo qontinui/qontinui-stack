@@ -1,0 +1,38 @@
+# vmalert rules over the expiry probe's samples (local/probes/expiry/expiry_probe.py;
+# plan 2026-12-06-in-house-services-beyond-aws-and-github, Phase 6, now-list item 6).
+#
+# The probe runs every 6 hours and imports ONE sample per series per run, so every
+# expression reads `last_over_time(...[7h])`: an instant query's default lookback
+# (minutes) would find nothing between runs and the rules would never fire.
+#
+# Delivery: none (vmalert runs with -notifier.blackhole). A firing rule is an
+# ALERTS episode in VictoriaMetrics, nothing more, until the alert ingest door
+# carries alerts into coord.alerts (D20, D22).
+groups:
+  - name: qontinui-public-name-expiry
+    interval: 5m
+    rules:
+      - alert: QontinuiCertificateExpiresWithin30Days
+        expr: last_over_time(qontinui_probe_cert_expiry_timestamp_seconds[7h]) - time() < 30 * 86400
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.name }} serves a certificate that expires within 30 days (or has expired)"
+      - alert: QontinuiDomainExpiresWithin30Days
+        expr: last_over_time(qontinui_probe_domain_expiry_timestamp_seconds[7h]) - time() < 30 * 86400
+        labels:
+          severity: critical
+        annotations:
+          summary: "domain {{ $labels.domain }} (read for {{ $labels.name }}) expires within 30 days per RDAP"
+      - alert: QontinuiExpiryNotRead
+        expr: last_over_time(qontinui_probe_expiry_read_ok[7h]) == 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "the {{ $labels.kind }} expiry of {{ $labels.name }} could not be read at the last probe run (UNKNOWN, not healthy)"
+      - alert: QontinuiExpiryProbeSilent
+        expr: absent_over_time(qontinui_probe_expiry_last_run_timestamp_seconds[14h])
+        labels:
+          severity: warning
+        annotations:
+          summary: "the expiry probe has not reported for 14 hours: every expiry is UNKNOWN"

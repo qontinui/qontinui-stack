@@ -1,0 +1,19 @@
+# Every public name the rack probes watch: Gatus probes each over HTTPS, and the
+# expiry probe reads each one's certificate (TLS) and its registrable domain's
+# expiry (RDAP). One name per line; `#` starts a comment.
+#
+# Source: the Phase 7 edge census, qontinui-dev-notes
+# investigation-results/2026-12-06-in-house-services-extension/edge-census/latest.md
+# (2026-12-07T12:20Z), the names that resolve and serve. api.qontinui.com does
+# not resolve and is not listed; *.qontinui.io is a Vercel wildcard, so a name
+# resolving there is not by itself a served name. Adding a name here adds it to
+# both probes (scripts/tests/test_probes.py holds gatus/config.yaml to this list).
+qontinui.io
+www.qontinui.io
+api.qontinui.io
+coord.qontinui.io
+auth.qontinui.io
+qontinui.com
+www.qontinui.com
+qontinui.cloud
+www.qontinui.cloud

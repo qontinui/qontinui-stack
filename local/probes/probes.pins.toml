@@ -1,0 +1,43 @@
+# Pins for local/probes/install.sh -- the two third-party binaries of the rack
+# probes (plan 2026-12-06-in-house-services-beyond-aws-and-github, Phase 6).
+#
+# Release-age cooldown: `pinned_at - released_at` must be >= cooldown_days.
+# install.sh refuses an entry that is not, and scripts/tests/test_probes.py
+# asserts it, together with cooldown_days equal to test_image_pins.py's
+# COOLDOWN_DAYS so the two cannot drift.
+#
+# vmalert ships inside the VictoriaMetrics `vmutils` release tarball, at the
+# same version as the VictoriaMetrics the telemetry installer runs (1.155.0).
+# Gatus publishes NO release binaries (its GitHub releases carry no assets), only
+# images. Its binary is therefore taken from the pinned image: the image's pin
+# lives in local/probes/compose.pins.yml (linted by test_image_pins.py), and
+# `binary_sha256` below pins the static binary install.sh extracts from it.
+#
+# Both licences are Apache-2.0 (read at the pinned tag).
+
+cooldown_days = 14
+
+[[pin]]
+name = "vmalert"
+version = "1.155.0"
+released_at = "2026-10-26"
+pinned_at = "2026-12-07"
+url = "https://github.com/VictoriaMetrics/VictoriaMetrics/releases/download/v1.155.0/vmutils-linux-amd64-v1.155.0.tar.gz"
+sha256 = "b6181fc16cf19835706ea5d67215eea56c1fe87350fdfd82a5ff803ea2c1a907"
+sha256_source = "download; equals the release's vmutils-linux-amd64-v1.155.0_checksums.txt"
+binary = "vmalert-prod"
+binary_sha256 = "d1d1a8d2b04c2f9f32c37934b498ae1e5f031cb55fdf89ffb94eeaef57742171"
+license = "Apache-2.0"
+
+[[pin]]
+name = "gatus"
+version = "5.38.0"
+released_at = "2026-10-28"
+pinned_at = "2026-12-07"
+image = "ghcr.io/twin/gatus:v5.38.0@sha256:085ed63da963728965d00a3c78aa6167e3bf135218485b893201758e079e8415"
+image_amd64 = "ghcr.io/twin/gatus@sha256:20f9ae4963ea074521b8da7f438c797d571a58dc51b24abd08d218a6e17b0aca"
+sha256_source = "the image index digest read with `docker buildx imagetools inspect`; released_at is the GitHub release's published_at (image config Created 2026-10-28T20:48:25Z)"
+binary = "gatus"
+binary_path_in_image = "/gatus"
+binary_sha256 = "ae014cd995470c5995aec9b05ac155ebd03f242b7cc746f37de322783814f94a"
+license = "Apache-2.0"

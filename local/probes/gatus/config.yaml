@@ -1,0 +1,87 @@
+# Gatus, the rack's inside prober (plan 2026-12-06-in-house-services-beyond-aws-and-github,
+# Phase 6; D16, D17, D22). Installed by local/probes/install.sh.
+#
+# Binds loopback only (D33): the API and UI answer on 127.0.0.1:8085 and nothing
+# else. Results are held in memory (no rack PostgreSQL exists yet), so a restart
+# starts with no history, and a STOPPED Gatus has no answer at all -- every
+# reader (install.sh --reading, the heartbeat) reads that as UNKNOWN, never up.
+#
+# Delivery: none. No alerting provider is configured; paging waits on the
+# operator gate f087856b. The off-rack witness of THIS process is its heartbeat
+# (local/probes/probes_status.py heartbeat), read by the dead-man workflow.
+#
+# Every name in ../public-names.txt has exactly one endpoint here, named for it
+# (scripts/tests/test_probes.py enforces both directions). "up" means the name
+# answered over HTTPS with a certificate that verifies and a status in 200-499.
+# Both bounds are needed: a request that fails (an expired certificate, a refused
+# connection) reads [STATUS] 0, which `< 500` alone would count as up;
+# coord.qontinui.io is the exception and must answer /health with 200.
+storage:
+  type: memory
+web:
+  address: 127.0.0.1
+  port: 8085
+metrics: true
+endpoints:
+  - name: coord.qontinui.io
+    group: public
+    url: https://coord.qontinui.io/health
+    interval: 60s
+    conditions:
+      - "[STATUS] == 200"
+  - name: qontinui.io
+    group: public
+    url: https://qontinui.io/
+    interval: 60s
+    conditions:
+      - "[STATUS] >= 200"
+      - "[STATUS] < 500"
+  - name: www.qontinui.io
+    group: public
+    url: https://www.qontinui.io/
+    interval: 60s
+    conditions:
+      - "[STATUS] >= 200"
+      - "[STATUS] < 500"
+  - name: api.qontinui.io
+    group: public
+    url: https://api.qontinui.io/
+    interval: 60s
+    conditions:
+      - "[STATUS] >= 200"
+      - "[STATUS] < 500"
+  - name: auth.qontinui.io
+    group: public
+    url: https://auth.qontinui.io/
+    interval: 60s
+    conditions:
+      - "[STATUS] >= 200"
+      - "[STATUS] < 500"
+  - name: qontinui.com
+    group: public
+    url: https://qontinui.com/
+    interval: 60s
+    conditions:
+      - "[STATUS] >= 200"
+      - "[STATUS] < 500"
+  - name: www.qontinui.com
+    group: public
+    url: https://www.qontinui.com/
+    interval: 60s
+    conditions:
+      - "[STATUS] >= 200"
+      - "[STATUS] < 500"
+  - name: qontinui.cloud
+    group: public
+    url: https://qontinui.cloud/
+    interval: 60s
+    conditions:
+      - "[STATUS] >= 200"
+      - "[STATUS] < 500"
+  - name: www.qontinui.cloud
+    group: public
+    url: https://www.qontinui.cloud/
+    interval: 60s
+    conditions:
+      - "[STATUS] >= 200"
+      - "[STATUS] < 500"

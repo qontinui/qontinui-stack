@@ -23,3 +23,6 @@ seeds/
 # Operator-held secret files (none are consumed by docker-compose.yml today;
 # kept ignored so a local secret dropped here is never committed).
 secrets/
+
+# Python bytecode (local/probes tests import the probe scripts)
+__pycache__/
