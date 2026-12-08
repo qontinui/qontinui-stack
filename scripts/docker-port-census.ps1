@@ -179,6 +179,7 @@ function Write-Fail {
 }
 
 $script:ComposeProjects = @('qontinui-stack', 'qontinui-web', 'llama-swap')
+$script:DockerPsFormat = '{{.Names}}|{{.Ports}}|{{.Label `com.docker.compose.project`}}|{{.Label `com.docker.compose.service`}}'
 $script:ProcessPrefixes = @('qontinui-runner', 'qontinui_runner', 'qontinui-supervisor')
 $script:ComposeOwners = @('com.docker.backend', 'wslrelay')
 $script:CoverageFloor = 0.95
@@ -463,7 +464,12 @@ function Resolve-PortSets {
 
     # compose
     try {
-        $lines = & docker ps --format '{{.Names}}|{{.Ports}}|{{.Label "com.docker.compose.project"}}|{{.Label "com.docker.compose.service"}}' 2>$null
+        # The label keys are Go raw strings (backticks), never double quotes:
+        # Windows PowerShell 5.1, which the scheduler task runs, strips
+        # embedded double quotes from a native argument, so docker received
+        # {{.Label com.docker...}}, refused the template, and every tick of
+        # the census wrote ok=false with no compose port listed.
+        $lines = & docker ps --format $script:DockerPsFormat 2>$null
         if ($LASTEXITCODE -ne 0) { throw "docker ps exited $LASTEXITCODE" }
         foreach ($line in @($lines)) {
             if (-not $line) { continue }

@@ -404,6 +404,33 @@ def test_failed_connection_read_is_not_an_ok_tick(tmp_path):
     assert hb["ok"] is False
 
 
+_DOCKER_ARGS = r"""
+$ErrorActionPreference = 'Stop'
+. '{script}'
+$global:seen = @()
+function docker {{ $global:LASTEXITCODE = 0; $global:seen = @($args) }}
+$null = Resolve-PortSets -Extra @() -ProcNames @{{}} -Listeners @()
+$global:seen | ForEach-Object {{ "ARG:$_" }}
+"""
+
+
+def test_docker_ps_template_carries_no_double_quote(tmp_path):
+    # The scheduler task runs Windows PowerShell 5.1, which strips embedded
+    # double quotes from a native argument: a --format template quoting its
+    # label keys with " reached docker as {{.Label com.docker...}}, docker
+    # refused it, and every tick of the live census wrote ok=false with no
+    # compose port. pwsh 7 (these tests) passes the quotes through, so the
+    # shim checks the argument itself rather than docker's answer.
+    body = _DOCKER_ARGS.format(script=str(CENSUS).replace("'", "''"))
+    proc = pwsh("-Command", body)
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    args = [l[4:] for l in proc.stdout.splitlines() if l.startswith("ARG:")]
+    fmt = args[args.index("--format") + 1]
+    assert '"' not in fmt
+    assert "{{.Label `com.docker.compose.project`}}" in fmt
+    assert "{{.Label `com.docker.compose.service`}}" in fmt
+
+
 def test_live_sampler_lock_makes_a_second_run_an_overlap(tmp_path):
     # The lock is an exclusive create: a lock already held by a live process
     # (this test's own pid, started now) is never overwritten. The second run
