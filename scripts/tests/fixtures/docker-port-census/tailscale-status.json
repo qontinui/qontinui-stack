@@ -1,0 +1,26 @@
+{
+  "Self": {
+    "HostName": "stack-box",
+    "TailscaleIPs": [
+      "100.64.0.1"
+    ]
+  },
+  "Peer": {
+    "nodekey:aaa": {
+      "HostName": "peer-a",
+      "DNSName": "peer-a.example.ts.net.",
+      "TailscaleIPs": [
+        "100.64.0.2"
+      ],
+      "CurAddr": "192.168.8.21:41641"
+    },
+    "nodekey:bbb": {
+      "HostName": "peer-b",
+      "DNSName": "peer-b.example.ts.net.",
+      "TailscaleIPs": [
+        "100.82.0.10"
+      ],
+      "CurAddr": ""
+    }
+  }
+}

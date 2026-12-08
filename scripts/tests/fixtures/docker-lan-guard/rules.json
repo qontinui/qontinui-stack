@@ -1,0 +1,72 @@
+{
+  "profiles": [
+    {"Name": "Domain",  "LogFileName": "%systemroot%\\system32\\LogFiles\\Firewall\\pfirewall.log", "LogMaxSizeKilobytes": "4096", "LogAllowed": "False", "LogBlocked": "False"},
+    {"Name": "Private", "LogFileName": "%systemroot%\\system32\\LogFiles\\Firewall\\pfirewall.log", "LogMaxSizeKilobytes": "4096", "LogAllowed": "False", "LogBlocked": "False"},
+    {"Name": "Public",  "LogFileName": "%systemroot%\\system32\\LogFiles\\Firewall\\pfirewall.log", "LogMaxSizeKilobytes": "4096", "LogAllowed": "False", "LogBlocked": "False"}
+  ],
+  "rules": [
+    {
+      "Name": "TCP Query User{1A2B3C4D-0000-4000-8000-000000000001}D:\\qontinui-root\\qontinui-runner\\target\\debug\\qontinui-runner.exe",
+      "DisplayName": "qontinui-runner.exe",
+      "Direction": "Inbound", "Action": "Allow", "Enabled": "True", "Profile": "Public",
+      "Program": "D:\\qontinui-root\\qontinui-runner\\target\\debug\\qontinui-runner.exe",
+      "Protocol": "TCP", "LocalPort": "Any", "RemotePort": "Any", "LocalAddress": "Any", "RemoteAddress": "Any", "InterfaceAlias": "Any"
+    },
+    {
+      "Name": "UDP Query User{1A2B3C4D-0000-4000-8000-000000000002}D:\\qontinui-root\\qontinui-runner\\target\\release-checked\\qontinui_runner.exe",
+      "DisplayName": "qontinui_runner.exe",
+      "Direction": "Inbound", "Action": "Allow", "Enabled": "True", "Profile": "Public",
+      "Program": "D:\\qontinui-root\\qontinui-runner\\target\\release-checked\\qontinui_runner.exe",
+      "Protocol": "UDP", "LocalPort": "Any", "RemotePort": "Any", "LocalAddress": "Any", "RemoteAddress": "Any", "InterfaceAlias": "Any"
+    },
+    {
+      "Name": "TCP Query User{1A2B3C4D-0000-4000-8000-000000000003}D:\\qontinui-root\\qontinui-supervisor\\target-agent\\debug\\qontinui-supervisor.exe",
+      "DisplayName": "qontinui-supervisor.exe",
+      "Direction": "Inbound", "Action": "Allow", "Enabled": "True", "Profile": "Public",
+      "Program": "D:\\qontinui-root\\qontinui-supervisor\\target-agent\\debug\\qontinui-supervisor.exe",
+      "Protocol": "TCP", "LocalPort": "Any", "RemotePort": "Any", "LocalAddress": "Any", "RemoteAddress": "Any", "InterfaceAlias": "Any"
+    },
+    {
+      "Name": "TCP Query User{1A2B3C4D-0000-4000-8000-000000000004}C:\\Program Files\\Qontinui Runner\\qontinui-runner.exe",
+      "DisplayName": "qontinui-runner.exe",
+      "Direction": "Inbound", "Action": "Allow", "Enabled": "True", "Profile": "Public",
+      "Program": "C:\\Program Files\\Qontinui Runner\\qontinui-runner.exe",
+      "Protocol": "TCP", "LocalPort": "Any", "RemotePort": "Any", "LocalAddress": "Any", "RemoteAddress": "Any", "InterfaceAlias": "Any"
+    },
+    {
+      "Name": "TCP Query User{1A2B3C4D-0000-4000-8000-000000000005}C:\\program files\\docker\\docker\\resources\\com.docker.backend.exe",
+      "DisplayName": "Docker Desktop Backend",
+      "Direction": "Inbound", "Action": "Allow", "Enabled": "True", "Profile": "Public",
+      "Program": "C:\\program files\\docker\\docker\\resources\\com.docker.backend.exe",
+      "Protocol": "TCP", "LocalPort": "Any", "RemotePort": "Any", "LocalAddress": "Any", "RemoteAddress": "Any", "InterfaceAlias": "Any"
+    },
+    {
+      "Name": "UDP Query User{1A2B3C4D-0000-4000-8000-000000000006}C:\\program files\\docker\\docker\\resources\\com.docker.backend.exe",
+      "DisplayName": "Docker Desktop Backend",
+      "Direction": "Inbound", "Action": "Allow", "Enabled": "True", "Profile": "Public",
+      "Program": "C:\\program files\\docker\\docker\\resources\\com.docker.backend.exe",
+      "Protocol": "UDP", "LocalPort": "Any", "RemotePort": "Any", "LocalAddress": "Any", "RemoteAddress": "Any", "InterfaceAlias": "Any"
+    },
+    {
+      "Name": "{FE65E7DF-0000-4000-8000-000000000007}",
+      "DisplayName": "Qontinui Dev Ports",
+      "Direction": "Inbound", "Action": "Allow", "Enabled": "True", "Profile": "Any",
+      "Program": "Any",
+      "Protocol": "TCP", "LocalPort": ["1420", "8000", "9875-9900"], "RemotePort": "Any", "LocalAddress": "Any", "RemoteAddress": "Any", "InterfaceAlias": "Any"
+    },
+    {
+      "Name": "qontinui-stack-postgres-5433",
+      "DisplayName": "qontinui-stack canonical Postgres (5433/tcp)",
+      "Direction": "Inbound", "Action": "Allow", "Enabled": "True", "Profile": "Domain, Private",
+      "Program": "Any",
+      "Protocol": "TCP", "LocalPort": "5433", "RemotePort": "Any", "LocalAddress": "Any", "RemoteAddress": "192.0.2.0/24", "InterfaceAlias": "Any"
+    },
+    {
+      "Name": "qontinui-stack-coord-9870",
+      "DisplayName": "qontinui-stack coord service (9870/tcp)",
+      "Direction": "Inbound", "Action": "Allow", "Enabled": "True", "Profile": "Domain, Private",
+      "Program": "Any",
+      "Protocol": "TCP", "LocalPort": "9870", "RemotePort": "Any", "LocalAddress": "Any", "RemoteAddress": "192.0.2.0/24", "InterfaceAlias": "Any"
+    }
+  ]
+}
