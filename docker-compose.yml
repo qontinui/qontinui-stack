@@ -28,8 +28,26 @@
 #   redis://<host>:6380/0
 #   http://<host>:9100   (object store S3 API; there is no console port)
 #
-# <host> is the PC's LAN IP (typically 192.168.x.x), exposed to MSI laptop
-# and the third machine over LAN. Topology plan §9 Phase 2 covers exposure.
+# <host> is 127.0.0.1 on the stack box while QONTINUI_FLEET_BIND is unset.
+# Once it is set, the fleet ports (5433, 9100, 4223, 9870) listen ONLY on the
+# address it names (a fleet item gets no 127.0.0.1 twin: re-point, never
+# twin), so clients on this box, health probes included, dial that address
+# for them. Every published port below but redis's names its
+# host address and carries a `# bind: <loopback|fleet>; auth: <...>` comment.
+# `loopback` items bind 127.0.0.1 only. `fleet` items bind
+# ${QONTINUI_FLEET_BIND:-127.0.0.1}, so they stay on loopback until the box that
+# serves the fleet sets QONTINUI_FLEET_BIND to its tailnet address. Another
+# machine reaches the box only over the tailnet, and only when
+# QONTINUI_FLEET_BIND is set. The one exception: redis's 6380 has no declared
+# bind yet and still publishes on every interface, until the umbrella plan's
+# T34 phase binds it. Setting QONTINUI_FLEET_BIND to anything
+# other than loopback is a port exposure and needs non-default credentials:
+# `docker compose config --format json | python scripts/stack-exposure-check.py`
+# refuses a non-loopback bind paired with a committed default.
+# scripts/tests/test_published_ports.py enforces the per-item declarations.
+# Loopback items carry no `[::1]` twin yet: a twin is added only once a probe
+# on the stack box shows Docker Desktop publishing on [::1] reaches the
+# container. A fleet item never gets one.
 
 # ═══════════════════════════════════════════════════════════════════════════
 # `pids_limit: 4096` on every service — why, and why that number.
@@ -123,7 +141,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-qontinui_dev_password}
       POSTGRES_DB: ${POSTGRES_DB:-qontinui_db}
     ports:
-      - "${POSTGRES_PORT:-5433}:5432"
+      - "${QONTINUI_FLEET_BIND:-127.0.0.1}:${POSTGRES_PORT:-5433}:5432"  # bind: fleet; auth: password
     volumes:
       - canonical_postgres_data:/var/lib/postgresql/data
       # Bootstrap scripts run only on first container start (when the data
@@ -242,7 +260,7 @@ services:
       # — the remedy the entrypoint names on a filesystem without user xattrs.
       VGW_META_SIDECAR: ${VGW_META_SIDECAR:-}
     ports:
-      - "${S3_API_PORT:-9100}:9000"
+      - "${QONTINUI_FLEET_BIND:-127.0.0.1}:${S3_API_PORT:-9100}:9000"  # bind: fleet; auth: sigv4 (anonymous read: qontinui-dev)
     volumes:
       - canonical_object_store_data:/data
       - canonical_object_store_meta:/meta
@@ -310,7 +328,7 @@ services:
           -master.volumeSizeLimitMB=1024 -volume.max=200 \
           -filer -s3 -s3.port=9000 -s3.config=/tmp/s3-identities.json
     ports:
-      - "${S3_API_PORT:-9100}:9000"
+      - "${QONTINUI_FLEET_BIND:-127.0.0.1}:${S3_API_PORT:-9100}:9000"  # bind: fleet; auth: sigv4 (anonymous read: qontinui-dev)
     volumes:
       - canonical_object_store_fallback_data:/data
     networks:
@@ -489,9 +507,13 @@ services:
   #   3. Pre-stage a dormant sccache server (:4226) for Phase 6
   #      cloud-burst CI workers that will compile inside containers.
   #
-  # Port convention follows the rest of the stack: sccache default daemon
-  # port 4226 stays internal-only (host-mapped for Phase 6); stats HTTP at
-  # 4227 is host-exposed so coord on :9870 can scrape it over the LAN.
+  # Ports: the daemon's 4226 is NOT published. sccache binds its server to
+  # 127.0.0.1 whatever SCCACHE_SERVER_PORT says (sccache v0.19.0, the pinned
+  # SCCACHE_VERSION: src/commands.rs get_addr() -> src/net.rs
+  # SocketAddr::with_port, "IP part set to 127.0.0.1"), so a host mapping was
+  # a dead publish, and on the host it took 4226 from host sccache clients. Stats HTTP 4227 is
+  # published on loopback only; coord scrapes it on the compose network
+  # (http://sccache:4227), which needs no host port.
   # ───────────────────────────────────────────────────────────────────────
   sccache:
     build:
@@ -520,8 +542,7 @@ services:
       AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY:-qontinui_dev_s3_secret}
       SCCACHE_STATS_PORT: "4227"
     ports:
-      - "${SCCACHE_DAEMON_PORT:-4226}:4226"
-      - "${SCCACHE_STATS_PORT:-4227}:4227"
+      - "127.0.0.1:${SCCACHE_STATS_PORT:-4227}:4227"  # bind: loopback; auth: none
     healthcheck:
       # Hit 127.0.0.1 explicitly: alpine's busybox wget tries IPv6 (::1)
       # first for `localhost`, but Python's stdlib HTTPServer binds
@@ -615,8 +636,8 @@ services:
       BAZEL_REMOTE_S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY:-qontinui_dev_s3}
       BAZEL_REMOTE_S3_SECRET_ACCESS_KEY: ${S3_SECRET_KEY:-qontinui_dev_s3_secret}
     ports:
-      - "${BAZEL_REMOTE_HTTP_PORT:-9094}:8080"
-      - "${BAZEL_REMOTE_GRPC_PORT:-9095}:9092"
+      - "127.0.0.1:${BAZEL_REMOTE_HTTP_PORT:-9094}:8080"  # bind: loopback; auth: none
+      - "127.0.0.1:${BAZEL_REMOTE_GRPC_PORT:-9095}:9092"  # bind: loopback; auth: none
     volumes:
       - canonical_bazel_remote_data:/data
 
@@ -678,8 +699,8 @@ services:
       CLIENT_PASSWORD: ${NATS_CLIENT_PASSWORD:-qontinui_dev_nats}
       CLUSTER_PASSWORD: ${NATS_CLUSTER_PASSWORD:-qontinui_dev_nats_cluster}
     ports:
-      - "${NATS_CLIENT_PORT:-4223}:4222"
-      - "${NATS_MONITOR_PORT:-8223}:8222"
+      - "${QONTINUI_FLEET_BIND:-127.0.0.1}:${NATS_CLIENT_PORT:-4223}:4222"  # bind: fleet; auth: nats-user
+      - "127.0.0.1:${NATS_MONITOR_PORT:-8223}:8222"  # bind: loopback; auth: none
     volumes:
       - ./nats-config/nats-1.conf:/etc/nats/nats-1.conf:ro
       - canonical_nats_1_data:/data
@@ -766,9 +787,9 @@ services:
       # Cap the in-memory store so a runaway trace volume can't OOM the box.
       MEMORY_MAX_TRACES: "${JAEGER_MAX_TRACES:-50000}"
     ports:
-      - "${JAEGER_UI_PORT:-16686}:16686"
-      - "${OTLP_GRPC_PORT:-4317}:4317"
-      - "${OTLP_HTTP_PORT:-4318}:4318"
+      - "127.0.0.1:${JAEGER_UI_PORT:-16686}:16686"  # bind: loopback; auth: none
+      - "127.0.0.1:${OTLP_GRPC_PORT:-4317}:4317"  # bind: loopback; auth: none
+      - "127.0.0.1:${OTLP_HTTP_PORT:-4318}:4318"  # bind: loopback; auth: none
     healthcheck:
       # /api/services is the cheapest endpoint that proves the collector
       # is responsive — returns 200 with `{"data": null, ...}` when no
@@ -857,7 +878,7 @@ services:
       jaeger:
         condition: service_healthy
     ports:
-      - "${COORD_PORT:-9870}:9870"
+      - "${QONTINUI_FLEET_BIND:-127.0.0.1}:${COORD_PORT:-9870}:9870"  # bind: fleet; auth: jwt (some routes anonymous)
     environment:
       DATABASE_URL: postgres://${POSTGRES_USER:-qontinui_user}:${POSTGRES_PASSWORD:-qontinui_dev_password}@postgres:5432/${POSTGRES_DB:-qontinui_db}
       REDIS_URL: redis://:${REDIS_PASSWORD:-qontinui_dev_redis}@redis:6379/0
@@ -1049,5 +1070,6 @@ volumes:
 
 # Default network (`qontinui-stack_default`) is created automatically and
 # isolates this stack from the legacy qontinui-web stack. Connections from
-# the host (or LAN) target the published ports; in-stack services
+# the host (or, with QONTINUI_FLEET_BIND set, the tailnet) target the
+# published ports; in-stack services
 # (migrator → postgres) use service names.

@@ -18,13 +18,17 @@
 #                        against this store, REQUIRED (a skip fails).
 #
 # Environment: S3_ACCESS_KEY, S3_SECRET_KEY (the compose credentials),
-# S3_ENDPOINT (default http://127.0.0.1:${S3_API_PORT:-9100}), OUT_DIR for the
+# S3_ENDPOINT (default http://${QONTINUI_FLEET_BIND:-127.0.0.1}:${S3_API_PORT:-9100};
+# 9100 is a fleet port, so it listens only on QONTINUI_FLEET_BIND once that is
+# set), OUT_DIR for the
 # conformance JSON (default .). Needs the `aws` CLI, curl, python3 with boto3
 # and pytest. Exits non-zero on the first failed check.
+# QONTINUI_FLEET_BIND is read from the ENVIRONMENT only, not from .env:
+# export it, or `set -a; . ./.env; set +a` first, when .env sets it.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-ENDPOINT="${S3_ENDPOINT:-http://127.0.0.1:${S3_API_PORT:-9100}}"
+ENDPOINT="${S3_ENDPOINT:-http://${QONTINUI_FLEET_BIND:-127.0.0.1}:${S3_API_PORT:-9100}}"
 OUT_DIR="${OUT_DIR:-.}"
 : "${S3_ACCESS_KEY:?S3_ACCESS_KEY must be set}"
 : "${S3_SECRET_KEY:?S3_SECRET_KEY must be set}"

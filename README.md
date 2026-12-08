@@ -44,7 +44,9 @@ docker exec qontinui-canonical-redis redis-cli ping
 # Expected: PONG
 
 # Object store live, and the init sidecar created its buckets
-curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9100/health
+# 9100 is a fleet port: with QONTINUI_FLEET_BIND set in .env, export it here
+# too, since the port then listens only on that address
+curl -s -o /dev/null -w '%{http_code}\n' "http://${QONTINUI_FLEET_BIND:-127.0.0.1}:9100/health"
 # Expected: 200
 docker compose logs object-store-init | tail -1
 # Expected: object-store buckets qontinui-dev + ... ready
@@ -73,10 +75,46 @@ For `~/.qontinui/profiles.json` (`dev` profile):
 }
 ```
 
-`<host>` is `localhost` when this stack runs on the same machine as the runner,
-or the PC's LAN IP (typically `192.168.x.x`) when the runner is on the laptop or
-the third machine. Topology plan §9 Phase 2 covers LAN exposure (firewall +
-`pg_hba.conf` + Redis bind).
+`<host>` is `127.0.0.1` on the stack box while `QONTINUI_FLEET_BIND` is unset.
+Once it is set, the fleet ports (5433, 9100, 4223, 9870) listen ONLY on the
+address it names, not on `127.0.0.1` too: a fleet item gets no loopback twin
+(the plan's D9, "re-point, never twin"). So clients on the stack box itself,
+and the health probes above, must dial that address for those ports; the
+loopback ports stay on `127.0.0.1`. Every published port in
+`docker-compose.yml` names its host address and declares its class in a
+`# bind: <loopback|fleet>; auth: <...>` comment: `loopback` ports bind
+`127.0.0.1` only, and `fleet` ports (postgres, the object store, NATS's client
+port, coord) bind `${QONTINUI_FLEET_BIND:-127.0.0.1}`. Another machine reaches
+the box only over the tailnet, and only when `QONTINUI_FLEET_BIND` is set to the
+box's tailnet address. The one exception is redis's `6380`, which has no
+declared bind yet and still publishes on every interface until the umbrella
+plan's T34 phase binds it. Setting `QONTINUI_FLEET_BIND`
+to anything other than loopback is a port exposure and needs non-default
+credentials; check before recreating:
+
+```bash
+docker compose config --format json | python scripts/stack-exposure-check.py
+```
+
+It exits 1 when a non-loopback port is paired with a credential that still
+equals its committed default, when bazel-remote leaves loopback without
+`--htpasswd_file`, when a port with no authentication of its own (jaeger, the
+NATS monitor, the sccache stats) leaves loopback, or when a service runs with
+`network_mode: host`. It exits 2 when it cannot read its input.
+On the default stack it exits 1 naming `redis` / `REDIS_PASSWORD` only: redis's
+port has no declared bind yet, so it publishes on every interface, until redis
+gets its bind (the umbrella plan's T34 phase). Rotating `REDIS_PASSWORD` does
+not clear it: the every-interface finding on redis's port is unconditional. So
+it cannot be used as a pass/fail gate on a default stack until T34 lands.
+It also exits 1 for any port that binds every interface or an address outside
+the tailnet ranges (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`), credentials or not.
+
+Rotating the postgres password is `ALTER ROLE qontinui_user PASSWORD '...'` on
+the running database, then the new value in `.env`. `POSTGRES_PASSWORD` sets the
+role password only when the data volume is first initialised, so an env edit
+alone leaves the live role on the old password. The check cannot see the live
+role: when postgres leaves loopback with a non-default `POSTGRES_PASSWORD` it
+prints a `NOTE postgres:` line saying so.
 
 ## Operations
 

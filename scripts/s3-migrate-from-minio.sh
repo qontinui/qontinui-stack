@@ -56,7 +56,9 @@
 #
 # Options:
 #   --source-endpoint URL   the running old MinIO (required)
-#   --dest-endpoint URL     default http://127.0.0.1:${S3_API_PORT:-9100}
+#   --dest-endpoint URL     default http://${QONTINUI_FLEET_BIND:-127.0.0.1}:${S3_API_PORT:-9100}
+#                           (QONTINUI_FLEET_BIND is read from the environment
+#                           only: export it, or source .env, when .env sets it)
 #   --buckets "a b c"       default: qontinui-dev qontinui-session-output-cold
 #                           qontinui-bazel-remote qontinui-sccache
 #   --allow-missing "a b"   buckets that may be absent on the source
@@ -71,7 +73,7 @@
 set -euo pipefail
 
 SRC=""
-DST="http://127.0.0.1:${S3_API_PORT:-9100}"
+DST="http://${QONTINUI_FLEET_BIND:-127.0.0.1}:${S3_API_PORT:-9100}"
 BUCKETS="qontinui-dev qontinui-session-output-cold qontinui-bazel-remote qontinui-sccache"
 ALLOW_MISSING=""
 STAGING=""

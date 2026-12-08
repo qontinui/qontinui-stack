@@ -593,3 +593,23 @@ class MainCliTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CoordUrlDefaultTests(unittest.TestCase):
+    """The default follows the published fleet port: ${QONTINUI_FLEET_BIND:-127.0.0.1}:${COORD_PORT:-9870}."""
+
+    def test_defaults(self) -> None:
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("COORD_HTTP_URL", "QONTINUI_FLEET_BIND", "COORD_PORT")}
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(scbm._coord_url(), "http://127.0.0.1:9870")
+
+    def test_fleet_bind_and_coord_port(self) -> None:
+        env = {k: v for k, v in os.environ.items() if k != "COORD_HTTP_URL"}
+        env.update(QONTINUI_FLEET_BIND="100.64.0.9", COORD_PORT="9871")
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(scbm._coord_url(), "http://100.64.0.9:9871")
+
+    def test_explicit_url_wins(self) -> None:
+        with mock.patch.dict(os.environ, {"COORD_HTTP_URL": "https://coord.example/", "COORD_PORT": "1"}):
+            self.assertEqual(scbm._coord_url(), "https://coord.example")

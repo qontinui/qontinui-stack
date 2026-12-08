@@ -77,7 +77,9 @@ Exit codes:
         These are also reported on stderr with a single-line explanation.
 
 Environment overrides:
-    COORD_HTTP_URL                  (default ``http://localhost:9870``)
+    COORD_HTTP_URL                  (default ``http://${QONTINUI_FLEET_BIND:-127.0.0.1}:${COORD_PORT:-9870}``;
+                                    QONTINUI_FLEET_BIND is read from the environment
+                                    only -- export it, or source the stack's .env)
     QONTINUI_MACHINE_JSON_PATH      (default ``~/.qontinui/machine.json``)
     QONTINUI_MCP_JSON               (default: walk up from cwd for ``.mcp.json``)
 
@@ -115,7 +117,11 @@ from typing import Any
 
 
 def _coord_url() -> str:
-    return os.environ.get("COORD_HTTP_URL", "http://localhost:9870").rstrip("/")
+    # coord's 9870 is a fleet port: once QONTINUI_FLEET_BIND is set it listens
+    # only on that address, so the default follows it
+    host = os.environ.get("QONTINUI_FLEET_BIND") or "127.0.0.1"
+    port = os.environ.get("COORD_PORT") or "9870"  # compose publishes ${COORD_PORT:-9870}
+    return os.environ.get("COORD_HTTP_URL", f"http://{host}:{port}").rstrip("/")
 
 
 def _machine_json_path() -> Path:
@@ -510,7 +516,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--coord-url",
         help=(
             "Override $COORD_HTTP_URL. "
-            "Default: $COORD_HTTP_URL or http://localhost:9870."
+            "Default: $COORD_HTTP_URL or http://${QONTINUI_FLEET_BIND:-127.0.0.1}:${COORD_PORT:-9870}."
         ),
     )
     p.add_argument(
