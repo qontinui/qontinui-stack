@@ -144,6 +144,244 @@ docker compose logs -f redis
 docker compose logs -f object-store
 ```
 
+## LAN exposure
+
+A port published without a host address (`"5433:5432"`) listens on every
+interface. Per the plan's measured evidence for the stack box (Docker Desktop
+for Windows, 2026-12-07) the listener was `com.docker.backend.exe` (plus `wslrelay` on
+`::1`), and the Windows "allow access" prompt had left an inbound Allow pair (TCP and UDP "Query User" rules)
+for that program on any port and any remote address. So the LAN reaches every
+such port, whatever the compose file intended. The plan's decision D1
+(`2026-12-07-spaceship-docker-published-ports-reach-the-lan`) is that there is
+no LAN class of exposure: a port is either loopback or fleet (tailnet),
+declared where it is published. The compose-file half of that landed in
+the plan's Phase 5 pull request (qontinui/qontinui-stack#127), not in this
+change; this change deletes the old subnet-scoped allow script
+(`scripts/open-firewall-lan.ps1`) and adds the host-side scripts below.
+
+Two Windows-only scripts handle the host side, written for Windows
+PowerShell 5.1 and pwsh 7. The tests run pwsh 7 and simulate 5.1's
+non-enumerating `ConvertFrom-Json`; neither script has been run on 5.1.
+
+**`scripts/docker-port-census.ps1`** finds out who actually uses the ports,
+before anything is rebound or blocked. Container logs cannot answer that:
+Docker's forwarder rewrites a client's address to the compose gateway. The
+host's connection table sees the real peer.
+
+- `-Sample -AlignSeconds 600 -IntervalSeconds 5 -OutDir <dir> [-ExtraPorts <list>]`
+  runs unelevated, as a runner scheduler task every 10 minutes. It samples
+  until 2 s before the next 600 s boundary, so runs never overlap; a run that
+  finds a live `sampler.lock` logs `overlap` and exits. Each tick records a
+  heartbeat and one line per established inbound connection to the
+  qontinui-stack, qontinui-web and llama-swap compose ports, the dev ports
+  (default `1420,8000,8770,9875-9900`) and any port a runner or supervisor
+  listens on off loopback. Each connection is classed `lan`, `tailnet`, `wsl`,
+  `loopback-v4`, `loopback-v6` or `other`; a loopback row names its client
+  process, or `UNKNOWN`.
+- `-Summarize -OutDir <dir> -WindowHours <h> [-FirewallLog <path>]` writes
+  `verdict.json`: per port, its source, the heartbeat coverage of the window,
+  the consumers by class with first and last seen, and a verdict of `NONE`,
+  `WSL`, `TAILNET`, `LAN`, `OTHER` or `UNKNOWN`. Coverage below 0.95, a
+  watched port with no heartbeat in the window, or a requested firewall log
+  whose state is not `ok`, reads `UNKNOWN`, never `NONE`. With B a quarter of
+  the window, capped at one hour, the log states are: `empty`, `unreadable`,
+  `not_growing` (last line over B before the end), `rotated_during_read`
+  (`pfirewall.log.old` changed, or the live file was re-created or shrank,
+  while it was being read, twice running), `partial` (its earliest
+  line, reading `pfirewall.log.old` too, is later than the window start),
+  `events_lost` (an `INFO-EVENTS-LOST` record in the window: the firewall
+  dropped records), `unparsed_lines` (any line the reader cannot class: no
+  date, an unknown action or path, not 17 or 18 fields, an unknown protocol,
+  a bad port or address, or a stamp within an hour of the window that falls
+  in the repeated local hour of a daylight-saving fall-back: the log
+  records local time with no offset, so such a stamp is not guessed),
+  `allowed_not_logged` (no inbound `RECEIVE` `ALLOW` line in the window, or
+  the first one over B after its start, or the last one over B before its
+  end, or two consecutive ones over B apart; `DROP` lines do not fill a gap
+  and outbound `SEND` `ALLOW` lines do not count -- `-Apply -Scope` leaves
+  `LogAllowed` as it finds it, and `-Apply -LogOnly` turns it on), else
+  `ok`; `allowed_span` reports the first and last
+  in-window inbound `ALLOW` beside `log_span`. That density counts any
+  inbound `ALLOW` (loopback and UDP included), so it shows only that
+  `ALLOW` logging is on somewhere; what carries `NONE` is each heartbeat's
+  per-profile `LogAllowed` reading below. `NONE` also needs a
+  `-FirewallLog` (the 5 s snapshots see only established connections, so a
+  short-lived one can be missed), and every heartbeat in the window must
+  carry the sampler's `log_allowed` reading (`Get-NetFirewallProfile
+  -PolicyStore ActiveStore`, the effective setting including Group Policy)
+  with `LogAllowed` True (a JSON boolean) on the Domain, Private and Public
+  profiles, and every profile's `LogFileName` (recorded expanded) must be
+  the `-FirewallLog` path itself (full path, case-insensitive), and every
+  profile's firewall must be on (`enabled`, the profile's `Enabled` as a
+  JSON boolean, True on all three: a profile that is off enforces nothing
+  and logs nothing); a False, a null, a missing reading or another log file
+  reads `UNKNOWN` (`log_allowed_heartbeats` counts them,
+  `firewall_enabled_unconfirmed` the heartbeats with a profile not on). A
+  heartbeat without an `enabled` key, or with one that is not an object of
+  booleans or nulls, is malformed. Coverage is compared with 0.95
+  unrounded (the reported value is rounded to four places). A relative
+  `-OutDir` or `-FirewallLog` is resolved once against PowerShell's current
+  location. Each census line is parsed on its
+  own as exactly one JSON value (a lone `null`, `[]` or `[{...}]` is one
+  malformed value; a line with a comment, a single-quoted string or an
+  unclosed string is malformed, so no line can hide its neighbour).
+  `-Summarize` first replaces any earlier `verdict.json` with a
+  `census_state: error` document, before any check that can refuse, and
+  writes the final verdict through a temp file and a replace; a refused or
+  failed run therefore never leaves an earlier `NONE` standing, and when the
+  old file cannot be replaced it exits 2 saying so. A parameter-binding
+  error stops PowerShell before the script runs and cannot do this. A line that does not parse, or parses but is not a record the
+  summary understands (not an object, an unknown event, a missing or invalid
+  `ts`, a `ts` more than a day from its file's day, any number that is not
+  finite, a bare `NaN` / `Infinity` / unquoted word that PowerShell 7's
+  lenient parser would accept, a heartbeat without an
+  interval of 1..60 seconds and a ports list, a `log_allowed` that is not an
+  object of JSON booleans, a `log_files` that is not an object of strings, a
+  start whose `wsl_subnets` are not valid CIDRs, a conn without a valid port
+  and remote), counts in `malformed_lines` (and every threshold that can
+  admit `NONE` -- coverage, the log gap bound, the log's first and last
+  lines -- is written so a NaN fails it) and
+  reads `UNKNOWN` rather than `NONE`; a heartbeat counts as covered only
+  when `ok` is the JSON value `true`. Both readers skip a record only for a
+  reason on an enumerated allow-list (`$script:SkipTags` in the script: a
+  header, outside the window, the host's own `SEND`, a protocol other than
+  TCP, a loopback/multicast/broadcast destination, a `DROP` elsewhere, an
+  untracked port, a loopback source); a test fails on any other skip.
+  Those are the checks made, no more. A window with no heartbeat, or no port, writes
+  `census_state` `no_runs` / `no_ports` and exits 3. A `-LanCidrs` or
+  `-TailnetCidrs` entry without a valid `/prefix` is refused (exit 2; the
+  guard's `-LanCidrs` too). Summarize reads census files while the sampler
+  may be appending (shared read/write), and the sampler retries a failed
+  append briefly, then marks the tick not ok instead of dying. Every
+  connection is re-classified at summarize time with the `-LanCidrs` and
+  `-TailnetCidrs` in effect, which `verdict.json` reports. A 32 MB log with allowed connections logged rarely spans the
+  default 168 h even with the `.old` file, so a `-FirewallLog` summary over
+  that window usually reads `UNKNOWN` (`partial`); the run prints the span
+  the log covers (also `log_span` in the file), so pick a `-WindowHours`
+  inside it. With `-FirewallLog`, `verdict.json` also carries
+  `host_addresses`: the addresses the destination filter used and their
+  source (read at summarize time unless `-HostAddresses` names them), and per
+  port `dropped_inbound`: the count and sources of DROP lines from LAN or
+  tailnet addresses, i.e. who a block breaks. It does not change the verdict. Firewall-log lines count only when they are inbound TCP addressed to
+  one of the host's own addresses: the summarize-time (or `-HostAddresses`)
+  set plus every address the sampler recorded in its start and heartbeat
+  events in the window (`host_addresses.recorded_in_window`). An inbound TCP
+  `ALLOW` to a tracked port addressed to some other unicast address makes
+  that port `UNKNOWN` unless it already reads `LAN`. Other plans read this file, so its shape is
+  a contract.
+
+**`scripts/docker-lan-guard.ps1`** is the host backstop. The durable control
+is a loopback bind in the compose file; the guard covers what a bind does not.
+It never creates an Allow rule.
+
+- `-Check -Stage <Log|Block> [-Scope <Docker|All>] [-InterfaceAlias <alias>] [-LanCidrs <list>]`
+  (unelevated, read-only; it reads the firewall's ActiveStore, so a Group
+  Policy setting or rule is what it judges) checks that firewall logging is on at
+  `C:\ProgramData\qontinui\firewall\pfirewall.log` and growing. With
+  `-Stage Block` it also checks that the block rules are in force, for the
+  running `com.docker.backend` path, on the guarded interface: `-InterfaceAlias`,
+  else the interface the last `-Apply` recorded in `guard-state.json` (only
+  when that file passes the `-Revert` owner check), else
+  the one holding the IPv4 default route. That interface must exist, be up
+  and hold a routable address, and no `qontinui-stack-*` rule may be left.
+  Another up hardware adapter holding a routable address is drift, and so is
+  a virtual one (a `vEthernet` external switch, say) holding an address in
+  `-LanCidrs` (default `192.168.8.0/24`, the LAN in the plan's measured evidence); a
+  WSL/Default-switch NAT address or a tailnet is not. `-Scope All` also
+  checks the dev-ports block and reports any Query-User allow for a runner or
+  supervisor build under a cargo `target*` directory as drift, and any
+  Query-User Block rule for one. Exit 0 OK, 1 drift, 2 UNKNOWN.
+- `-Apply -LogOnly` (elevated) records the prior logging settings and turns
+  logging on. It takes no `-Scope`.
+- `-Apply -Scope <Docker|All> [-InterfaceAlias <alias>]` (elevated) blocks
+  inbound to `com.docker.backend.exe` on that interface (TCP and UDP rules
+  `qontinui-docker-lan-block-tcp` / `-udp`) and removes the `qontinui-stack-*`
+  rules. An explicit block outranks every allow rule except one with
+  `OverrideBlockRules` (an authenticated bypass), so the Docker Desktop
+  prompt pair stays in place and is overridden on that interface only.
+  `-Check` reports an enabled inbound allow with `OverrideBlockRules` as
+  drift, and one whose `OverrideBlockRules` was not read as `UNKNOWN` when
+  it is for the Docker backend or any program, or its TCP ports meet a
+  guarded dev port (any program). `-Check` also reports a profile whose
+  firewall is off (`Enabled` not True in the ActiveStore) as drift, and one
+  whose `Enabled` was not read as `UNKNOWN`. `-BackendPath` must be an
+  absolute path. `-Scope All`
+  adds `qontinui-dev-ports-lan-block` (TCP 1420, 8000, 9875-9900) and removes
+  the Query-User allows for target-directory builds. It refuses a default
+  route on a `Tailscale*` or `vEthernet*` interface unless `-InterfaceAlias`
+  names one, and refuses, changing nothing, an interface that is not an
+  existing Up adapter, or a `-BackendPath` whose file name is not
+  `com.docker.backend.exe`. Every removed rule is saved first. A guard rule narrowed in any
+  way (a port, an address, a profile, an interface) is replaced, and `-Check`
+  reports it as drift.
+- **`-Scope All` is not LAN-only.** The target-build Query-User allows it
+  removes apply on every interface, so removing them can cut tailnet, WSL or
+  other reach to those runner and supervisor builds on any port outside the
+  "Qontinui Dev Ports" allow (TCP 1420, 8000, 9875-9900), until `-Revert`.
+  With the allow gone, the Windows prompt re-appears when such a build
+  listens, and a Cancel there writes a Query-User Block rule for it on every
+  interface, tailnet included. `-Check -Scope All` reports that rule;
+  `-Revert` does not remove it. The plan specifies the removal; `-Apply
+  -Scope All` prints this warning.
+- `-Revert` (elevated) first re-creates every removed rule from
+  `C:\ProgramData\qontinui\firewall\guard-state.json`, then removes the
+  three guard rules (and any `<name>-replaced` an interrupted replace left),
+  then restores logging, so a failed re-create leaves the blocks in place. It refuses, changing
+  nothing, when that file is not owned by SYSTEM or Administrators or lists a
+  rule `-Apply` would not have removed, or when the guard directory or its
+  parent is a reparse point or not owned by SYSTEM or Administrators, or
+  when either grants write, delete or permission rights to anyone but
+  SYSTEM, Administrators or the firewall service. `-Apply` resets both
+  directories' ACLs (inheritance off: SYSTEM and Administrators full
+  control, BUILTIN\Users read, plus `NT SERVICE\mpssvc` full control on the
+  guard directory, which writes the log), in that order: the parent is
+  hardened and re-checked before the guard directory is created, and the
+  guard directory is re-checked (not a reparse point, admin-owned) just
+  before its ACL is set. Every item already inside it (`pfirewall.log`, its
+  `.old`, anything else) not owned by SYSTEM, Administrators or the firewall
+  service, or writable by anyone else, is taken over by Administrators and
+  made to inherit the hardened ACL; a reparse-point child, a file child
+  with more than one hard link (or whose link count cannot be read), or a
+  directory child that fails those checks, is refused rather than taken
+  over (resetting a hard link would re-own its target elsewhere). A
+  `pfirewall.log` or `pfirewall.log.old` that does not grant BUILTIN\Users
+  read (the unelevated `-Check` and census read it) is reset to inherit
+  that grant, and fails the after-check if it still lacks it; the owner and
+  the ACL the firewall service gives these files are UNMEASURED. And the
+  after-check and `-Revert` refuse such a child too. A directory `-Apply`
+  creates itself is set owned by Administrators right away; one that
+  already exists must already be. Each directory is re-read (exists, a directory, not a reparse
+  point, admin-owned) immediately before its ACL is set, and each file
+  immediately before its reset. A swap in the microseconds between that
+  re-read and the ACL write is not excluded (Set-Acl acts on a path); the
+  final re-read reports what the filesystem then holds. All of
+  them are then re-read, and `-Apply` refuses if any principal other than
+  those three can still write, or if the guard directory or a child lacks a
+  write grant for the firewall service or has a Deny entry for it.
+  `-Revert` checks trust only: it refuses a foreign writer, an untrusted
+  owner, a hard link, a reparse point or a directory child the same way,
+  but a missing BUILTIN\Users read on the logs or a missing firewall-service
+  write grant is printed as a `WARNING:` line and `-Revert` goes on (a log
+  rotation can leave them unmet, and that must not block the way out).
+  UNMEASURED: the owner the firewall
+  service gives `pfirewall.log` and `pfirewall.log.old` when it creates or
+  rotates them has not been read on a real host (measure it with
+  `(Get-Acl C:\ProgramData\qontinui\firewall\pfirewall.log).Owner`); for
+  those two names only, LOCAL SERVICE and NETWORK SERVICE are also accepted
+  as owner, while no other principal can write the file. The parent's ACL
+  is inheritable, so hardening `C:\ProgramData\qontinui` also applies to
+  every item under it that inherits (any other qontinui folder there
+  becomes writable by SYSTEM and Administrators only). BUILTIN\Users read lets the
+  unelevated `-Check` and census read the log. The state
+  file is written owned by Administrators, and `-Apply` sets
+  Administrators as owner of it and of `C:\ProgramData\qontinui`, and refuses
+  either when it is a reparse point or already owned by anyone but SYSTEM or
+  Administrators.
+- `-Plan <ApplyLog|ApplyDocker|ApplyAll|Revert> -InterfaceAlias <a> -BackendPath <p> -RulesJson <file>`
+  prints the exact cmdlet lines a verb would run, reading the rules from a
+  JSON file instead of the firewall. It changes nothing and runs anywhere
+  `pwsh` does; `scripts/tests/test_docker_lan_guard.py` runs it in CI.
+
 ## Object store
 
 `object-store` is [versitygw](https://github.com/versity/versitygw) v1.11.0
@@ -159,8 +397,10 @@ head, delete, multipart, presign, create-if-absent) and both real clients
 The CI job `s3 store conformance` re-runs that subset on every PR, against the
 store and against its fallback.
 
-- **No console port.** The S3 API stays on 9100. 9101 is gone, and
-  `scripts/open-firewall-lan.ps1` removes its old rule. qontinui-runner's env
+- **No console port.** The S3 API stays on 9100. 9101 is gone. Its old
+  `qontinui-stack-*` firewall rule, like every rule of that retired pattern,
+  is removed by `scripts/docker-lan-guard.ps1 -Apply` (see
+  [LAN exposure](#lan-exposure)). qontinui-runner's env
   collector (`src-tauri/src/env_agent/collectors.rs`, `KNOWN_DEV_PORTS`) still
   probes the legacy qontinui-web ports 9000/9001 under the names `minio_api` /
   `minio_console`. Those names are kept because renaming them would change the
