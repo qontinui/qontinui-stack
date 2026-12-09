@@ -161,6 +161,7 @@ param(
     [switch]$Summarize,
     [int]$AlignSeconds = 600,
     [int]$IntervalSeconds = 5,
+    [ValidateRange(-1, 3600)]
     [int]$LockWaitSeconds = -1,
     [string]$OutDir,
     [string]$ExtraPorts = '1420,8000,8770,9875-9900',
@@ -659,12 +660,15 @@ function Invoke-SampleMode {
     # runs racing for it cannot both win. A lock whose holder is dead, or
     # older than one alignment period (a run never outlives one, so its pid
     # may have been reused), is deleted and the create retried once.
-    $lockJson = ConvertTo-Json -InputObject @{ pid = $PID; run = $run; started = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() } -Compress
     $taken = $false
     $waitBound = if ($LockWaitSeconds -ge 0) { $LockWaitSeconds } else { [Math]::Min(90, [int]($AlignSeconds / 6)) }
     $waitStart = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     $waited = 0
     for ($attempt = 0; $attempt -lt 2 -and -not $taken; $attempt++) {
+        # Stamped per attempt: a run that waited for the lock must not carry a
+        # `started` from before the wait, or a later waiter would judge its
+        # live lock stale (older than AlignSeconds + 60).
+        $lockJson = ConvertTo-Json -InputObject @{ pid = $PID; run = $run; started = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() } -Compress
         try {
             $fs = New-Object System.IO.FileStream($lock, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)
             try {
@@ -673,6 +677,7 @@ function Invoke-SampleMode {
             }
             finally { $fs.Close() }
             $taken = $true
+            $waited = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $waitStart
         }
         catch [System.IO.IOException] {
             $holder = $null

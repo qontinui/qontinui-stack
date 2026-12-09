@@ -492,6 +492,7 @@ def test_a_live_holder_is_waited_for_so_start_jitter_costs_no_period(tmp_path):
     assert "overlap" not in kinds, kinds
     start = next(e for e in events if e["event"] == "start")
     assert start["waited"] >= 1
+    assert start["align_end"] == start["ts"] + 2 - 2
     assert not lock.exists()
 
 
