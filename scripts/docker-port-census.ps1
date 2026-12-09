@@ -720,10 +720,12 @@ function Invoke-SampleMode {
     }
 
     try {
-        $extra = ConvertFrom-PortList $ExtraPorts
-        $wsl = Get-WslSubnets
+        # The window starts at acquisition, before the probes below, so the
+        # lock is held for the window plus only the 2 s margin.
         $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
         $end = Get-SampleWindowEnd -Now $now -AlignSeconds $AlignSeconds
+        $extra = ConvertFrom-PortList $ExtraPorts
+        $wsl = Get-WslSubnets
         $startAddrs = $null
         try { $startAddrs = @(Get-NetIPAddress -ErrorAction Stop | ForEach-Object { "$($_.IPAddress)" }) } catch { $startAddrs = $null }
         [void](Add-CensusLine $OutDir @{ event = 'start'; ts = $now; run = $run; pid = $PID; wsl_subnets = @($wsl); lan_cidrs = $LanCidrs; align_end = $end; waited = $waited; host_addresses = $startAddrs })

@@ -481,10 +481,10 @@ def test_a_live_holder_is_waited_for_so_start_jitter_costs_no_period(tmp_path):
     out.mkdir()
     lock = out / "sampler.lock"
     lock.write_text(json.dumps({"pid": os.getpid(), "run": "holder", "started": int(time.time())}))
-    threading.Timer(3.0, lambda: lock.unlink()).start()
+    threading.Timer(6.0, lock.unlink).start()  # well after pwsh starts and finds it held
     proc = pwsh(
         "-File", str(CENSUS), "-Sample", "-OutDir", str(out),
-        "-AlignSeconds", "2", "-IntervalSeconds", "1", "-LockWaitSeconds", "20",
+        "-AlignSeconds", "2", "-IntervalSeconds", "1", "-LockWaitSeconds", "30",
     )
     assert proc.returncode == 0, proc.stderr
     events = [json.loads(l) for f in out.glob("census-*.jsonl") for l in f.read_text().splitlines() if l.strip()]
