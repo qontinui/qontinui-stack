@@ -882,6 +882,13 @@ services:
     environment:
       DATABASE_URL: postgres://${POSTGRES_USER:-qontinui_user}:${POSTGRES_PASSWORD:-qontinui_dev_password}@postgres:5432/${POSTGRES_DB:-qontinui_db}
       REDIS_URL: redis://:${REDIS_PASSWORD:-qontinui_dev_redis}@redis:6379/0
+      # AC gate (qontinui-coord crates/coord/src/ac_gate.rs:111) reads this, then
+      # BAZEL_REMOTE_HTTP_URL, then falls back to http://localhost:9094 -- which
+      # inside this container is the container itself, so the gate would never
+      # hit and (check_ac turns a connect error into a Miss) say nothing. In-stack
+      # consumers use the compose-network name (.env.example:65). No depends_on:
+      # the gate fails open.
+      QONTINUI_BAZEL_REMOTE_URL: http://bazel-remote:8080
       # Single-URL form (Gap 2 workaround, 2026-05-17). async-nats 0.48's
       # connect(&str) treats a comma-separated NATS_URL as ONE URL and
       # fails to parse the second host's `:4222` as a port; the existing
