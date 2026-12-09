@@ -443,7 +443,10 @@ def test_live_sampler_lock_makes_a_second_run_an_overlap(tmp_path):
     lock = out / "sampler.lock"
     held = json.dumps({"pid": os.getpid(), "run": "holder", "started": int(time.time())})
     lock.write_text(held)
-    proc = pwsh("-File", str(CENSUS), "-Sample", "-OutDir", str(out), "-AlignSeconds", "600", "-IntervalSeconds", "5")
+    proc = pwsh(
+        "-File", str(CENSUS), "-Sample", "-OutDir", str(out),
+        "-AlignSeconds", "600", "-IntervalSeconds", "5", "-LockWaitSeconds", "2",
+    )
     assert proc.returncode == 0, proc.stderr
     assert "overlap" in proc.stdout
     assert lock.read_text() == held
@@ -451,6 +454,45 @@ def test_live_sampler_lock_makes_a_second_run_an_overlap(tmp_path):
     assert [e["event"] for e in events] == ["overlap"]
     assert events[0]["holder_pid"] == os.getpid()
 
+
+
+@pytest.mark.parametrize("past_boundary", [0, 50, 599])
+def test_window_end_is_relative_to_the_start_not_the_next_boundary(past_boundary):
+    # The headline defect: a run starting 50 s past a 600 s boundary used to
+    # end its window at the NEXT boundary - 2 (548 s), leaving the first ~52 s
+    # of every period unsampled. The window must be AlignSeconds - 2 long
+    # whenever the run starts.
+    script = str(CENSUS).replace("'", "''")
+    start = 1_800_000_000 + past_boundary  # 1.8e9 is a multiple of 600
+    proc = pwsh("-Command", f". '{script}'; Write-Output (Get-SampleWindowEnd -Now {start} -AlignSeconds 600)")
+    assert proc.returncode == 0, proc.stderr
+    assert int(float(proc.stdout.strip())) == start + 598
+
+
+def test_a_live_holder_is_waited_for_so_start_jitter_costs_no_period(tmp_path):
+    # Run n holds the lock until shortly after run n+1 fires when n+1's start
+    # jitter is smaller. The later run must take the lock when it frees
+    # (handoff), not log an overlap and lose its period. AlignSeconds 2 gives a
+    # zero-length window, so no tick (which needs Windows) runs.
+    import threading
+    import time
+
+    out = tmp_path / "census"
+    out.mkdir()
+    lock = out / "sampler.lock"
+    lock.write_text(json.dumps({"pid": os.getpid(), "run": "holder", "started": int(time.time())}))
+    threading.Timer(3.0, lambda: lock.unlink()).start()
+    proc = pwsh(
+        "-File", str(CENSUS), "-Sample", "-OutDir", str(out),
+        "-AlignSeconds", "2", "-IntervalSeconds", "1", "-LockWaitSeconds", "20",
+    )
+    assert proc.returncode == 0, proc.stderr
+    events = [json.loads(l) for f in out.glob("census-*.jsonl") for l in f.read_text().splitlines() if l.strip()]
+    kinds = [e["event"] for e in events]
+    assert "overlap" not in kinds, kinds
+    start = next(e for e in events if e["event"] == "start")
+    assert start["waited"] >= 1
+    assert not lock.exists()
 
 
 def test_stale_lock_is_cleared_only_if_unchanged(tmp_path):

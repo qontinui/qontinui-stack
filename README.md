@@ -170,8 +170,12 @@ host's connection table sees the real peer.
 
 - `-Sample -AlignSeconds 600 -IntervalSeconds 5 -OutDir <dir> [-ExtraPorts <list>]`
   runs unelevated, as a runner scheduler task every 10 minutes. It samples
-  until 2 s before the next 600 s boundary, so runs never overlap; a run that
-  finds a live `sampler.lock` logs `overlap` and exits. Each tick records a
+  for 598 s from the moment it holds `sampler.lock` (a window ended at the
+  next wall-clock boundary would leave the first part of every period
+  unsampled when the task starts late). A run that finds a live
+  `sampler.lock` waits for it, up to 90 s, so start jitter between
+  consecutive runs does not cost a period; if the holder outlasts the wait it
+  logs `overlap` and exits. Each tick records a
   heartbeat and one line per established inbound connection to the
   qontinui-stack, qontinui-web and llama-swap compose ports, the dev ports
   (default `1420,8000,8770,9875-9900`) and any port a runner or supervisor

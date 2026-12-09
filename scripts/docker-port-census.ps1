@@ -19,11 +19,15 @@
 
     -Sample -AlignSeconds 600 -IntervalSeconds 5 -OutDir <dir> [-ExtraPorts <list>]
         -IntervalSeconds is 1..60 (each heartbeat covers one interval).
-        Samples every -IntervalSeconds until 2 s before the next multiple of
-        -AlignSeconds of Unix time, so runs fired on that period never
-        overlap. A live sampler holding <dir>\sampler.lock (taken with an
-        exclusive create) makes a second run log an "overlap" line and exit 0
-        at once. Lines are appended to
+        Samples every -IntervalSeconds for AlignSeconds - 2 s from the moment
+        the run holds <dir>\sampler.lock, so a run that starts late in its
+        slot still covers a full period (an end aligned to the wall-clock
+        boundary would leave the first part of every period unsampled). The
+        lock is taken with an exclusive create. A run that finds a live holder
+        waits for it, polling every second for up to -LockWaitSeconds (default
+        min(90, AlignSeconds / 6)), since consecutive runs differ by the start
+        jitter; only if the holder outlasts the wait does it log an "overlap"
+        line and exit 0. Lines are appended to
         <dir>\census-<yyyyMMdd>.jsonl (UTC day):
 
           {"event":"start","ts":..,"run":..,"pid":..,"wsl_subnets":[..]}
@@ -157,6 +161,7 @@ param(
     [switch]$Summarize,
     [int]$AlignSeconds = 600,
     [int]$IntervalSeconds = 5,
+    [int]$LockWaitSeconds = -1,
     [string]$OutDir,
     [string]$ExtraPorts = '1420,8000,8770,9875-9900',
     [double]$WindowHours = 168,
@@ -633,6 +638,15 @@ function Clear-StaleLock {
     return $true
 }
 
+# The sampling window is relative to the moment the lock is held, not to a
+# wall-clock boundary: each run samples AlignSeconds - 2 s, so a late start
+# does not shrink its own coverage (the unsampled gap per period is then the
+# 2 s margin plus the lock handoff, not the start jitter).
+function Get-SampleWindowEnd {
+    param([double]$Now, [int]$AlignSeconds)
+    return $Now + $AlignSeconds - 2
+}
+
 function Invoke-SampleMode {
     if (-not $OutDir) { Write-Fail '-Sample needs -OutDir.'; exit 2 }
     if ($AlignSeconds -le 0 -or $IntervalSeconds -le 0) { Write-Fail 'AlignSeconds and IntervalSeconds must be positive.'; exit 2 }
@@ -647,6 +661,9 @@ function Invoke-SampleMode {
     # may have been reused), is deleted and the create retried once.
     $lockJson = ConvertTo-Json -InputObject @{ pid = $PID; run = $run; started = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() } -Compress
     $taken = $false
+    $waitBound = if ($LockWaitSeconds -ge 0) { $LockWaitSeconds } else { [Math]::Min(90, [int]($AlignSeconds / 6)) }
+    $waitStart = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $waited = 0
     for ($attempt = 0; $attempt -lt 2 -and -not $taken; $attempt++) {
         try {
             $fs = New-Object System.IO.FileStream($lock, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)
@@ -673,6 +690,17 @@ function Invoke-SampleMode {
                 $li = Get-Item -LiteralPath $lock -ErrorAction SilentlyContinue
                 $alive = ($null -ne $li -and ([DateTime]::UtcNow - $li.LastWriteTimeUtc).TotalSeconds -lt 30)
             }
+            # A live holder is waited for (handoff), without spending the
+            # stale-clearing attempt: consecutive runs overlap by the start
+            # jitter, and rejecting the later one would lose a whole period.
+            if ($alive) {
+                $waited = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $waitStart
+                if ($waited -lt $waitBound) {
+                    Start-Sleep -Seconds 1
+                    $attempt--
+                    continue
+                }
+            }
             if ($alive -or $attempt -gt 0) {
                 [void](Add-CensusLine $OutDir @{ event = 'overlap'; ts = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); run = $run; holder_pid = $(if ($hpid) { [int]$hpid } else { $null }) })
                 Write-Output "overlap: a sampler (pid $hpid) holds $lock; exiting"
@@ -690,10 +718,10 @@ function Invoke-SampleMode {
         $extra = ConvertFrom-PortList $ExtraPorts
         $wsl = Get-WslSubnets
         $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-        $end = ([Math]::Floor($now / $AlignSeconds) + 1) * $AlignSeconds - 2
+        $end = Get-SampleWindowEnd -Now $now -AlignSeconds $AlignSeconds
         $startAddrs = $null
         try { $startAddrs = @(Get-NetIPAddress -ErrorAction Stop | ForEach-Object { "$($_.IPAddress)" }) } catch { $startAddrs = $null }
-        [void](Add-CensusLine $OutDir @{ event = 'start'; ts = $now; run = $run; pid = $PID; wsl_subnets = @($wsl); lan_cidrs = $LanCidrs; align_end = $end; host_addresses = $startAddrs })
+        [void](Add-CensusLine $OutDir @{ event = 'start'; ts = $now; run = $run; pid = $PID; wsl_subnets = @($wsl); lan_cidrs = $LanCidrs; align_end = $end; waited = $waited; host_addresses = $startAddrs })
         while ($true) {
             $tickStart = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000.0
             if ($tickStart -ge $end) { break }
