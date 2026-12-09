@@ -30,7 +30,10 @@
         line and exit 0. Lines are appended to
         <dir>\census-<yyyyMMdd>.jsonl (UTC day):
 
-          {"event":"start","ts":..,"run":..,"pid":..,"wsl_subnets":[..]}
+          {"event":"start","ts":..,"run":..,"pid":..,"wsl_subnets":[..],
+           "align_end":..,"waited":..}   (align_end is the window end,
+                                          ts + AlignSeconds - 2; waited is
+                                          the seconds spent on the lock)
           {"event":"heartbeat","ts":..,"run":..,"interval":5,"ok":true,
            "ports":[{"port":5433,"source":"compose","project":..,"service":..}, ..]}
           {"event":"conn","ts":..,"run":..,"port":..,"source":..,"owner":..,
@@ -664,6 +667,7 @@ function Invoke-SampleMode {
     $waitBound = if ($LockWaitSeconds -ge 0) { $LockWaitSeconds } else { [Math]::Min(90, [int]($AlignSeconds / 6)) }
     $waitStart = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     $waited = 0
+    $vanished = 0
     for ($attempt = 0; $attempt -lt 2 -and -not $taken; $attempt++) {
         # Stamped per attempt: a run that waited for the lock must not carry a
         # `started` from before the wait, or a later waiter would judge its
@@ -684,6 +688,14 @@ function Invoke-SampleMode {
             $judged = $null
             try { $judged = [System.IO.File]::ReadAllText($lock) } catch { }
             try { $holder = ConvertFrom-Json -InputObject $judged } catch { }
+            # The holder released between our failed create and this read:
+            # that is the handoff succeeding, so create again (a few times at
+            # most) rather than judge a lock that is no longer there.
+            if (-not (Test-Path -LiteralPath $lock) -and $vanished -lt 5) {
+                $vanished++
+                $attempt--
+                continue
+            }
             $hpid = Get-Prop $holder 'pid'
             $alive = $false
             if ($hpid) { $alive = ($null -ne (Get-Process -Id ([int]$hpid) -ErrorAction SilentlyContinue)) }
