@@ -385,12 +385,13 @@ resource "aws_iam_role_policy" "task_twin_infra_observer" {
 # but it cannot actually observe. This is the read-only analogue of
 # `task_twin_infra_observer`, scoped to exactly the three log groups the
 # observer reads: /ecs/qontinui-<env>/{coord,web,migrator}.
+# `logs:FilterLogEvents` is the only CloudWatch Logs call coord makes
+# (`error_observer.rs`), so `logs:GetLogEvents` is deliberately not granted.
 data "aws_iam_policy_document" "task_twin_log_observer" {
   statement {
     sid = "TwinLogReadEcsServiceLogGroups"
     actions = [
       "logs:FilterLogEvents",
-      "logs:GetLogEvents",
     ]
     resources = [
       for svc in ["coord", "web", "migrator"] :
