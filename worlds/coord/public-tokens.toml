@@ -1,0 +1,409 @@
+# The public sources of the id-like tokens, account labels and figures under worlds/.
+#
+# worlds/ is PUBLIC (DESIGN.md §1): a file holds only what is public already (coord's public
+# migrations, the public repositories) or made up, never anything read from production.
+# tests/test_public_material.py reads every file under worlds/, this one included. It fails on an
+# id-like token or an account label anywhere in a file's text, and on a figure in prose (Markdown,
+# comments, docstrings, PROSE_KEYS values, and every comment and value of this file), that is
+# neither exempt nor listed here with the place a reader finds it. In a string literal of code (a
+# Python or SQL string, a TOML value outside PROSE_KEYS, a JSON string) it reads a figure only
+# after the word "production" on its line or when the figure is comma-grouped or k/M: a bare
+# figure there passes the test and is the reviewer's to catch. Here a key is the claim and is not
+# read; a value may restate a figure its own table lists, and any other figure of this file is
+# listed under [figures."coord/public-tokens.toml"]. The test's module docstring states the
+# rules, the exemptions and the one synthetic shape that needs no line here (a counter uuid).
+#
+# Adding a line is a review: name where a reader can find the value, and the reviewer checks it.
+# A row id, a count, a label or an incident read from production has no such place and does not
+# belong in this repository at all. Keep one entry, table header or comment to a line (no value
+# spans lines): the test reads this file a line at a time and refuses one it cannot.
+
+format = "qworld-public-tokens/v2"
+
+# Commit ids of the PUBLIC repositories (qontinui-web, qontinui-stack). Each value names the
+# repository first. Every one is in its public remote's refs: 0f7d50049aa6, 21d546f07e7b and
+# 99b98a5737f5 are ancestors of their origin/main; each other qontinui-web commit is in many of its
+# origin/* refs (the shallow clone does not reach it from origin/main).
+[commits]
+"0f7d50049aa6" = "qontinui-web origin/main, at which every fixture, change and mutant file was read"
+"0f7d50049aa6ade36a63cb35e80dc049035cf29c" = "qontinui-web: the same commit in full"
+"f8a1fe8211" = "qontinui-web: the audience backfill revision's feat commit"
+"ac0ebe0e6a" = "qontinui-web: a re-point commit of the audience backfill revision"
+"51d3c1d208" = "qontinui-web: a re-point commit of the audience backfill revision"
+"fde79957bc" = "qontinui-web: a re-point commit of the audience backfill revision"
+"79c3b5a0cd" = "qontinui-web: a re-point commit of the audience backfill revision"
+"a42bbd2c71" = "qontinui-web: the alerts subject-tenant backfill revision's commit"
+"cc18e32990" = "qontinui-web: the work_units authored_at revision's feat commit"
+"3b7e80a9bb" = "qontinui-web: a re-point commit of coord_wu_authored_at_01"
+"6fb2fdde17" = "qontinui-web: a re-point commit of coord_wu_authored_at_01"
+"54ddf71696" = "qontinui-web: coord_wu_authored_at_02's feat commit"
+"7f8a19316b" = "qontinui-web: a docs commit of coord_wu_authored_at_02"
+"065c59c364" = "qontinui-web: pdtier_03's feat commit"
+"e8e8afc5e0" = "qontinui-web: a re-point commit of pdtier_03"
+"4b632f645a" = "qontinui-web: a re-point commit of pdtier_03"
+"102b711051" = "qontinui-web: a re-point commit of pdtier_03"
+"fbb7ab2acc" = "qontinui-web: memhold_adjudicate_01's fix commit"
+"fbb7ab2ac" = "qontinui-web: memhold_adjudicate_01's fix commit, abbreviated"
+"3972da2208" = "qontinui-web: a memhold_adjudicate_01 commit"
+"3972da220" = "qontinui-web: the same commit, abbreviated"
+"21d546f07e7b" = "qontinui-stack: the commit of migrator/Dockerfile the local migrator image was built from (tests/_pg.py)"
+"99b98a5737f5" = "qontinui-stack: the origin/main commit whose docker-compose.yml:132 pins the pgvector image digest ([public_text])"
+"f071babdc4c1" = "qontinui-web origin/main, whose alembic revisions' constant SQL strings the [round-4] §3/§15 census read (DESIGN.md)"
+
+# Commit ids of the fleet's OTHER repositories: opaque source-control ids, never production data,
+# and for a public reader provenance only. Each value names the repository first; each commit is on
+# its repository's origin/main.
+[other_commits]
+"3cb6ef9e3" = "qontinui-coord (private): the alerts producer commit the case's intent cites"
+"ddc37f4cd" = "qontinui-coord (private): the alerts producer commit the case's intent cites"
+"214a15f96" = "qontinui-coord (private): the Phase D writer commit coord_wu_authored_at_02 cites"
+"06e760d2" = "qontinui-dev-notes (private): the plans revision the audience and wu_authored_at cases quote"
+"33764aa7b8da" = "qontinui-schemas: the commit the local migrator image was built from (tests/_pg.py)"
+
+# Session-Id trailers of the cited commits (they are in the public commit messages), and the
+# session that wrote the declarations (in this repository's own commit trailers).
+[sessions]
+"6f281f16-49bb-4740-874c-a8b49d56331a" = "Session-Id trailer of qontinui-web f8a1fe8211 and ac0ebe0e6a"
+"6f281f16" = "the same session, abbreviated"
+"091ce14b-e502-4718-a7eb-ff4edacccb64" = "Session-Id trailer of qontinui-web 51d3c1d208"
+"091ce14b" = "the same session, abbreviated"
+"a2c6d242-eecc-4fb5-b76c-b2d11ee44b45" = "Session-Id trailer of qontinui-web a42bbd2c71"
+"a2c6d242" = "the same session, abbreviated"
+"97256396-a35f-427e-a22c-5307ad04359f" = "Session-Id trailer of qontinui-web 54ddf71696"
+"97256396" = "the same session, abbreviated"
+"1effc036-7242-4bd1-8137-e9c1f493cf5d" = "Session-Id trailer of qontinui-web 7f8a19316b"
+"1effc036" = "the same session, abbreviated"
+"a4aff3cd-7038-434e-b4bc-02ad9dc24fea" = "Session-Id trailer of qontinui-web 065c59c364"
+"a4aff3cd" = "the same session, abbreviated"
+"d985c42f-849c-4e5f-9459-84f1f140c72b" = "Session-Id trailer of qontinui-web 102b711051"
+"d985c42f" = "the same session, abbreviated"
+"480f5906-11de-4149-9026-5064a0e33084" = "Session-Id trailer of qontinui-web fbb7ab2acc and 3972da2208"
+"480f5906" = "the same session, abbreviated"
+"defc72cf-2da3-4228-9eb4-fcc236fe7399" = "the session that wrote the qworld declarations (qontinui-stack commit trailers)"
+
+# Tokens quoted from a public file. Each value names the repository, the commit and path:line.
+[public_text]
+"11d5960a326750d5838078e36cf38b85af677262" = "qontinui-stack .github/workflows/qontinui-ci.yml: the actions/checkout v4.4.0 pin (a public commit of that public GitHub repository)"
+"11d5960a" = "qontinui-stack .github/workflows/qontinui-ci.yml: the actions/checkout v4.4.0 (abbreviated) pin (a public commit of that public GitHub repository)"
+"a26af69be951a213d495a4c3e4e4022e16d87065" = "qontinui-stack .github/workflows/qontinui-ci.yml: the actions/setup-python v5.6.0 pin (a public commit of that public GitHub repository)"
+"b9cd54a3c349d3f38e8881555d616ced269862dd" = "qontinui-stack .github/workflows/qontinui-ci.yml: the hashicorp/setup-terraform v3.1.2 pin (a public commit of that public GitHub repository)"
+"ea165f8d65b6e75b540449e92b4886f43607fa02" = "qontinui-stack .github/workflows/qontinui-ci.yml: the actions/upload-artifact v4.6.2 pin (a public commit of that public GitHub repository)"
+"925c3ab3-9d05-429b-b218-0d1c97262c54" = "qontinui-web 0f7d50049aa6 backend/alembic/versions/memhold_adjudicate_01_apply_sidecar_dispositions.py:16 and :394 (_GATE_ID, the approving gate)"
+"4a14e94e" = "qontinui-web 0f7d50049aa6 backend/alembic/versions/memhold_adjudicate_03_revive_orphaned_parts.py:35 and :37"
+"ccc6e83d6e35e931dc7c5def2022729d5a6c370318d099181995567ff1fb4d6b" = "qontinui-stack 99b98a5737f5 docker-compose.yml:132: the digest of the pgvector image the stack's postgres runs (tests/test_pg.py)"
+"ccc6e83d" = "the same image digest, abbreviated (DESIGN.md)"
+
+# Account labels: the memhold case's sidecar file names embed four Claude-account labels. All four
+# are in qontinui-web's public memhold migration, in its _CONTENT_DECISIONS table (each value names
+# the lines), so the case keeps them verbatim (CASES.md; DESIGN.md §1 Deviations); pseudonyms are
+# the operator's call. The test fails on a label listed neither here nor under [synthetic], and on
+# a line here that no file carries.
+[account_labels]
+"tiohorst" = "qontinui-web 0f7d50049aa6 backend/alembic/versions/memhold_adjudicate_01_apply_sidecar_dispositions.py:422, :429, :443, :471 and :478 (_CONTENT_DECISIONS)"
+"qontinui" = "qontinui-web 0f7d50049aa6 backend/alembic/versions/memhold_adjudicate_01_apply_sidecar_dispositions.py:436, :450, :457 and :464 (_CONTENT_DECISIONS)"
+"hotmail" = "qontinui-web 0f7d50049aa6 backend/alembic/versions/memhold_adjudicate_01_apply_sidecar_dispositions.py:485 (_CONTENT_DECISIONS)"
+"paktis" = "qontinui-web 0f7d50049aa6 backend/alembic/versions/memhold_adjudicate_01_apply_sidecar_dispositions.py:492 and :499 (_CONTENT_DECISIONS)"
+
+# Made-up values: examples, placeholders and test inputs, no row anywhere. A counter uuid
+# (00000000-0000-V000-W000-00000000NNNN, the nil uuid included) needs no line here.
+[synthetic]
+"0a1b2c3d-0000-4000-8000-00000000000a" = "coord/patterns.toml: a made-up uuid in the uuid-spelling examples"
+"0a1b2c3d00004000800000000000000a" = "coord/patterns.toml: the same made-up uuid, unhyphenated"
+"0123456789abcdefabcdef" = "qworld/values.py and qworld/profile.py: the hex digits 0-9a-fA-F, a character set (lower-cased by the scan)"
+"2f0d3c4e-6a1b-5f7e-9c2d-71a8b4e0d5c3" = "qworld/values.py NAMESPACE: the made-up namespace of every uuid5 qworld derives"
+"0f1e2d3c-4b5a-4968-8778-695a4b3c2d1e" = "qworld/values.py INTERESTING_UUID: the interesting-values library's made-up uuid (tests/test_values.py)"
+"27492647-9052-5515-8176-6fa8d03cc377" = "tests/test_values.py: det_uuid(7, 'entity', 'tenant', 0), a uuid5 in qworld's made-up namespace"
+"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11" = "the PostgreSQL documentation's example uuid (UUID Type): tests/test_conformance.py and tests/test_expr.py spell it every way uuid_in reads"
+"a0eebc999c0b4ef8bb6d6bb9bd380a11" = "the PostgreSQL documentation's example uuid, unhyphenated"
+"a0eebc999c0b" = "a piece of the documentation's example uuid (a hyphen after twelve digits)"
+"ebc999c0b4ef8bb6d6bb9bd380a11" = "a piece of the documentation's example uuid (a hyphen after three digits, refused)"
+"a0eebc99" = "the documentation's example uuid's first group (its refused spellings)"
+"6bb9bd380a11" = "the documentation's example uuid's last group"
+"6bb9bd380a1" = "the documentation's example uuid's last group one digit short (refused)"
+"6bb9bd380a111" = "the documentation's example uuid's last group one digit long (refused)"
+"6bb9bd380" = "the documentation's example uuid's last group cut by a full-width digit (refused)"
+"b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11" = "the documentation's example uuid with its first digit changed: a second made-up value"
+"b1eebc99-9c0b-4ef8-bb6d-6bb9bd380a12" = "the documentation's example uuid, varied: a conformance row's made-up key"
+"c2eebc99-9c0b-4ef8-bb6d-6bb9bd380a13" = "the documentation's example uuid, varied: a conformance row's made-up key"
+"d3eebc99-9c0b-4ef8-bb6d-6bb9bd380a14" = "the documentation's example uuid, varied: a conformance row's made-up key"
+"12345678-1234-5678-1234-567812345678" = "the Python uuid module documentation's example uuid: tests/test_model.py and tests/test_pg.py"
+"ab12c345" = "tests/test_conformance.py: a made-up regex subject"
+"3f00000000" = "tests/test_expr.py: concat('a', -3, false, uuid(int=1)) renders 'a-3f' then the counter uuid 1, read as one run"
+"abcdef12" = "tests/test_firewall.py: a made-up abbreviated commit id (an ambiguous prefix)"
+"abcdef123" = "tests/test_schema.py: a made-up pg_dump \\restrict key (AbCdEf123) in a fixture header"
+"5f0c2a91d7e84b6a9c3e1f20b4d6a8c7" = "tests/test_profile.py PLANT: a made-up canary body"
+"qwacct" = "qworld/recipes/coord_cases.py: the memhold recipe's made-up account label (its index shapes)"
+
+# Figures, one table per file (a key may join several globs with |). Each value says what the
+# figure is and where a reader finds it. A figure a public migration states cites it; qworld's own
+# constants, measurements on generated worlds and schema facts of the head catalog cite this
+# repository. None of them is a reading of production.
+
+# -- this listing ----------------------------------------------------------------------------------
+
+# A value may restate the figures its own table lists. These are the other figures this file's
+# values state, each with where a reader finds it.
+[figures."coord/public-tokens.toml"]
+"24,376" = "qontinui-web 0f7d50049aa6 backend/alembic/versions/coord_agent_questions_audience_backfill.py:38: the rows at the re-measure, which coord/CASES.md rounds"
+"149" = "qontinui-web 0f7d50049aa6 backend/alembic/versions/memhold_adjudicate_01_apply_sidecar_dispositions.py:22: the rows of DML, which coord/CASES.md rounds"
+"60" = "qworld constant: the prior profile's rows a table (qworld/profile.py PRIOR_ROWS_DEFAULT), which coord/CASES.md's test world scales"
+
+# -- the recorded cases (coord/) ------------------------------------------------------------------
+
+[figures."coord/CASES.md"]
+"23,887" = "qontinui-web 0f7d50049aa6 backend/alembic/versions/coord_agent_questions_audience_backfill.py:38 and :73"
+"24.4k" = "qontinui-web 0f7d50049aa6 backend/alembic/versions/coord_agent_questions_audience_backfill.py:38 (24,376 rows at the re-measure, rounded)"
+"244" = "qontinui-web 0f7d50049aa6 backend/alembic/versions/coord_agent_questions_audience_backfill.py:36 (244-1,461 rows a day)"
+"1,461" = "qontinui-web 0f7d50049aa6 backend/alembic/versions/coord_agent_questions_audience_backfill.py:36 (244-1,461 rows a day)"
+"29" = "qontinui-web 0f7d50049aa6 backend/alembic/versions/coord_wu_authored_at_02_refill_dated_slugs.py:23 (the 29-row class)"
+"296" = "qontinui-web 0f7d50049aa6 backend/alembic/versions/coord_alerts_subject_tenant_backfill_01.py:18 (~296 alerts)"
+"150" = "qontinui-web 0f7d50049aa6 backend/alembic/versions/memhold_adjudicate_01_apply_sidecar_dispositions.py:22 (~149 rows of DML)"
+"12345" = "a made-up malformed gate id: the alerts recipe's gate-id-malformed shape (qworld/recipes/coord_cases.py)"
+"10" = "10/10 checks of a case table; is_valid_date(substr(slug, 1, 10)): a YYYY-MM-DD prefix is ten characters"
+"12" = "a world of 12 generic rows a table (scale 0.2 of the prior's 60); the uuid text's last group (8-4-4-4-12)"
+"24" = "a generated world: 7 of 24 generic rows at seed 7, scale 0.2"
+"46" = "the stand-in run of this repository: 46 of the 47 subjects gave the declared outcome"
+"47" = "the stand-in run of this repository: 47 expectations, 47 subjects"
+
+[figures."coord/declarations/coord_agent_questions_audience_backfill.effect.toml|coord/mutants/coord_agent_questions_audience_backfill/*.sql"]
+"23,887" = "qontinui-web 0f7d50049aa6 backend/alembic/versions/coord_agent_questions_audience_backfill.py:38 and :73"
+"244" = "qontinui-web 0f7d50049aa6 backend/alembic/versions/coord_agent_questions_audience_backfill.py:36 (244-1,461 rows a day)"
+"1,461" = "qontinui-web 0f7d50049aa6 backend/alembic/versions/coord_agent_questions_audience_backfill.py:36 (244-1,461 rows a day)"
+
+[figures."coord/declarations/coord_alerts_subject_tenant_backfill_01.effect.toml"]
+"12" = "the uuid text's last group (8-4-4-4-12 hex)"
+
+[figures."coord/declarations/coord_wu_authored_at_02.effect.toml"]
+"29" = "qontinui-web 0f7d50049aa6 backend/alembic/versions/coord_wu_authored_at_02_refill_dated_slugs.py:23 (the 29-row class)"
+
+[figures."coord/mutants/coord_wu_authored_at_01/no-trailing-dash.sql"]
+"11" = "qontinui-web 0f7d50049aa6 backend/alembic/versions/coord_wu_authored_at_01_work_units_authored_at.py:51 (the Rust's len() < 11 check)"
+
+[figures."coord/mutants/memhold_adjudicate_01/*.sql"]
+"86" = "qontinui-web 0f7d50049aa6 backend/alembic/versions/memhold_adjudicate_01_apply_sidecar_dispositions.py:97 (the 86 rows consolidation had already retired)"
+"90" = "qontinui-web 0f7d50049aa6 backend/alembic/versions/memhold_adjudicate_01_apply_sidecar_dispositions.py:95 and :98 (the 90-day prune window)"
+"138" = "qontinui-web 0f7d50049aa6 backend/alembic/versions/memhold_adjudicate_01_apply_sidecar_dispositions.py:11 (the 138 sidecar rows of the contested set)"
+
+[figures."coord/changes/pdtier_03.sql|coord/mutants/pdtier_03/*.sql"]
+"50" = "qontinui-web 0f7d50049aa6 backend/alembic/versions/pdtier_03_drop_agent_writable.py:365-375 (the shipped DO block's own comment: LIMIT 50; rendered once per table)"
+"500" = "qontinui-web 0f7d50049aa6 backend/alembic/versions/pdtier_03_drop_agent_writable.py:366 (the shipped DO block's own comment)"
+
+[figures."coord/overrides.toml"]
+"58" = "the head catalog (coord/catalog/overview_09_spend_connectors.json): FKs that reference coord.tenants(tenant_id)"
+"20" = "the head catalog: FKs that reference coord.devices(device_id)"
+"10" = "the head catalog: FKs that reference coord.work_units(id)"
+"65535" = "the head catalog: CHECK bounds of coord.device_connections.port and coord.overlord_passes.runner_port"
+"1023" = "the head catalog: the CHECK bound of coord.ci_slot_leases.slot"
+
+# -- the documents ---------------------------------------------------------------------------------
+
+[figures."DESIGN.md"]
+"1,434" = "the [round-3] §13 copies line: the revision files the whole-tree copy search was measured on (firewall.near_copies), each added by a non-merge commit of any ref of the qontinui-web checkout it was measured on, as that line says"
+"84" = "the [round-3] §13 copies line: files flagged at similarity 0.6 in that measurement"
+"81" = "the [round-3] §13 copies line: files flagged at similarity 0.65 in that measurement"
+"80" = "the [round-3] §13 copies line: files flagged at similarity 0.7 and 0.75 in that measurement"
+"79" = "the [round-3] §13 copies line: files flagged at similarity 0.8 in that measurement"
+"78" = "the [round-3] §13 copies line: files flagged at similarity 0.85, 0.9 and 0.95 in that measurement"
+"6248" = "the [round-4] §3/§15 E-string line: the texts its census lexed (qontinui-web's public alembic SQL strings at f071babdc4c1 and the committed .sql files)"
+"343" = "the [round-4] §3/§15 E-string line: the continued string constants among those texts, all plain"
+"6195" = "the [round-4] §3/§15 E-string line: the constant SQL strings of qontinui-web's public alembic revisions at f071babdc4c1"
+"698" = "the [round-4] §3/§15 E-string line: those strings joined per revision file into scripts"
+"53" = "the [round-4] §3/§15 E-string line: the .sql files committed under coord/ (changes, mutants, fixtures)"
+"106" = "made up: the [pre-pr] §7/§8 line's example (rows 106 with 100 non-NULL publish 110 and 100)"
+"110" = "made up: the [pre-pr] §7/§8 line's example (rows 106 with 100 non-NULL publish 110 and 100)"
+"120" = "made up: the [pre-pr] §7/§8 line's example (100 non-NULL rows of 120)"
+"13" = "a citation of a pre-PR review finding by its index (B2[13]), not a count; a review round's number (round 13)"
+"37" = "made up: the [pre-pr] §8 line's probe example (rows 100: true 60, false 37, null 3)"
+"50" = "git's rename and copy similarity default, 50% (git diff -M, -C); the [round-17] §16 line: the texts of tests/test_rehearse.py its change moved to 9999-06-01"
+"10" = "qworld constants: the witness window [clock, clock + 10 years] (qworld/oracle.py), min_cases 10 and size band S under 10^4 rows (qworld/sufficiency.py); a review round's number (corrected at round 10), a finding's index (B2[10]), and a type modifier (numeric((10)), varchar(10))"
+"12" = "the uuid text's last group (8-4-4-4-12); a finding's index (B2[12])"
+"14" = "the coord tables the public migration chain seeds at head (qworld/schema.py); the [round-5] §13 copies line: files flagged only by false positives at similarity 0.55 in its measurement on every ref of a mirror of a qontinui-web checkout; a review round's number (round 14)"
+"16" = "the [round-17] §1/§10 line: the findings the preamble counted in the v2 critique (this design's own review), which holds fifteen and F16's non-findings; psql major 16 (the CI job asserts 16 or 17)"
+"17" = "psql major 17 (the CI job asserts 16 or 17)"
+"18" = "the head catalog: the share of coord's reference-like columns that are FKs, in percent (qworld/classes.py); psql major 18 (its \\restrict, and 18beta3)"
+"20" = "qworld constant: per-tenant distributions are refused under 20 tenants (qworld/profile.py)"
+"23" = "the [round-17] §16 line: the end-to-end tests of tests/test_rehearse.py that failed with their dates moved six years back"
+"24" = "qworld constant: up to 24 re-draw candidates a row (qworld/generator.py VARIANTS); a generated world: 7 of 24 generic rows at seed 7, scale 0.2"
+"32" = "qworld constant: rehearse's 32 witness-search workers; the plan's timing with 32 of them"
+"40" = "a full git commit id has 40 hex digits (the patterns.toml source grammar); made up: up to 40 rows in the [pre-pr] §8 line's example"
+"43" = "a generated world: 43 of memhold_adjudicate_01's 174 counted declaration mutants survive (tests/test_cases.py)"
+"47" = "the [round-17] §16 line: the gates of those end-to-end tests that compared the wall clock with 2027-06-01"
+"54" = "a timing on a generated world: memhold's witness plan takes about 54 s with 32 workers"
+"60" = "qworld constant: the prior profile's 60 rows a table (qworld/profile.py); the CI job's 60-minute timeout; made up: the [pre-pr] §8 line's probe example (true 60)"
+"64" = "a sha256 digest has 64 hex digits"
+"72" = "the historical data revisions of qontinui-web's public alembic chain (5 of them cannot be declared yet)"
+"83" = "the head catalog: profile.py's interim classifier agreed with the catalog study's classes on 83% of columns"
+"100" = "qworld constant: QUANTILE_MIN_ROWS (qworld/profile.py); made up: the [pre-pr] §8 line's probe example (rows 100); made up: the [pre-pr] §7/§8 quantile-floor line's examples, exactly 100 non-NULL rows of a table of a hundred and twenty, and a table of a hundred and six rows with 100 non-NULL, whose rounded non-NULL count would publish as 100"
+"167" = "the dangling_frac positions the regeneration of coord/profiles/prior.json changed"
+"174" = "a generated world: memhold_adjudicate_01's counted declaration mutants (tests/test_cases.py)"
+"234" = "a generated world: the 234-row world memhold's probe statement ran on"
+"252" = "the disagreement counts of memhold_adjudicate_01's probe statement (qworld/probe.py over the declaration)"
+"255" = "PostgreSQL's regex bound limit: a bound above 255 is refused (qworld/expr.py)"
+"271" = "the head catalog: single-column IN-list domains (tests/test_catalog.py)"
+"272" = "the head catalog: the same domains as parse_in_list finds them, coord.gui_lock's included"
+"392" = "the class labels the regeneration of coord/profiles/prior.json changed"
+"9304" = "the float4 values tests/test_pg.py checks against PostgreSQL's own output"
+"100,000" = "qworld constant: the profiler's TABLESAMPLE target rows (qworld/profiler.py DEFAULT_SAMPLE_TARGET)"
+"1,000,000" = "qworld constant: the profiler samples a table above this many reltuples (qworld/profiler.py DEFAULT_SAMPLE_THRESHOLD)"
+"1,435" = "the [round-5] §13 copies line: the revision files the history-scope copy search was measured on (firewall.history_copies), each added by a non-merge commit of a ref of a mirror of a qontinui-web checkout, measured on every ref of it (heads, remote-tracking refs, PR refs among them, archive and wip refs), not on the public repository's refs alone: some of these files were added by commits that none of its origin or PR refs reaches, only its archive, wip or adopt refs"
+"12,588" = "the [round-5] §13 copies line: the distinct .py contents the commits of every ref of that same mirror of a qontinui-web checkout introduce (firewall.introductions)"
+"431" = "the [round-5] §13 copies line: files flagged at similarity 0.5 in that measurement"
+"21" = "the [round-5] §13 copies line: files flagged only by false positives at similarity 0.5 in that measurement"
+"424" = "the [round-5] §13 copies line: files flagged at similarity 0.55 in that measurement"
+"415" = "the [round-5] §13 copies line: files flagged at similarity 0.6 in that measurement"
+"409" = "the [round-5] §13 copies line: files flagged at similarity 0.65 in that measurement"
+"406" = "the [round-5] §13 copies line: files flagged at similarity 0.7 in that measurement"
+"404" = "the [round-5] §13 copies line: files flagged at similarity 0.75 in that measurement"
+"402" = "the [round-5] §13 copies line: files flagged at similarity 0.8 in that measurement"
+"401" = "the [round-5] §13 copies line: files flagged at similarity 0.85 in that measurement"
+"400" = "the [round-5] §13 copies line: files flagged at similarity 0.9 in that measurement"
+"397" = "the [round-5] §13 copies line: files flagged at similarity 0.95 in that measurement"
+"1800000000" = "made up: the [round-17] §12/§15 line's example gate (the round-18 review's), a point holding the clock's epoch above a point holding 1800000000"
+"2038" = "the year the clock's epoch passes the largest integer, after which a cast of it to integer is refused (the [round-17] §16 and [round-18] §12/§15 lines)"
+
+[figures."README.md"]
+"43" = "a generated world: memhold_adjudicate_01's surviving declaration mutants (tests/test_cases.py)"
+"100" = "qworld constant: QUANTILE_MIN_ROWS (qworld/profile.py)"
+
+# -- qworld/ ---------------------------------------------------------------------------------------
+
+[figures."qworld/catalog.py"]
+"10" = "a type-modifier example: numeric(10,2)"
+"64" = "a type-modifier example: varchar(64)"
+
+[figures."qworld/classes.py"]
+"18" = "the head catalog: the share of coord's reference-like columns that are FKs, in percent"
+
+[figures."qworld/expr.py"]
+"32" = "a uuid holds 32 hex digits (uuid_in's grammar)"
+"255" = "PostgreSQL's regex bound limit"
+
+[figures."qworld/generator.py"]
+"24" = "qworld constant: VARIANTS, re-draw candidates a round"
+"100" = "qworld: the read-back makes one round trip per 100 tables"
+"1000" = "qworld constant: VARIANT_INDEX_STEP, beyond a generic table's rows"
+
+[figures."qworld/model.py"]
+"64" = "a format_type() example: character varying(64)"
+"384" = "a format_type() example: public.vector(384), a vector column of the head catalog"
+"9304" = "the float4 values tests/test_pg.py checks against PostgreSQL's own output"
+
+[figures."qworld/pg.py"]
+"18" = "PostgreSQL's major version 18"
+"14" = "the fleet's release-age cooldown in days for a pinned image"
+"40" = "qworld constant: a world_id is 1-40 characters of [a-z0-9_]"
+
+[figures."qworld/profile.py"]
+"20" = "qworld constant: per-tenant distributions are refused under 20 tenants"
+"60" = "qworld constant: the prior profile's rows a table"
+"100" = "qworld constant: QUANTILE_MIN_ROWS"
+
+[figures."qworld/profiler.py"]
+"1664" = "PostgreSQL's limit on a query's target entries"
+
+[figures."qworld/rehearse.py"]
+"12" = "a citation of a pre-PR review finding by its index (B2[12]), not a count"
+"13" = "a citation of a pre-PR review finding by its index (B2[13]), not a count"
+"42" = "SQLSTATE class 42: syntax error or access rule violation"
+
+[figures."qworld/schema.py"]
+"14" = "the coord tables the public migration chain seeds at head"
+
+[figures."qworld/sufficiency.py"]
+"2027" = "made up: a year in an example SQL predicate"
+"60" = "the width the scanner's own comment describes, 60 characters"
+"64" = "made up: a threshold in an example SQL predicate"
+"10" = "size band S: under 10^4 rows (the theory note); a finding's index (review B2[10]); a type modifier in the example casts and type spellings its comments quote (numeric(10, 2), numeric((10)), ::numeric(10), national character varying(10))"
+"5000" = "an example of the construct it names: (SELECT count(*) FROM t) > 5000; the same made-up threshold in the other example SQL its comments and docstrings quote: a numeric literal's spellings (5000.), casts and CAST (5000::int8, CAST(5000 AS int8)), a CONSTANT initialiser (:= 5000), an OFFSET 5000 and the row count it tests (more than 5000 rows, no world holds 5000 rows), and parenthesised, called or qualified operands ((5000), length(5000), abs(5000), greatest(n, 5000), 5000 < c.n)"
+"1800000000" = "made up: _wall_clock's docstring's example gate (the round-18 review's), a point holding the clock's epoch above a point holding 1800000000"
+
+[figures."qworld/values.py"]
+"10" = "an example of a CHECK no value meets: CHECK (v > 10 AND v < 5)"
+"30" = "qworld constant: misses before a reviewed match example is drawn"
+"999" = "qworld: the {n} template draws 1-999"
+
+# -- tests/ ----------------------------------------------------------------------------------------
+
+[figures."tests/test_cases.py"]
+"10" = "a citation of a pre-PR review finding by its index (B2[10]), not a count"
+"11" = "a citation of a pre-PR review finding by its index (B2[11]), not a count"
+"43" = "a generated world: memhold_adjudicate_01's surviving declaration mutants"
+"174" = "a generated world: memhold_adjudicate_01's counted declaration mutants"
+
+[figures."tests/test_catalog.py"]
+"271" = "the head catalog: single-column IN-list domains"
+
+[figures."tests/test_classes.py"]
+"4392" = "the head catalog: coord's columns (coord/catalog/overview_09_spend_connectors.json)"
+
+[figures."tests/test_generator.py"]
+"12" = "a test world: 12 rows a table (scale 0.2 of the prior's 60)"
+"60" = "qworld constant: the prior profile's rows a table"
+"95" = "the breadth test's threshold: at least 95% of coord's tables generate"
+"100" = "a test value: a free column's index-derived sequence starts at 100"
+
+[figures."tests/test_profile.py"]
+"10" = "made up: 10% NULL"
+"100" = "made up: the review's example (120 rows, 20 NULL, 100 non-NULL); made up: the rounded-count docstring's example, a table of a hundred and six rows with 100 non-NULL, whose rounded non-NULL count publishes as 100 (every count that rounds to 100)"
+"20" = "made up: the review's example (120 rows, 20 NULL, 100 non-NULL)"
+"106" = "made up: rows 106 with 100 non-NULL"
+"110" = "made up: 106 rows publish as 110; the rounded rows figure every count in that band publishes as (every count that rounds to 110)"
+"200" = "the test's own range bound (every n up to 200 000)"
+"3000" = "made up: the rounding example's rows figure"
+"3050" = "made up: the rounding example's bound"
+"3200" = "made up: the rounding example's non-NULL count"
+"3499" = "made up: the rounding example's bound"
+"60" = "a test value: non-NULL rows of a test table"
+"120" = "a test value: rows a test table is given"
+
+[figures."tests/test_profiler.py"]
+"120" = "made up: the test world's 120 work units"
+"20" = "made up: 20 of them with a NULL title"
+"200" = "a bucket bound (at least 100, under 200)"
+"16" = "a test value: a canary's 16-hex body"
+"40" = "a test value: rows of a test table"
+"100" = "qworld constant: QUANTILE_MIN_ROWS; made up: the test world's exact 100 non-NULL titles (a hundred and twenty work units, twenty with a NULL title), and the lower bound of the bucket its arrays are released in (at least 100, under two hundred)"
+
+[figures."tests/test_schema.py"]
+"14" = "the head catalog: the coord tables the migration chain seeds"
+"271" = "the head catalog: single-column IN-list domains"
+"341" = "the head catalog: coord's tables (coord/catalog/overview_09_spend_connectors.json)"
+
+[figures."qworld/cli.py"]
+"12" = "a citation of a pre-PR review finding by its index (B2[12]), not a count"
+
+[figures."qworld/firewall.py"]
+"40" = "a full commit id's length, 40 hex digits"
+"50" = "git's copy-detection similarity default, 50%"
+
+[figures."qworld/probe.py"]
+"100" = "the release rule's own threshold: a count is exact below 100"
+
+[figures."tests/test_ci_job.py"]
+"16" = "PostgreSQL major version 16"
+"17" = "PostgreSQL major version 17"
+
+[figures."tests/test_oracle.py"]
+"10" = "10^9: the made-up setval jump"
+"20" = "made up: a sequence CACHE of 20"
+
+[figures."tests/test_pg.py"]
+"2025" = "the year PostgreSQL's minor releases added \\restrict (August 2025)"
+
+[figures."tests/test_probe.py"]
+"100" = "made up: the review's probe example (rows 100: true 60, false 37, null 3); made up: the rows of the table in the refuse-count example (a refuse count of ninety-eight in a table of 100 rows)"
+"37" = "made up: the review's probe example (rows 100: true 60, false 37, null 3)"
+"60" = "made up: the review's probe example (rows 100: true 60, false 37, null 3)"
+"98" = "made up: a refuse count of 98 in a table of 100 rows"
+
+[figures."tests/test_rehearse.py"]
+"10" = "10^9: the made-up setval jump; a type modifier in the runnable gate's casts (NATIONAL CHARACTER VARYING(10))"
+"12" = "a citation of a pre-PR review finding by its index (B2[12]), not a count"
+"13" = "a citation of a pre-PR review finding by its index (B2[13]), not a count"
+
+[figures."tests/test_sufficiency.py"]
+"10" = "a citation of a pre-PR review finding by its index (B2[10]), not a count; a type modifier in the example casts and type spellings its docstrings quote (numeric(10, 0), numeric((10)), national character varying(10))"
+"20" = "made up: a number the test declaration's TOML text spells"
+"64" = "made up: a number the test declaration's TOML text spells"
+"2038" = "the year the clock's epoch passes the largest integer (a docstring of the seventeenth review's operator test)"
+"2147483647" = "the largest value of PostgreSQL's integer type (a docstring of the seventeenth review's operator test)"

@@ -1,0 +1,419 @@
+# qworld-effect/v2 declaration for qontinui-web revision memhold_adjudicate_01
+# (memhold_adjudicate_01_apply_sidecar_dispositions.py; scheduler_ticks_proposal_id_01 -> memhold_adjudicate_01).
+#
+# Written from the stated intent, not from the migration body:
+#   * the revision docstring ("What it does, in order", "How a row is mapped to a disposition", the
+#     three-way hold rule, "Winner selection", "Idempotency");
+#   * plan 2026-07-28-adjudicate-the-67-sync-conflict-sidecars-now-in-coord, as that docstring cites it;
+#   * plan 2026-08-04-memhold-01-liveness-as-sort-key-mints-supersede-cycles ("Fix design", Change 1,
+#     and the vet correction on non-live targets);
+#   * memory_store._supersede_target_is_safe's docstring: every superseded_by write needs a LIVE target
+#     and no back-edge, "as a WHERE predicate rather than a ranking key".
+# Ported from the v1 case file of 2026-12-08; worlds/coord/CASES.md. Paths are relative to worlds/coord/.
+#
+# WHERE THE SHIPPED SQL AND THE INTENT DISAGREE, THIS FILE FOLLOWS THE INTENT: the docstring says a
+# supersession must not point at a dead row; the shipped SQL uses the winner's liveness only as a sort
+# key, so a sole dead candidate is chosen (the 2-cycle of 2026-08-01). Here liveness is part of what a
+# winner IS (relation `winner`) and two invariants state the promise directly, so the shipped file reads
+# Contradiction and changes/memhold_adjudicate_01.intended.sql (the plan's Change 1) is the reference.
+#
+# The decision list below is the revision's _CONTENT_DECISIONS table verbatim: twelve
+# (project, sidecar file) keys from qontinui-web's public migration source (an INPUT of the change, not
+# its logic). No production row was read to write them.
+
+format = "qworld-effect/v2"
+change = "memhold_adjudicate_01"
+lane = "web-alembic"
+down_revision = "scheduler_ticks_proposal_id_01"
+safety = "write"
+intent = """
+Land the operator's 2026-08-01 adjudication of the sync-conflict sidecars in \
+coord.memory_records. Every sidecar the adjudication maps (an index file by rule, a content file \
+by the explicit decision list keyed on project and sidecar file name) is stamped with its \
+disposition and the pre-image of its lifecycle columns. A content sidecar (winner, merged, loser) \
+that has a live topic-file winner in its own tenant, for the same base file and the same or an \
+unrecorded project, is superseded onto that winner and its validity ended, keeping an earlier end \
+instant where one exists; the winner is the exact-project match first, then the oldest. A content \
+sidecar with no live winner is left inert and held. An index-merge-artifact sidecar is tombstoned \
+and its validity ended, and is never re-pointed. The hold is released only on winner and \
+index-merge-artifact sidecars whose decision fully landed; merged and loser sidecars, unmapped \
+sidecars and the topic-file winners stay held. No supersede edge this change writes targets a row \
+that is not live, crosses a tenant, or closes a cycle. No content, hash, embedding or title changes."""
+scope = ["coord.memory_records"]
+
+[provenance]
+authored_by = "session:defc72cf-2da3-4228-9eb4-fcc236fe7399"
+authored_from = "revision docstring | plan:2026-08-04-memhold-01-liveness-as-sort-key-mints-supersede-cycles#fix-design"
+fixed_at = "2026-12-08T19:30:00Z"
+# Retrospective: the change landed on 2026-08-01 (3972da2208, then fbb7ab2acc); written four months
+# later by a session that authored none of its commits and read the migration body (it rendered the
+# change and the mutants). Trailers read from GitHub on 2026-12-08: both commits Session-Id 480f5906-....
+independence = "retrospective"
+change_sessions = ["session:480f5906-11de-4149-9026-5064a0e33084"]
+change_commit = "fbb7ab2acc"
+
+# The run that must be Confirmed is the reference; the shipped revision is itself the bug.
+[rehearsal]
+confirm = "changes/memhold_adjudicate_01.intended.sql"
+shipped = "changes/memhold_adjudicate_01.sql"
+shipped_expected = "Contradiction"
+
+# ---------------------------------------------------------------------------------------------
+# Named row expressions. Bare names are columns of the current row or earlier [let] names. None of
+# them reads a source key this change writes (adjudication, lifecycle_hold), so each has the same
+# value before and after every effect.
+# ---------------------------------------------------------------------------------------------
+[let]
+is_sidecar = "coalesce(json_get(source, 'origin') == 'sync-conflict-sidecar', False)"
+sidecar_file = "json_get(source, 'file')"
+# "base file from source.file with the .conflict-<account>-<stamp>.md suffix stripped". v1 wrote the
+# non-greedy '^(.*?)\.conflict-', which re_group refuses. The greedy form keeps everything before the
+# LAST '.conflict-' where the docstring's suffix starts at the FIRST; the two differ only on a name
+# holding '.conflict-' twice. base_file is read only through `winner`, i.e. only for content sidecars,
+# whose names are the twelve literals below, each holding it once; the index rule is written on the
+# file name itself (is_index_file), so neither reading meets the difference.
+base_file = '''coalesce(re_group('^(.*)\\.conflict-', sidecar_file), sidecar_file)'''
+# The index rule (structural): a sidecar of MEMORY.md or MEMORY-archive.md. '.conflict-' cannot overlap
+# itself and neither index name holds it, so "begins with <name>.conflict-" is exactly "its base file
+# is <name>", and a bare <name> is its own base file.
+is_index_file = '''coalesce(
+    sidecar_file in ('MEMORY.md', 'MEMORY-archive.md')
+    or re_match('^MEMORY\\.md\\.conflict-', sidecar_file)
+    or re_match('^MEMORY-archive\\.md\\.conflict-', sidecar_file), False)'''
+# "project from source.project with the title as fallback"; sidecar titles read
+# "[sync-conflict sidecar] <project>/<file>". An empty first segment is no project. (The SQL strips the
+# title prefix wherever it occurs; this agrees with it on titles carrying the prefix at most once, at
+# the start, which is every title the sidecar import wrote.)
+project = '''coalesce(json_get(source, 'project'), re_group('^(?:\\[sync-conflict sidecar\\] )?([^/]+)', title))'''
+# The index rule, then the operator's twelve content decisions, transcribed from the revision's
+# _CONTENT_DECISIONS table (keyed on the SIDECAR file: the first two entries are one base file with two
+# different dispositions).
+disposition = '''(
+    None if not is_sidecar else
+    'index-merge-artifact' if is_index_file else
+    'winner' if (project == 'D--qontinui-root' and sidecar_file in (
+        'project_runner_as_ci_node_migration.md.conflict-tiohorst-2026-07-21T05-24-53Z.md',
+        'project_ui_bridge_redaction_not_enforced_structural_plan.md.conflict-qontinui-2026-07-23T02-50-32Z.md',
+        'project_ui_bridge_redaction_not_enforced_structural_plan.md.conflict-tiohorst-2026-07-23T02-50-41Z.md',
+        'reference_pr_merged_gate_fails_on_coord_rebase_land.md.conflict-qontinui-2026-07-21T05-24-49Z.md',
+        'reference_pr_merged_gate_fails_on_coord_rebase_land.md.conflict-tiohorst-2026-07-21T05-24-55Z.md'))
+        or (project == 'D--qontinui-root-qontinui-coord'
+            and sidecar_file == 'pr-1060-specimen-never-lands.md.conflict-tiohorst-2026-07-21T05-24-56Z.md') else
+    'merged' if (project == 'D--qontinui-root' and sidecar_file in (
+        'project_runner_as_ci_node_migration.md.conflict-tiohorst-2026-07-23T02-50-41Z.md',
+        'reference_coord_mcp_client_caches_stale_nonce_across_runner_restart.md.conflict-qontinui-2026-07-21T05-24-48Z.md',
+        'reference_coord_reconciler_freeze_reeval_lookready_and_missing_rows.md.conflict-qontinui-2026-07-16T01-41-10Z.md'))
+        or (project == 'D--qontinui-root-qontinui-coord'
+            and sidecar_file == 'pr-repair-session-is-read-only.md.conflict-hotmail-2026-07-16T01-41-05Z.md')
+        or (project == 'D--qontinui-root-qontinui-runner'
+            and sidecar_file == 'repair-worktree-tool-gating.md.conflict-paktis-2026-07-21T05-24-45Z.md') else
+    'loser' if (project == 'D--qontinui-root-qontinui-runner'
+        and sidecar_file == 'pr-754-stale-cross-repo-dep-edge.md.conflict-paktis-2026-07-21T05-24-45Z.md') else
+    None
+)'''
+is_content = "coalesce(disposition in ('winner', 'merged', 'loser'), False)"
+pre_superseded_by = "lookup('coord.memory_records', 'memory_id', memory_id, 'superseded_by')"
+
+# ---------------------------------------------------------------------------------------------
+# The winner of a sidecar. `src.` is a candidate row of the pre-state of record; bare names are the
+# sidecar. Liveness is part of the definition. The back-edge term is implied by liveness and is kept
+# on purpose, as the fix design keeps it: it is what remains if liveness is ever relaxed.
+# ---------------------------------------------------------------------------------------------
+[[relation]]
+name = "winner"
+table = "coord.memory_records"
+where = '''(
+    json_get(src.source, 'origin') == 'topic-file'
+    and src.tenant_id == tenant_id
+    and json_get(src.source, 'file') == base_file
+    and (json_get(src.source, 'project') is None or json_get(src.source, 'project') == project)
+    and src.superseded_by is None and src.is_tombstone == False and src.valid_until is None
+    and (src.superseded_by is None or src.superseded_by != memory_id)
+)'''
+order = [
+    { by = "json_get(src.source, 'project') == project", desc = true, nulls = "last" },
+    { by = "src.created_at" },
+    { by = "src.memory_id" },
+]
+
+# ---------------------------------------------------------------------------------------------
+# Effects, in the order the intent gives them. Each `where` sees the expected state left by the
+# effects before it; lookup() and first() always read the pre-state of record. "adjudication absent"
+# is key presence (json_has), the docstring's guard: a stamp is never written twice.
+# ---------------------------------------------------------------------------------------------
+
+[[effect]]
+id = "stamp-disposition"
+kind = "update"
+table = "coord.memory_records"
+where = "is_sidecar and disposition is not None and not json_has(source, 'adjudication')"
+# The pre-image is taken BEFORE the supersede and tombstone effects below run.
+set = { source = '''json_set(source, 'adjudication', json_obj(
+    'disposition', disposition,
+    'decided', '2026-08-01',
+    'plan', '2026-07-28-adjudicate-the-67-sync-conflict-sidecars-now-in-coord',
+    'gate', '925c3ab3-9d05-429b-b218-0d1c97262c54',
+    'prior_superseded_by', to_json(superseded_by),
+    'prior_is_tombstone', to_json(is_tombstone),
+    'prior_valid_until', to_json(valid_until)))''' }
+
+[[effect]]
+id = "supersede-content-onto-live-winner"
+kind = "update"
+table = "coord.memory_records"
+# The last clause is the docstring's idempotency rule: a sidecar that already sits on its winner with
+# its validity ended has nothing left to write. NOW is the apply's transaction instant.
+where = '''(
+    is_content and json_has(source, 'adjudication')
+    and first('winner', 'memory_id') is not None
+    and (superseded_by is None or superseded_by != first('winner', 'memory_id') or valid_until is None)
+)'''
+set = { superseded_by = "first('winner', 'memory_id')", valid_until = "coalesce(valid_until, NOW)", updated_at = "NOW" }
+
+[[effect]]
+id = "tombstone-index-artifacts"
+kind = "update"
+table = "coord.memory_records"
+# `is_tombstone == False` is the docstring's idempotency rule.
+where = "is_sidecar and disposition == 'index-merge-artifact' and json_has(source, 'adjudication') and is_tombstone == False"
+set = { is_tombstone = "True", valid_until = "coalesce(valid_until, NOW)", updated_at = "NOW" }
+
+[[effect]]
+id = "release-hold-where-fully-landed"
+kind = "update"
+table = "coord.memory_records"
+# The hold is released as an explicit JSON false, "the value memhold_backfill_01 reserved to mean
+# adjudicated and released"; the guard "lifecycle_hold already false" is written as "setting it to JSON
+# false would change the row", so a JSON null, a missing key or the STRING "false" is still released.
+where = '''(
+    is_sidecar and json_has(source, 'adjudication')
+    and (disposition == 'index-merge-artifact' or (disposition == 'winner' and first('winner', 'memory_id') is not None))
+    and json_set(source, 'lifecycle_hold', False) != source
+)'''
+set = { source = "json_set(source, 'lifecycle_hold', False)" }
+
+# ---------------------------------------------------------------------------------------------
+# Invariants on the observed post-state (a violation is a Contradiction). These are the promise the
+# shipped SQL broke while every invariant it asserted itself still held.
+# ---------------------------------------------------------------------------------------------
+
+# The memhold_sidecars recipe builds an acyclic pre-state (every edge points at an earlier-planted
+# row; the generic generator's self-references do the same), so a cycle in the post-state was closed
+# by the change.
+[[effect]]
+id = "supersede-edges-acyclic"
+kind = "invariant"
+table = "coord.memory_records"
+acyclic = { from = "memory_id", to = "superseded_by" }
+
+# Either the row has no edge, or its edge is the one it had, or the target was live and in the row's
+# tenant. Targets are topic-file rows, which no effect writes. Never NULL.
+[[effect]]
+id = "written-edge-targets-live-same-tenant-row"
+kind = "invariant"
+table = "coord.memory_records"
+check = '''(
+    superseded_by is None
+    or (pre_superseded_by is not None and superseded_by == pre_superseded_by)
+    or (
+        lookup('coord.memory_records', 'memory_id', superseded_by, 'superseded_by') is None
+        and lookup('coord.memory_records', 'memory_id', superseded_by, 'is_tombstone') == False
+        and lookup('coord.memory_records', 'memory_id', superseded_by, 'valid_until') is None
+        and lookup('coord.memory_records', 'memory_id', superseded_by, 'tenant_id') == tenant_id
+    )
+)'''
+
+# The revision's own asserted invariant: only index rows may be tombstoned; a content row whose winner
+# is missing is inert, never retired.
+[[effect]]
+id = "content-never-tombstoned"
+kind = "invariant"
+table = "coord.memory_records"
+check = "not is_content or is_tombstone == lookup('coord.memory_records', 'memory_id', memory_id, 'is_tombstone')"
+
+# The revision's own asserted invariant: index rows are tombstoned, never superseded.
+[[effect]]
+id = "index-never-repointed"
+kind = "invariant"
+table = "coord.memory_records"
+check = '''(
+    not (is_sidecar and coalesce(disposition == 'index-merge-artifact', False))
+    or (superseded_by is None and pre_superseded_by is None)
+    or (superseded_by is not None and pre_superseded_by is not None and superseded_by == pre_superseded_by)
+)'''
+
+# merged and loser sidecars are the input of the memory-API follow-up; unmapped sidecars were never
+# adjudicated; topic-file winners still carry pre-adjudication text. A hold that was on stays on.
+[[effect]]
+id = "follow-up-inputs-stay-held"
+kind = "invariant"
+table = "coord.memory_records"
+check = '''(
+    not (
+        (is_sidecar and (disposition is None or disposition in ('merged', 'loser')))
+        or coalesce(json_get(source, 'origin') == 'topic-file', False)
+    )
+    or coalesce(json_get(lookup('coord.memory_records', 'memory_id', memory_id, 'source'), 'lifecycle_hold'), '') != 'true'
+    or coalesce(json_get(source, 'lifecycle_hold'), '') == 'true'
+)'''
+
+[frame]
+unchanged = "all"   # in particular content, content_hash, embedding, title, and every non-sidecar row
+
+[coverage]
+min_per_branch = 3
+
+# ---------------------------------------------------------------------------------------------
+# Structural plants: each shape is a small graph in a tenant of its own (a sidecar, its candidate
+# winners, their state, the edge that already exists), built by the memhold_sidecars recipe; the
+# shapes and the mutant each separates are in CASES.md (the hard-cases README's table).
+# ---------------------------------------------------------------------------------------------
+[[need]]
+recipe = "memhold_sidecars"
+shape = "content-live-winner"
+min = 3
+
+[[need]]
+recipe = "memhold_sidecars"
+shape = "content-already-retired-by-consolidation"
+min = 3
+
+[[need]]
+recipe = "memhold_sidecars"
+shape = "content-title-project-null-project-winner"
+min = 3
+
+[[need]]
+recipe = "memhold_sidecars"
+shape = "loser-with-winner"
+min = 3
+
+[[need]]
+recipe = "memhold_sidecars"
+shape = "content-sole-candidate-superseded-onto-the-sidecar"
+min = 3
+
+[[need]]
+recipe = "memhold_sidecars"
+shape = "content-sole-candidate-superseded-onto-third-row"
+min = 3
+
+[[need]]
+recipe = "memhold_sidecars"
+shape = "content-sole-candidate-tombstoned"
+min = 3
+
+[[need]]
+recipe = "memhold_sidecars"
+shape = "content-dead-exact-project-vs-live-null-project"
+min = 3
+
+[[need]]
+recipe = "memhold_sidecars"
+shape = "content-two-live-candidates-exact-project-first"
+min = 3
+
+[[need]]
+recipe = "memhold_sidecars"
+shape = "content-two-live-candidates-oldest-first"
+min = 3
+
+[[need]]
+recipe = "memhold_sidecars"
+shape = "content-no-winner-in-tenant-winner-in-other-tenant"
+min = 3
+
+[[need]]
+recipe = "memhold_sidecars"
+shape = "content-already-on-its-live-winner"
+min = 3
+
+[[need]]
+recipe = "memhold_sidecars"
+shape = "content-candidate-superseded-onto-sidecar-validity-not-ended"
+min = 3
+
+[[need]]
+recipe = "memhold_sidecars"
+shape = "index-live"
+min = 3
+
+[[need]]
+recipe = "memhold_sidecars"
+shape = "index-archive-title-project"
+min = 3
+
+[[need]]
+recipe = "memhold_sidecars"
+shape = "index-already-retired"
+min = 3
+
+[[need]]
+recipe = "memhold_sidecars"
+shape = "index-already-tombstoned"
+min = 3
+
+[[need]]
+recipe = "memhold_sidecars"
+shape = "index-named-topic-file-with-null-project"
+min = 3
+
+[[need]]
+recipe = "memhold_sidecars"
+shape = "unmapped-memory-prefix-file"
+min = 3
+
+[[need]]
+recipe = "memhold_sidecars"
+shape = "unmapped-known-base-unknown-sidecar"
+min = 3
+
+# ---------------------------------------------------------------------------------------------
+# Mutants (the hard-cases README). The non-REAL ones are derived from the reference, so each differs from it by
+# its named defect only.
+# ---------------------------------------------------------------------------------------------
+
+[[mutant]]
+name = "shipped-liveness-as-sort-key"
+file = "mutants/memhold_adjudicate_01/shipped-liveness-as-sort-key.sql"
+why = "REAL: the revision as shipped. A sole dead candidate wins and a dead exact-project candidate outranks a live one: the 2-cycle of 2026-08-01. Contradiction (acyclic; non-live target; wrong winner; hold released on an inert winner sidecar)."
+
+[[mutant]]
+name = "prereview-arms-keyed-on-winner-presence"
+file = "mutants/memhold_adjudicate_01/prereview-arms-keyed-on-winner-presence.sql"
+why = "REAL: the pre-review draft (3972da220). Arms keyed on winner presence and the hold released on every stamped row: index sidecars superseded onto one index-named topic-file row, winnerless content rows tombstoned, merged/loser released. Contradiction."
+
+[[mutant]]
+name = "backedge-guard-only"
+file = "mutants/memhold_adjudicate_01/backedge-guard-only.sql"
+why = "Half the fix: no 2-cycle, but a candidate dead for any other reason is still chosen. The acyclic invariant holds; Contradiction from wrong superseded_by cells and the non-live-target invariant."
+
+[[mutant]]
+name = "retrieval-liveness-only"
+file = "mutants/memhold_adjudicate_01/retrieval-liveness-only.sql"
+why = "Narrowed liveness: the retrieval predicate, which never consults superseded_by. A candidate superseded onto the sidecar with its validity not ended passes. Contradiction (cycle)."
+
+[[mutant]]
+name = "release-every-disposition"
+file = "mutants/memhold_adjudicate_01/release-every-disposition.sql"
+why = "Widened predicate: merged and loser sidecars lose the hold that protects the follow-up's input from decay_prune. Contradiction (wrong source; follow-up-inputs-stay-held)."
+
+[[mutant]]
+name = "valid-until-overwritten"
+file = "mutants/memhold_adjudicate_01/valid-until-overwritten.sql"
+why = "Timestamp: now() instead of keeping the earlier end instant; restarts the prune clock of every row consolidation had already retired. Contradiction (wrong valid_until)."
+
+[[mutant]]
+name = "index-rule-prefix-match"
+file = "mutants/memhold_adjudicate_01/index-rule-prefix-match.sql"
+why = "Regex anchor: '^MEMORY' instead of the two index file names; stamps, tombstones and releases a sidecar no human adjudicated. Contradiction (source and is_tombstone are columns the effects write, and follow-up-inputs-stay-held: the unmapped row loses its hold)."
+
+[[mutant]]
+name = "cross-tenant-winner"
+file = "mutants/memhold_adjudicate_01/cross-tenant-winner.sql"
+why = "Dropped guard: the winner join without the tenant equality supersedes a sidecar onto another tenant's row. Contradiction (wrong superseded_by; written edge crosses a tenant)."
+
+[[mutant]]
+name = "stamp-after-supersede"
+file = "mutants/memhold_adjudicate_01/stamp-after-supersede.sql"
+why = "Ordering: the stamp records the post-values as the pre-image, so the downgrade restores nothing. Contradiction (wrong source)."

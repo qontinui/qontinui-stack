@@ -1,0 +1,107 @@
+# Column-class, entity and json-key overrides for coord (DESIGN.md §5, read by qworld/classes.py).
+#
+# Code-defined facts only: each entry says why, citing a column's CHECK, its comment, or the coord
+# code that writes or reads it. Nothing here is derived from production data: no value, no count.
+format = "qworld-overrides/v1"
+
+# --------------------------------------------------------------------------------------------
+# Entity homes: the column whose generated values are an entity pool's live members. Every other
+# column that names the entity draws from that pool (plus ghost ids at the dangling rate), unless a
+# declared foreign key backs it. Entities without a home get a pool of `count` synthetic members.
+# --------------------------------------------------------------------------------------------
+
+[entities.tenant]
+home = "coord.tenants.tenant_id"
+why = "coord.tenants is the tenant registry; 58 coord FKs reference coord.tenants(tenant_id)"
+
+[entities.device]
+home = "coord.devices.device_id"
+why = "coord.devices is the device registry; 20 coord FKs reference coord.devices(device_id)"
+
+[entities.session]
+home = "coord.agent_sessions.id"
+why = "agent_session_id columns name coord.agent_sessions(id), which 9 coord FKs reference"
+
+[entities.gate]
+home = "coord.gates.gate_id"
+why = "coord.gates is the gate registry (gate_id columns and alerts.detail->>'gate_id' name it)"
+
+[entities.work_unit]
+home = "coord.work_units.id"
+why = "work_unit_id / unit_id columns name coord.work_units(id), which 10 coord FKs reference"
+
+[entities.alert]
+home = "coord.alerts.id"
+why = "alert_id (bigint) columns name coord.alerts(id), a bigint serial"
+
+[entities.user]
+home = "auth.users.id"
+why = "user_id columns name auth.users(id), which 5 coord FKs reference"
+
+[entities.repo]
+home = "coord.canonical_repos.repo"
+why = "coord.canonical_repos holds one row per repository (UNIQUE (repo)); repo columns name it"
+
+[entities.pr_number]
+count = 6
+why = "pull-request numbers are per repository; no coord table is their registry"
+
+[entities.commit_sha]
+count = 16
+why = "git commit shas: no coord table is their registry"
+
+[entities.branch]
+count = 8
+why = "git branch names: no coord table is their registry"
+
+[entities.account]
+count = 4
+why = "Claude account labels: no coord table is their registry"
+
+# --------------------------------------------------------------------------------------------
+# Column overrides
+# --------------------------------------------------------------------------------------------
+
+[columns."coord.alerts.detail"]
+json_keys = { gate_id = "gate", unit_id = "work_unit" }
+why = "qontinui-coord gates.rs CONTINUATION_ALERT_TENANT_SQL reads detail->>'gate_id' as a coord.gates id and detail->>'unit_id' as a coord.work_units id"
+
+[columns."coord.tenants.slug"]
+class = "external_ref"
+why = "the tenant's own slug: a customer identity (UNIQUE; same domain as coord.tenant_slug_history.old_slug)"
+
+[columns."coord.tenant_slug_history.old_slug"]
+class = "external_ref"
+why = "a former coord.tenants.slug"
+
+[columns."coord.github_user_tokens.access_token_cache"]
+class = "other"
+why = "a cached access token: reversible secret material, never generated from a profile"
+
+[columns."coord.github_user_tokens.encrypted_refresh_token"]
+class = "other"
+why = "ciphertext of a refresh token: reversible secret material"
+
+[columns."coord.tenant_merge_settings.verification_salt"]
+class = "other"
+why = "a salt for verification sampling: secret material"
+
+[columns."coord.devices.port"]
+class = "other"
+why = "a TCP port (configuration), not a measure"
+
+[columns."coord.device_connections.port"]
+class = "other"
+why = "a TCP port; CHECK port between 0 and 65535"
+
+[columns."coord.overlord_passes.runner_port"]
+class = "other"
+why = "the runner's TCP port; CHECK runner_port between 1 and 65535"
+
+[columns."coord.work_unit_write_log.txid"]
+class = "identifier"
+why = "txid_current() of the writing transaction (coord.log_work_unit_write)"
+
+[columns."coord.ci_slot_leases.slot"]
+class = "numeric_measure"
+why = "a slot ordinal; CHECK slot between 0 and 1023"
