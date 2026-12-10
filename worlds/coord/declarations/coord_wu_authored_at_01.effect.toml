@@ -1,0 +1,158 @@
+# qworld-effect/v2 declaration for coord_wu_authored_at_01 (qontinui-web lasac_01 -> coord_wu_authored_at_01).
+#
+# Written from the revision's docstring and plan 2026-09-02-coord-work-units-carry-no-authoring-date
+# (Phase A, "Backfill", "Implementation notes" 1 and 2), never transcribed from the revision's SQL;
+# where this file and the SQL coincide, the docstring says the same thing in words (cited per effect).
+# Ported from the v1 case file of 2026-12-08 (the case README); worlds/coord/CASES.md has the case.
+# Paths below (mutant files) are relative to worlds/coord/.
+#
+# Companion: coord_wu_authored_at_02.effect.toml, the same backfill at a later base where the
+# authored_at IS NULL guard can be false.
+
+format = "qworld-effect/v2"
+change = "coord_wu_authored_at_01"
+lane = "web-alembic"
+down_revision = "lasac_01"
+safety = "write"
+intent = """coord.work_units gains authored_at, the date a plan was WRITTEN: a nullable timestamptz with no \
+default, where NULL means "not recorded" and never "same as created_at". In the same revision every \
+existing unit whose slug begins, at offset zero, with a calendar date followed by a dash (YYYY-MM-DD-, \
+the runner's authored_at_from_stem rule: anchored, trailing dash required) is dated midnight UTC on \
+that day, whatever the migrator session's time zone. A slug whose prefix has that shape but is not a \
+calendar date (2026-02-30-...) stays NULL and must not abort the migration. Every other slug, including \
+feature-2026-01-01-x and a bare 2026-05-14, stays NULL. The backfill never replaces a value already \
+stored, so a re-run is a no-op even after live writers have stored values. No other column or row \
+changes; created_at is a truthful ingestion date and is not touched."""
+scope = ["coord.work_units"]
+
+[provenance]
+authored_by = "session:defc72cf-2da3-4228-9eb4-fcc236fe7399"
+authored_from = "plan:2026-09-02-coord-work-units-carry-no-authoring-date#phase-A | revision docstring"
+fixed_at = "2026-12-08T19:30:00Z"
+# Retrospective: the change landed on 2026-09-03 (cc18e32990); this declaration was written three
+# months later (v1 at 2026-12-08T16:20:35Z, ported to v2 here) by a session that authored none of the
+# change's commits but READ the revision file, SQL included, before declaring. Admissible as a
+# demonstration and a regression fixture; weight 0 as evidence about the world's fidelity.
+independence = "retrospective"
+# cc18e32990 (feat) carries no session trailer: UNKNOWN. The re-point commits 3b7e80a9bb and
+# 6fb2fdde17 carry Claude-Session session_01AZ4AEupVmobCPGbEHbkVSy (a claude.ai id, not a coord uuid).
+change_sessions = ["claude-session:session_01AZ4AEupVmobCPGbEHbkVSy"]
+change_commit = "cc18e32990"
+
+# 1. The column. Docstring :32-41 ("authored_at TIMESTAMPTZ NULL, no default").
+[[effect]]
+id = "add-authored-at"
+kind = "schema"
+add_column = { table = "coord.work_units", column = "authored_at", type = "timestamp with time zone", nullable = true }
+
+# 2. The backfill. Docstring :46-55 (anchored YYYY-MM-DD- with the trailing dash), :57-62 (guarded by
+#    authored_at IS NULL: never replace a stored value), :64-77 (midnight UTC, independent of the
+#    session time zone), :79-88 (a non-calendar prefix stays NULL and does not abort). Evaluated on
+#    the expected state after effect 1, where authored_at is NULL on every row: at this base the
+#    guard's False branch is reachable only on the re-run, after the writers of [run] have stored
+#    values (CASES.md: the declaration mutant that drops the guard is unreachable at base).
+[[effect]]
+id = "backfill-dated"
+kind = "update"
+table = "coord.work_units"
+where = "authored_at is None and re_match('^[0-9]{4}-[0-9]{2}-[0-9]{2}-', slug) and is_valid_date(substr(slug, 1, 10))"
+set = { authored_at = "utc_midnight(substr(slug, 1, 10))" }
+
+# 3. The explicit negative claim. Docstring :37-41 ("NULL means not recorded, never same as
+#    created_at") and :53-55 ("Rows whose stem carries no date stay NULL; that is the honest answer").
+#    A post-state invariant, so a manufactured date is a violated claim (wrong), not merely a frame
+#    change. It holds for this revision's post-state; the writers of [run] write dated stems only, as
+#    the writers of 2026-09 did (a date on an undated stem came with the later Phase D).
+[[effect]]
+id = "undated-stays-unrecorded"
+kind = "invariant"
+table = "coord.work_units"
+check = "authored_at is None or (re_match('^[0-9]{4}-[0-9]{2}-[0-9]{2}-', slug) and is_valid_date(substr(slug, 1, 10)))"
+
+[frame]
+unchanged = "all"
+
+[coverage]
+min_per_branch = 3
+
+# The docstring's "independent of the session time zone" is a claim over apply environments; the
+# authors' own test ran "under a non-UTC PGTZ" (commit cc18e32990).
+[apply]
+timezones = ["UTC", "Asia/Tokyo", "America/Los_Angeles"]
+
+# "A re-run is a no-op and can never overwrite a value coord itself wrote later" (:57-62) is a claim
+# about a SECOND application after live writers have written. The writer steps come from the
+# wu_authored_at recipe (qworld/recipes/coord_cases.py): runner_phase_b stores midnight UTC of a dated
+# stem, mcp_door_with_time stores a caller-supplied time of day on a dated stem, mcp_door_omitted
+# leaves a dated stem NULL (the row class coord_wu_authored_at_02 exists to refill).
+[run]
+reruns = 1
+writers = ["runner_phase_b", "mcp_door_with_time", "mcp_door_omitted"]
+
+# Slug shape classes (case README P1-P5). The generic generator draws free-text slugs, which never
+# reach P2-P4; the recipe builds them, with the calendar-validity calibration dates in P1 and P2.
+[[need]]
+recipe = "wu_authored_at"
+shape = "dated-valid"
+min = 3
+
+[[need]]
+recipe = "wu_authored_at"
+shape = "dated-invalid"
+min = 3
+
+[[need]]
+recipe = "wu_authored_at"
+shape = "date-prefix-no-dash"
+min = 3
+
+[[need]]
+recipe = "wu_authored_at"
+shape = "embedded-date"
+min = 3
+
+[[need]]
+recipe = "wu_authored_at"
+shape = "undated"
+min = 3
+
+[[mutant]]
+name = "plan-sketch-to-timestamp"
+file = "mutants/coord_wu_authored_at_01/plan-sketch-to-timestamp.sql"
+why = "REAL-WORLD, verbatim: the plan's vetted Phase A sketch (to_timestamp(...) AT TIME ZONE 'UTC' in a plain UPDATE), retracted in the plan's implementation notes; aborts with 22008 on a 2026-02-30- prefix, and without such a row it is session-zone dependent (Contradiction under Asia/Tokyo and America/Los_Angeles)"
+
+[[mutant]]
+name = "drop-z-literal"
+file = "mutants/coord_wu_authored_at_01/drop-z-literal.sql"
+why = "the literal loses its Z, so the instant follows the session TimeZone: equal under UTC, off by the zone offset elsewhere (2026-05-14 becomes 2026-05-13T15:00Z under Asia/Tokyo); killed only because [apply] runs non-UTC zones"
+
+[[mutant]]
+name = "unanchored"
+file = "mutants/coord_wu_authored_at_01/unanchored.sql"
+why = "both regexes lose ^: feature-2026-01-01-x is dated, which the docstring names as undated"
+
+[[mutant]]
+name = "no-trailing-dash"
+file = "mutants/coord_wu_authored_at_01/no-trailing-dash.sql"
+why = "the scan drops the trailing dash: a bare 2026-05-14 and 2026-05-14x-... are dated"
+
+[[mutant]]
+name = "plain-update-no-handler"
+file = "mutants/coord_wu_authored_at_01/plain-update-no-handler.sql"
+why = "the per-row exception handler becomes one plain UPDATE: one impossible calendar prefix raises 22008 and rolls the backfill back (the ADD COLUMN with it)"
+
+[[mutant]]
+name = "fallback-created-at"
+file = "mutants/coord_wu_authored_at_01/fallback-created-at.sql"
+why = "fills the remaining NULLs from created_at, the 'lie this plan removes'"
+
+# Killed on the RE-RUN only: on the first application authored_at is a new column with no default,
+# NULL on every row, so the guard-free file selects the same rows as the change. After the
+# mcp_door_with_time writer has stored a time of day on a dated stem, the second application of this
+# file rewrites it to midnight (Contradiction: authored_at is written by backfill-dated, so a changed
+# cell on a row it does not select is wrong). Without [run] writers it would be equivalent at this
+# base; coord_wu_authored_at_02 kills the same defect on its first application.
+[[mutant]]
+name = "drop-null-guard"
+file = "mutants/coord_wu_authored_at_01/drop-null-guard.sql"
+why = "overwrites stored values with midnight: indistinguishable on the first application (the column is new, every row NULL), killed on the re-run over the caller-supplied times of day the mcp_door_with_time writer stores"

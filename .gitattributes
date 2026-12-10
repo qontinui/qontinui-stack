@@ -23,3 +23,10 @@ Dockerfile.*    text eol=lf
 *.ico   binary
 *.gz    binary
 *.zip   binary
+
+# --- Generated data: collapsed in review diffs (GitHub linguist) ---
+# worlds/: the coord catalog at a revision (`python3 -m qworld catalog`) and the prior profile built
+# from it (`python3 -m qworld profile --prior`, which tests/test_cli.py regenerates and compares
+# byte for byte). Review the generators, not these files.
+worlds/coord/catalog/*.json   linguist-generated=true
+worlds/coord/profiles/*.json  linguist-generated=true

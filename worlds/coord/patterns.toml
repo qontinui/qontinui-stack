@@ -1,0 +1,238 @@
+# qworld shape-class catalogue for coord (worlds/DESIGN.md §7-§8; boundary proposal §3.2).
+#
+# Every literal a profile may contain beyond catalog names comes from this file: the shape classes
+# the profiler may count (a regex is a question about values, so it is admitted only from public
+# code), the JSON keys whose presence it may count, the labels of code-declared domains, and the
+# cross-tabulations it may compute. Its sha256 is in every profile (provenance.pattern_catalog_sha256).
+#
+# Rules, enforced by qworld.profile.load_patterns (the loader refuses a file that breaks one):
+# * every source cites a public repository at a full commit sha, a path and line numbers;
+# * every literal word in a regex, a JSON key, a label or an example is listed in [vocabulary],
+#   so no literal can name a tenant, a repository, a person or a host without a reviewer seeing
+#   it in that one list; literal digit runs are refused in regexes, keys and labels;
+# * at most `max_per_column` patterns per column (or JSON member);
+# * a member target (column->>key) names a key listed for that column under [[json_keys]].
+# Each pattern's `match` / `no_match` examples are checked in PostgreSQL by tests/test_profiler.py.
+
+format = "qworld-patterns/v1"
+max_per_column = 8
+public_repos = ["qontinui-web"]
+
+[vocabulary]
+words = [
+  "adjudication", "conflict", "continuation", "decision", "file", "fix", "for", "gate", "hold",
+  "id", "lifecycle", "main", "origin", "pending", "policy", "pr", "project", "red", "repo",
+  "required", "sidecar", "sync", "topic", "unit",
+]
+
+# ---------------------------------------------------------------------------------------------
+# coord.work_units.slug: the dated-slug grammar of coord_wu_authored_at_01 (and _02, same SQL).
+# ---------------------------------------------------------------------------------------------
+
+[[pattern]]
+name = "dated_prefix"
+regex = '^\d{4}-\d{2}-\d{2}-'
+targets = ["coord.work_units.slug"]
+sources = ["qontinui-web@0f7d50049aa6ade36a63cb35e80dc049035cf29c:backend/alembic/versions/coord_wu_authored_at_01_work_units_authored_at.py:46-51,177"]
+why = "The backfill's eligibility predicate: anchored, four-two-two digits, trailing dash required."
+match = ["2026-05-14-x", "0000-01-01-x"]
+no_match = ["x-2026-01-01-x", "2026-05-14", "2026-05-14x-x"]
+
+[[pattern]]
+name = "date_prefix_no_dash"
+regex = '^\d{4}-\d{2}-\d{2}'
+targets = ["coord.work_units.slug"]
+sources = ["qontinui-web@0f7d50049aa6ade36a63cb35e80dc049035cf29c:backend/alembic/versions/coord_wu_authored_at_01_work_units_authored_at.py:174"]
+why = "The prefix the backfill extracts; without the trailing dash it also holds a bare date, the near miss the docstring names."
+match = ["2026-05-14", "2026-05-14x-x", "2026-05-14-x"]
+no_match = ["x-2026-01-01-x"]
+
+[[pattern]]
+name = "embedded_date"
+regex = '\d{4}-\d{2}-\d{2}-'
+not_regex = '^\d{4}-\d{2}-\d{2}-'
+targets = ["coord.work_units.slug"]
+sources = ["qontinui-web@0f7d50049aa6ade36a63cb35e80dc049035cf29c:backend/alembic/versions/coord_wu_authored_at_01_work_units_authored_at.py:49-50,177"]
+why = "The dated grammar away from offset zero: what the unanchored mutant would date and the anchored predicate does not."
+match = ["x-2026-01-01-x"]
+no_match = ["2026-05-14-x", "x"]
+
+[[pattern]]
+name = "dated_prefix_valid"
+regex = '^\d{4}-\d{2}-\d{2}-'
+capture = '^\d{4}-\d{2}-\d{2}'
+valid_as = "date"
+targets = ["coord.work_units.slug"]
+sources = ["qontinui-web@0f7d50049aa6ade36a63cb35e80dc049035cf29c:backend/alembic/versions/coord_wu_authored_at_01_work_units_authored_at.py:174,177,181,184-185"]
+why = "Dated prefixes that are calendar dates: the rows the backfill dates."
+match = ["2026-05-14-x", "2024-02-29-x", "2000-02-29-x"]
+no_match = ["2026-02-30-x", "2026-13-01-x", "2100-02-29-x", "0000-01-01-x", "2026-05-14"]
+
+[[pattern]]
+name = "dated_prefix_invalid"
+regex = '^\d{4}-\d{2}-\d{2}-'
+capture = '^\d{4}-\d{2}-\d{2}'
+invalid_as = "date"
+targets = ["coord.work_units.slug"]
+sources = ["qontinui-web@0f7d50049aa6ade36a63cb35e80dc049035cf29c:backend/alembic/versions/coord_wu_authored_at_01_work_units_authored_at.py:174,177,184-185"]
+why = "Dated prefixes that are not calendar dates: the rows the per-row handler leaves NULL and an unguarded UPDATE would abort on."
+match = ["2026-02-30-x", "2026-13-01-x", "2026-04-31-x", "2100-02-29-x", "0000-01-01-x"]
+no_match = ["2026-05-14-x", "2024-02-29-x", "x-2026-02-30-x"]
+
+# ---------------------------------------------------------------------------------------------
+# coord.agent_questions.question: the escalation preamble of coord_agent_questions_audience_backfill.
+# ---------------------------------------------------------------------------------------------
+
+[[pattern]]
+name = "escalation_preamble"
+regex = '^Policy decision required for `([^`]+)`'
+targets = ["coord.agent_questions.question"]
+sources = ["qontinui-web@0f7d50049aa6ade36a63cb35e80dc049035cf29c:backend/alembic/versions/coord_agent_questions_audience_backfill.py:60-62,156"]
+why = "The preamble the escalation writer puts at offset zero, naming the decision domain."
+match = ["Policy decision required for `pr_fix`: x", "Policy decision required for `pr_fix_x`: x"]
+no_match = ["x Policy decision required for `pr_fix`: x", "Policy decision required for pr_fix"]
+
+[[pattern]]
+name = "escalation_agent_domain"
+regex = '^Policy decision required for `(pr_fix|red_main_fix)`'
+targets = ["coord.agent_questions.question"]
+sources = ["qontinui-web@0f7d50049aa6ade36a63cb35e80dc049035cf29c:backend/alembic/versions/coord_agent_questions_audience_backfill.py:150,156,166"]
+why = "The backfill's predicate, the anchored domain IN the agent-audience domains, as one regex."
+match = ["Policy decision required for `pr_fix`: x", "Policy decision required for `red_main_fix`: x"]
+no_match = ["Policy decision required for `pr_fix_x`: x", "x Policy decision required for `pr_fix`: x", "Policy decision required for `x`: x"]
+
+[[pattern]]
+name = "escalation_agent_domain_quoted"
+regex = 'Policy decision required for `(pr_fix|red_main_fix)`'
+not_regex = '^Policy decision required for `(pr_fix|red_main_fix)`'
+targets = ["coord.agent_questions.question"]
+sources = ["qontinui-web@0f7d50049aa6ade36a63cb35e80dc049035cf29c:backend/alembic/versions/coord_agent_questions_audience_backfill.py:64-74,156"]
+why = "The preamble quoted away from offset zero: the rows the anchor exists to keep out of the agent queue."
+match = ["x Policy decision required for `pr_fix`: x"]
+no_match = ["Policy decision required for `pr_fix`: x", "x Policy decision required for `x`: x"]
+
+# ---------------------------------------------------------------------------------------------
+# coord.alerts.detail members: the subject ids of coord_alerts_subject_tenant_backfill_01.
+# ---------------------------------------------------------------------------------------------
+
+[[pattern]]
+name = "uuid_text_ci"
+regex = '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+case_insensitive = true
+targets = ["coord.alerts.detail->>gate_id", "coord.alerts.detail->>unit_id"]
+sources = ["qontinui-web@0f7d50049aa6ade36a63cb35e80dc049035cf29c:backend/alembic/versions/coord_alerts_subject_tenant_backfill_01.py:55,69,84"]
+why = "The UUID guard the backfill applies (case-insensitively) before casting a subject id."
+match = ["0a1b2c3d-0000-4000-8000-00000000000a", "0A1B2C3D-0000-4000-8000-00000000000A"]
+no_match = ["gate-1", "", "{0a1b2c3d-0000-4000-8000-00000000000a}", "0a1b2c3d00004000800000000000000a"]
+
+# ---------------------------------------------------------------------------------------------
+# coord.memory_records: the sync-conflict sidecar grammar of memhold_backfill_01 / memhold_adjudicate_01.
+# ---------------------------------------------------------------------------------------------
+
+[[pattern]]
+name = "conflict_sidecar_file"
+regex = '\.conflict-.*$'
+targets = ["coord.memory_records.source->>file"]
+sources = ["qontinui-web@0f7d50049aa6ade36a63cb35e80dc049035cf29c:backend/alembic/versions/memhold_adjudicate_01_apply_sidecar_dispositions.py:294"]
+why = "The sidecar suffix the migration strips to find a loser's base file."
+match = ["x.conflict-a-b.x"]
+no_match = ["x.x"]
+
+[[pattern]]
+name = "sync_conflict_title"
+regex = '^\[sync-conflict sidecar\] '
+targets = ["coord.memory_records.title"]
+sources = [
+  "qontinui-web@0f7d50049aa6ade36a63cb35e80dc049035cf29c:backend/alembic/versions/memhold_adjudicate_01_apply_sidecar_dispositions.py:289",
+  "qontinui-web@0f7d50049aa6ade36a63cb35e80dc049035cf29c:backend/alembic/versions/memhold_backfill_01_lifecycle_hold_sidecars.py:52-54",
+]
+why = "The title prefix the import wrote on every sidecar, the migration's fallback for a missing project."
+match = ["[sync-conflict sidecar] x/x"]
+no_match = ["x [sync-conflict sidecar] x"]
+
+[[pattern]]
+name = "sidecar_origin"
+regex = '^sync-conflict-sidecar$'
+targets = ["coord.memory_records.source->>origin"]
+sources = ["qontinui-web@0f7d50049aa6ade36a63cb35e80dc049035cf29c:backend/alembic/versions/memhold_backfill_01_lifecycle_hold_sidecars.py:122"]
+why = "The origin that marks a sync-conflict loser."
+match = ["sync-conflict-sidecar"]
+no_match = ["x-sync-conflict-sidecar", "topic-file"]
+
+[[pattern]]
+name = "topic_file_origin"
+regex = '^topic-file$'
+targets = ["coord.memory_records.source->>origin"]
+sources = ["qontinui-web@0f7d50049aa6ade36a63cb35e80dc049035cf29c:backend/alembic/versions/memhold_backfill_01_lifecycle_hold_sidecars.py:123"]
+why = "The origin of a divergence's winning topic file."
+match = ["topic-file"]
+no_match = ["topic-file-x", "sync-conflict-sidecar"]
+
+# ---------------------------------------------------------------------------------------------
+# JSON keys named in public code: the only keys whose presence a profile may count.
+# ---------------------------------------------------------------------------------------------
+
+[[json_keys]]
+column = "coord.alerts.detail"
+keys = ["gate_id", "unit_id", "repo"]
+sources = ["qontinui-web@0f7d50049aa6ade36a63cb35e80dc049035cf29c:backend/alembic/versions/coord_alerts_subject_tenant_backfill_01.py:16,22-24,69-70,84-85"]
+
+[[json_keys]]
+column = "coord.memory_records.source"
+keys = ["origin", "file", "project", "adjudication", "lifecycle_hold"]
+sources = ["qontinui-web@0f7d50049aa6ade36a63cb35e80dc049035cf29c:backend/alembic/versions/memhold_adjudicate_01_apply_sidecar_dispositions.py:286,294,297,863,968"]
+
+# ---------------------------------------------------------------------------------------------
+# Code-declared domains: labels public writer code uses for a column that has no CHECK domain.
+# A profile counts these labels; every other value is counted as out_of_domain, never spelled.
+# ---------------------------------------------------------------------------------------------
+
+[[domain]]
+column = "coord.alerts.kind"
+labels = ["gate_continuation_pending"]
+sources = ["qontinui-web@0f7d50049aa6ade36a63cb35e80dc049035cf29c:backend/alembic/versions/coord_alerts_subject_tenant_backfill_01.py:68,83"]
+
+# ---------------------------------------------------------------------------------------------
+# Cross-tabulations the recorded cases need (DESIGN.md §7 `cross`). A dimension is `col` (a column
+# with a declared domain, or boolean), `col:null`, `col~pattern`, `col->>key~pattern` or `col?key`.
+# ---------------------------------------------------------------------------------------------
+
+[[cross]]
+table = "coord.work_units"
+by = ["authored_at:null", "slug~dated_prefix_valid"]
+why = "coord_wu_authored_at_02: the backfill's guard (authored_at IS NULL) against the dated shape."
+
+[[cross]]
+table = "coord.agent_questions"
+by = ["audience", "question~escalation_agent_domain"]
+why = "coord_agent_questions_audience_backfill: audience against the anchored agent-domain preamble."
+
+[[cross]]
+table = "coord.agent_questions"
+by = ["audience", "question~escalation_agent_domain_quoted"]
+why = "coord_agent_questions_audience_backfill: audience against the quoted preamble the anchor excludes."
+
+[[cross]]
+table = "coord.alerts"
+by = ["kind", "tenant_id:null", "detail->>gate_id~uuid_text_ci"]
+why = "coord_alerts_subject_tenant_backfill_01: kind against a NULL tenant and a UUID-shaped gate subject."
+
+[[cross]]
+table = "coord.alerts"
+by = ["kind", "tenant_id:null", "detail->>unit_id~uuid_text_ci"]
+why = "coord_alerts_subject_tenant_backfill_01: kind against a NULL tenant and a UUID-shaped unit subject."
+
+[[cross]]
+table = "coord.prompt_documents"
+by = ["agent_write_tier", "agent_writable"]
+why = "pdtier_03: the tier against the legacy boolean (the contradictory pairs refuse the change)."
+
+[[cross]]
+table = "coord.prompt_document_versions"
+by = ["agent_write_tier", "agent_writable"]
+why = "pdtier_03: the same cells on the version rows."
+
+[[cross]]
+table = "coord.memory_records"
+by = ["source->>origin~sidecar_origin", "is_tombstone", "source?adjudication"]
+why = "memhold_adjudicate_01: origin against liveness against an existing adjudication."

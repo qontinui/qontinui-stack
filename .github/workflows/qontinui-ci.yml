@@ -51,9 +51,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 released: 2026-07-20 pinned: 2026-12-09
 
-      - uses: hashicorp/setup-terraform@v3
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2 released: 2024-08-19 pinned: 2026-12-09
         with:
           terraform_version: "1.9.8"
           terraform_wrapper: false
@@ -119,8 +119,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 released: 2026-07-20 pinned: 2026-12-09
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0 released: 2025-04-24 pinned: 2026-12-09
         with:
           python-version: "3.12"
       - name: install pytest
@@ -173,8 +173,8 @@ jobs:
       S3_API_PORT: "9100"
       OUT_DIR: s3-conformance-results
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 released: 2026-07-20 pinned: 2026-12-09
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0 released: 2025-04-24 pinned: 2026-12-09
         with:
           python-version: "3.12"
       - name: install boto3 and pytest
@@ -239,8 +239,85 @@ jobs:
 
       - name: keep the conformance records
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2 released: 2025-03-19 pinned: 2026-12-09
         with:
           name: s3-store-conformance
           path: s3-conformance-results/
           if-no-files-found: warn
+
+  # qworld (worlds/, plan 2026-12-08-generated-worlds-rehearse-coord-data-changes-against-a-known-answer,
+  # in qontinui-dev-notes): the generated worlds
+  # rehearse coord's data changes against their effect declarations. This job runs the whole
+  # worlds suite against one throwaway PostgreSQL: the unit tests, the differential conformance
+  # suite, the generator, the oracle, and the six recorded coord cases rehearsed end to end
+  # (tests/test_cases.py). QWORLD_REQUIRE_PG=1 makes a missing server a failure, never a skip.
+  #
+  # Credential-free and zero-spend like the jobs above: GitHub-hosted runner, the digest-pinned
+  # postgres image docker-compose.yml runs (same pin and age comment), a password that guards
+  # nothing but a container on 127.0.0.1 that lives as long as the job, and `permissions:
+  # contents: read` unchanged. Stdlib only: setup-python, no `pip install`; psql is the runner
+  # image's own client. FIXTURES ONLY: the migrator-image tests skip, with the reason printed,
+  # because QWORLD_MIGRATOR_IMAGE is unset here (that image is built locally and is in no
+  # registry).
+  generated-worlds:
+    name: generated worlds
+    # the runner image is pinned (its psql is the worlds' client; a step asserts its major and minor)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      QWORLD_CI_PASSWORD: qworld-ci-not-a-secret
+      QWORLD_PG_IMAGE: pgvector/pgvector:0.8.6-pg16@sha256:ccc6e83d6e35e931dc7c5def2022729d5a6c370318d099181995567ff1fb4d6b # released: 2026-08-13 pinned: 2026-11-22
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 released: 2026-07-20 pinned: 2026-12-09
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0 released: 2025-04-24 pinned: 2026-12-09
+        with:
+          python-version: "3.12"
+      - name: psql client (major and minor)
+        run: |
+          # the client the worlds drive PostgreSQL through. qworld is tested with psql 16 and 17, and
+          # hands psql every rehearsed file behind its \restrict command, which psql has from 16.10
+          # and 17.6 on (qworld's pg.check_psql_client refuses every other psql the same way)
+          version="$(psql --version)"
+          echo "$version"
+          if [[ ! "$version" =~ ^psql\ \(PostgreSQL\)\ ([0-9]+)\.([0-9]+) ]]; then
+            echo "cannot read a major and minor version from: $version" >&2; exit 1
+          fi
+          major="${BASH_REMATCH[1]}"
+          minor="${BASH_REMATCH[2]}"
+          case "$major" in
+            16) least=10 ;;
+            17) least=6 ;;
+            *) echo "psql major $major: qworld is tested with 16 and 17; re-validate before widening" >&2; exit 1 ;;
+          esac
+          if (( minor < least )); then
+            echo "psql $major.$minor has no \\restrict: qworld needs $major.$least or later" >&2; exit 1
+          fi
+      - name: start postgres (tmpfs, 127.0.0.1 only)
+        run: |
+          # `-e POSTGRES_PASSWORD` with no value: docker reads it from this environment, so the
+          # password is on no argv (the worlds rule for every password, even a throwaway one)
+          POSTGRES_PASSWORD="$QWORLD_CI_PASSWORD" docker run -d --name qworld-ci -p 127.0.0.1:5432:5432 \
+            -e POSTGRES_PASSWORD --tmpfs /var/lib/postgresql/data "$QWORLD_PG_IMAGE" postgres \
+            -c fsync=off -c full_page_writes=off -c synchronous_commit=off -c log_error_verbosity=verbose
+          for i in $(seq 1 60); do
+            PGPASSWORD="$QWORLD_CI_PASSWORD" psql -h 127.0.0.1 -U postgres -d postgres -Atc 'select 1' >/dev/null 2>&1 && exit 0
+            sleep 1
+          done
+          docker logs qworld-ci
+          exit 1
+      - name: worlds tests
+        working-directory: worlds
+        run: |
+          QWORLD_REQUIRE_PG=1 \
+          QWORLD_RECORD_DIR="$RUNNER_TEMP/qworld-records" \
+          QWORLD_TEST_DSN="postgresql://postgres:${QWORLD_CI_PASSWORD}@127.0.0.1:5432/postgres" \
+          python3 -m unittest discover -s tests -v
+      # the job proves it ran (the plan's Phase 1 bullet for this job: "checking that every recorded
+      # case ran"; policy a-green-run-must-prove-it-ran): a green unittest run passes with a module
+      # skipped or never collected too, so count both sides and print both
+      - name: every recorded case was rehearsed
+        working-directory: worlds
+        run: python3 tests/rehearsed_count.py "$RUNNER_TEMP/qworld-records"
+      - name: stop postgres
+        if: always()
+        run: docker rm -fv qworld-ci || true

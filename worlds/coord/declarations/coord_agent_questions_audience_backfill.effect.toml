@@ -1,0 +1,156 @@
+# qworld-effect/v2 declaration for coord_agent_questions_audience_backfill (qontinui-web
+# require_review_cols_01 -> coord_agent_questions_audience_backfill).
+#
+# Written from the revision's docstring and plan 2026-08-27-escalation-audience-agent-vs-operator (D4,
+# D4b and its three vet corrections, D4d), never transcribed from the revision's SQL. The domain test
+# is a LITERAL PREFIX ("the text begins with ..."), the docstring's own description of the writer's
+# format (:60-62), not the revision's substring()+IN regex: the same rows, formulated independently.
+# Ported from the v1 case file of 2026-12-08; worlds/coord/CASES.md. Paths are relative to worlds/coord/.
+
+format = "qworld-effect/v2"
+change = "coord_agent_questions_audience_backfill"
+lane = "web-alembic"
+down_revision = "require_review_cols_01"
+safety = "write"
+intent = """Existing escalation questions are classified by the decision domain their text names, as \
+coord's writer classifies new ones at INSERT: a question whose text begins, at offset zero, with \
+"Policy decision required for `pr_fix`" or "Policy decision required for `red_main_fix`" (the two \
+domains in coord's AGENT_AUDIENCE_DOMAINS) and whose audience is still 'operator' becomes audience \
+'agent'. Answered rows are included: audience is a property of the row. audience is an authorization \
+boundary, so every other row keeps its audience: a question that merely quotes the preamble later in \
+its text, a question naming any other domain (including one a LIKE wildcard would confuse with \
+pr_fix), and every row coord's live writer already classified 'agent'. No other column changes."""
+scope = ["coord.agent_questions"]
+
+[provenance]
+authored_by = "session:defc72cf-2da3-4228-9eb4-fcc236fe7399"
+authored_from = "plan:2026-08-27-escalation-audience-agent-vs-operator#D4b | revision docstring"
+fixed_at = "2026-12-08T19:30:00Z"
+# Retrospective: the change landed on 2026-09-05 (f8a1fe8211); written later by a session that
+# authored none of its commits, after reading the revision file (SQL included).
+independence = "retrospective"
+# f8a1fe8211 (feat) and ac0ebe0e6a (re-point): Session-Id 6f281f16-... (polite-ivy-tamarin).
+# 51d3c1d208 (re-point): Session-Id 091ce14b-... (happy-grape-hawk). fde79957bc and 79c3b5a0cd
+# (re-points) carry only claude.ai ids.
+change_sessions = [
+  "session:6f281f16-49bb-4740-874c-a8b49d56331a",
+  "session:091ce14b-e502-4718-a7eb-ff4edacccb64",
+  "claude-session:session_01DMkGThX6dy9HQKwCjuthBC",
+  "claude-session:session_01U7fGJaWrRnjgjneiSevPt9",
+  "claude-session:session_019FM4x5T4hS7SZhGYUrZBUx",
+]
+change_commit = "f8a1fe8211"
+
+# The text names an agent-audience domain at offset zero (docstring :57-62 the domain is read from the
+# text at offset zero, :64-74 anchored, :76-81 the exact domain, never a LIKE, :92-94 red_main_fix kept
+# although it matched zero rows).
+[let]
+names_agent_domain = """(
+    substr(question, 1, length('Policy decision required for `pr_fix`')) == 'Policy decision required for `pr_fix`'
+    or substr(question, 1, length('Policy decision required for `red_main_fix`')) == 'Policy decision required for `red_main_fix`'
+)"""
+
+# 1. Rows the live writer already classified keep 'agent'. Docstring :90-91 ("Rows already 'agent' are
+#    excluded, so ... this never fights coord's live writer") and :179-185 (rewriting them to
+#    'operator', "a value they never held", is data loss).
+[[effect]]
+id = "keep-writer-classified"
+kind = "preserve"
+table = "coord.agent_questions"
+where = "audience == 'agent'"
+columns = ["audience"]
+
+# 2. The authorization boundary: every other operator row stays 'operator', including questions that
+#    quote the preamble mid-text and LIKE-colliding domains. Docstring :64-74 ("it would move a
+#    human-addressed row into the queue an agent JWT is permitted to answer").
+[[effect]]
+id = "keep-human-addressed"
+kind = "preserve"
+table = "coord.agent_questions"
+where = "audience == 'operator' and not names_agent_domain"
+columns = ["audience"]
+
+# 3. The reclassification. Docstring :19-21 (pr_fix and red_main_fix go to agent), :41-55 (ALL rows, not
+#    only pending). Effects 1-3 partition the table (audience is NOT NULL and CHECKed to
+#    operator|agent), so every row's audience is an asserted value and the frame guards the rest.
+#    Dropping `audience == 'operator'` here is an equivalent declaration mutant: the CHECK leaves only
+#    'agent', which would be set to 'agent' again.
+[[effect]]
+id = "classify-agent-domains"
+kind = "update"
+table = "coord.agent_questions"
+where = "audience == 'operator' and names_agent_domain"
+set = { audience = "'agent'" }
+
+[frame]
+unchanged = "all"
+
+[coverage]
+min_per_branch = 3
+
+# The question shapes of the case README (Q1-Q8), each with the writer that produces it. audience is
+# coupled to (writer, domain): 'agent' occurs only on an escalation coord's live writer classified.
+[[need]]
+recipe = "agent_questions_audience"
+shape = "pr-fix-pending"
+min = 3
+
+[[need]]
+recipe = "agent_questions_audience"
+shape = "pr-fix-answered"
+min = 3
+
+[[need]]
+recipe = "agent_questions_audience"
+shape = "red-main-fix"
+min = 3
+
+[[need]]
+recipe = "agent_questions_audience"
+shape = "writer-classified"
+min = 3
+
+[[need]]
+recipe = "agent_questions_audience"
+shape = "quotes-preamble"
+min = 3
+
+[[need]]
+recipe = "agent_questions_audience"
+shape = "like-colliding-domain"
+min = 3
+
+[[need]]
+recipe = "agent_questions_audience"
+shape = "other-domain"
+min = 3
+
+[[need]]
+recipe = "agent_questions_audience"
+shape = "plain-question"
+min = 3
+
+[[mutant]]
+name = "unanchored"
+file = "mutants/coord_agent_questions_audience_backfill/unanchored.sql"
+why = "drops ^: a create_agent_question that quotes the preamble moves into the agent-answerable queue (production read 23,887 = 23,887 on 2026-08-29 and could not tell); Contradiction on keep-human-addressed"
+
+[[mutant]]
+name = "naive-inverse"
+file = "mutants/coord_agent_questions_audience_backfill/naive-inverse.sql"
+why = "the inverse the downgrade docstring rejects, run as the upgrade: every live-writer 'agent' row set to 'operator', a value it never held; Contradiction on keep-writer-classified (and absent on every row classify-agent-domains selects)"
+
+[[mutant]]
+name = "pending-only"
+file = "mutants/coord_agent_questions_audience_backfill/pending-only.sql"
+why = "adds responded_at IS NULL: answered escalations stay 'operator' although audience is a property of the row (production had zero answered matches and could not tell); Failure (absent on the answered rows)"
+
+[[mutant]]
+name = "like-wildcard"
+file = "mutants/coord_agent_questions_audience_backfill/like-wildcard.sql"
+why = "REAL-WORLD: the plan's own D0 LIKE filter as the predicate; _ is a wildcard, so a prXfix domain is reclassified; Contradiction on keep-human-addressed"
+
+[[mutant]]
+name = "omit-red-main-fix"
+file = "mutants/coord_agent_questions_audience_backfill/omit-red-main-fix.sql"
+why = "drops red_main_fix because it matched zero rows; the migration then disagrees with the classifier it mirrors (production had zero such rows and could not tell); Failure (absent on the red_main_fix rows)"

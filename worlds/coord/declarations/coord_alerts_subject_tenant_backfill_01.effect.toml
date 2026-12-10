@@ -1,0 +1,228 @@
+# qworld-effect/v2 declaration for coord_alerts_subject_tenant_backfill_01 (qontinui-web
+# tagpurge_01_phantom_tag_branch_rows -> coord_alerts_subject_tenant_backfill_01).
+#
+# Written from the revision's docstring, whose stated intent is "the SAME FK-safe derivation the
+# producer uses" (:22-27): qontinui-coord src/gates.rs CONTINUATION_ALERT_TENANT_SQL as of 3cb6ef9e3
+# (2026-07-23) and ddc37f4cd (2026-07-24, the FK-safe JOIN). That derivation is ONE CASE: a detail.gate_id
+# matching the canonical UUID text ~* '^[0-9a-f]{8}-...-[0-9a-f]{12}$' names the subject and decides,
+# even when it resolves to nothing; only otherwise does detail.unit_id. Never from the revision's SQL.
+# Ported from the v1 case file of 2026-12-08; worlds/coord/CASES.md. Paths are relative to worlds/coord/.
+#
+# DISAGREEMENT WITH THE SHIPPED SQL (the declaration follows the intent): the revision runs two
+# independent UPDATEs, so an alert whose UUID gate_id does not resolve (a gate gone, or its tenant
+# absent) but whose unit_id does is stamped with the UNIT's tenant; the producer leaves it NULL. No
+# producer writes both keys, so no production row is known to show it, but v2's coverage rule makes the
+# world hold such rows (the declaration mutant that drops `not gate_is_uuid` from stamp-from-unit is
+# distinguished only by them), and a prior profile draws both keys independently. So the shipped file
+# cannot be Confirmed here: [rehearsal] names a reference that follows the intent (the shipped SQL plus
+# the producer's CASE order in the unit arm) and expects the shipped file to read Contradiction.
+#
+# v1 used is_uuid(); v2's is_uuid is uuid_in's grammar (braces, no hyphens, any case), wider than the
+# producer's canonical-text regex, so the test is written as that regex (re_match_i folds ASCII only).
+
+format = "qworld-effect/v2"
+change = "coord_alerts_subject_tenant_backfill_01"
+lane = "web-alembic"
+down_revision = "tagpurge_01_phantom_tag_branch_rows"
+safety = "write"
+intent = """Every existing gate_continuation_pending alert whose tenant_id is NULL is stamped with the \
+tenant of the SUBJECT it names, by the same derivation the producer applies to new alerts: if \
+detail.gate_id is UUID text (8-4-4-4-12 hex, any case), the subject is that gate and the alert takes the \
+gate's tenant when that tenant exists in coord.tenants; otherwise, if detail.unit_id is UUID text, the \
+subject is that work unit and the alert takes the unit's tenant when it exists in coord.tenants. A \
+subject that is gone, whose tenant is NULL, or whose tenant is absent from coord.tenants leaves the \
+alert NULL (the intended fail-open device-health fallback), and a malformed id never aborts the run. A \
+tenant_id the producer already wrote is never overwritten. Alerts of every other kind, every other \
+column, and the gates, work units, tenants and devices are unchanged."""
+scope = ["coord.alerts", "coord.gates", "coord.work_units", "coord.tenants"]
+# Read only by the device-pointer mutant: the generator fills them and the frame guards them.
+mutant_scope = ["coord.devices", "coord.tenant_devices"]
+
+[provenance]
+authored_by = "session:defc72cf-2da3-4228-9eb4-fcc236fe7399"
+authored_from = "revision docstring | producer CONTINUATION_ALERT_TENANT_SQL (qontinui-coord 3cb6ef9e3, ddc37f4cd), the docstring's named referent"
+fixed_at = "2026-12-08T19:30:00Z"
+# Retrospective: the change landed on 2026-07-23 (a42bbd2c71); written later by a session that
+# authored none of its commits, after reading the revision file (SQL included).
+independence = "retrospective"
+# a42bbd2c71: Session-Id a2c6d242-... (hardy-driftwood-loris).
+change_sessions = ["session:a2c6d242-eecc-4fb5-b76c-b2d11ee44b45"]
+change_commit = "a42bbd2c71"
+
+[rehearsal]
+confirm = "changes/coord_alerts_subject_tenant_backfill_01.intended.sql"
+shipped = "changes/coord_alerts_subject_tenant_backfill_01.sql"
+shipped_expected = "Contradiction"
+
+# The producer's derivation, one name per step. uuid() is evaluated only inside an IfExp whose test
+# says the text is canonical UUID text, so a malformed id never raises (CASE semantics).
+[let]
+gate_key = "json_get(detail, 'gate_id')"
+unit_key = "json_get(detail, 'unit_id')"
+gate_is_uuid = "coalesce(re_match_i('^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', gate_key), False)"
+unit_is_uuid = "coalesce(re_match_i('^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', unit_key), False)"
+gate_tenant = "lookup('coord.tenants', 'tenant_id', lookup('coord.gates', 'gate_id', uuid(gate_key), 'tenant_id') if gate_is_uuid else None, 'tenant_id')"
+unit_tenant = "lookup('coord.tenants', 'tenant_id', lookup('coord.work_units', 'id', uuid(unit_key), 'tenant_id') if unit_is_uuid else None, 'tenant_id')"
+
+# 1. A producer-written tenant is never overwritten. Docstring :41-42.
+[[effect]]
+id = "keep-stamped"
+kind = "preserve"
+table = "coord.alerts"
+where = "tenant_id is not None"
+columns = ["tenant_id"]
+
+# 2. Gate subject. Docstring :22-27 (detail.gate_id -> coord.gates.tenant_id), :29-35 (FK-safe: only a
+#    tenant that exists in coord.tenants; UUID-validated before the cast), :37-39 (a gone subject stays
+#    NULL).
+[[effect]]
+id = "stamp-from-gate"
+kind = "update"
+table = "coord.alerts"
+where = "tenant_id is None and kind == 'gate_continuation_pending' and gate_is_uuid and gate_tenant is not None"
+set = { tenant_id = "gate_tenant" }
+
+# 3. Unit subject, only when detail.gate_id is NOT UUID text (the producer's CASE order). Docstring
+#    :22-27 (detail.unit_id -> coord.work_units.tenant_id, keyed on id), :29-39 as above.
+[[effect]]
+id = "stamp-from-unit"
+kind = "update"
+table = "coord.alerts"
+where = "tenant_id is None and kind == 'gate_continuation_pending' and not gate_is_uuid and unit_is_uuid and unit_tenant is not None"
+set = { tenant_id = "unit_tenant" }
+
+# Unattributable NULL-tenant alerts and alerts of other kinds are protected by the frame and by the
+# cell rule: tenant_id is a column effects 2-3 write, so a stamp on a row they do not select is wrong.
+
+[frame]
+unchanged = "all"
+
+[coverage]
+min_per_branch = 3
+
+# The alert shapes of the case README (A1-A14 and the both-keys rows), each with its own supporting
+# tenants, gates, units and devices; "ghost" tenants are ids absent from coord.tenants.
+[[need]]
+recipe = "alerts_subject_tenant"
+shape = "gate-subject-multi-bound-device"
+min = 3
+
+[[need]]
+recipe = "alerts_subject_tenant"
+shape = "unit-subject-multi-bound-device"
+min = 3
+
+[[need]]
+recipe = "alerts_subject_tenant"
+shape = "gate-dangling"
+min = 3
+
+[[need]]
+recipe = "alerts_subject_tenant"
+shape = "gate-of-ghost-tenant"
+min = 3
+
+[[need]]
+recipe = "alerts_subject_tenant"
+shape = "gate-id-malformed"
+min = 3
+
+[[need]]
+recipe = "alerts_subject_tenant"
+shape = "unit-id-malformed"
+min = 3
+
+[[need]]
+recipe = "alerts_subject_tenant"
+shape = "stamped-gate-subject-retenanted"
+min = 3
+
+[[need]]
+recipe = "alerts_subject_tenant"
+shape = "stamped-unit-subject-retenanted"
+min = 3
+
+[[need]]
+recipe = "alerts_subject_tenant"
+shape = "other-kind-gate-subject"
+min = 3
+
+[[need]]
+recipe = "alerts_subject_tenant"
+shape = "other-kind-unit-subject"
+min = 3
+
+[[need]]
+recipe = "alerts_subject_tenant"
+shape = "unit-unattributable"
+min = 3
+
+[[need]]
+recipe = "alerts_subject_tenant"
+shape = "no-subject"
+min = 3
+
+[[need]]
+recipe = "alerts_subject_tenant"
+shape = "gate-id-text-forms"
+min = 3
+
+[[need]]
+recipe = "alerts_subject_tenant"
+shape = "device-less"
+min = 3
+
+[[need]]
+recipe = "alerts_subject_tenant"
+shape = "both-keys-gate-resolves"
+min = 3
+
+# The UUID test's calibration, three rows per declaration mutant it separates (min_per_branch):
+# upper-case gate ids (the case-insensitive regex), and unit ids in upper case, with text before the
+# UUID and with text after it (the unit arm's ^, $ and case-insensitivity). Added by the integration
+# stage: without them v2's coverage counted the unit test's regex mutants and the gate test's
+# flip-case mutant as survivors, and the reference read Partial.
+[[need]]
+recipe = "alerts_subject_tenant"
+shape = "gate-id-upper-case"
+min = 3
+
+[[need]]
+recipe = "alerts_subject_tenant"
+shape = "unit-id-text-forms"
+min = 9
+
+# Outside the writer model (no producer writes both keys): the rows where the shipped SQL and the
+# intent disagree. They make the shipped file a Contradiction and are what distinguishes the
+# declaration mutant that drops `not gate_is_uuid`.
+[[need]]
+recipe = "alerts_subject_tenant"
+shape = "both-keys-gate-unresolved-unit-resolves"
+min = 3
+
+# Mutants of the reference: the four two-UPDATE files were rebased onto changes/<case>.intended.sql
+# (each header says so), so each differs from the reference by its named defect only.
+[[mutant]]
+name = "device-pointer"
+file = "mutants/coord_alerts_subject_tenant_backfill_01/device-pointer.sql"
+why = "attributes through the alert's device (coord.devices.tenant_id, the house precedent of coord_commit_lineage_tenant_id) instead of its subject: the leak's own mechanism, wrong on every alert whose multi-bound device points at another tenant than its subject's; Contradiction"
+
+[[mutant]]
+name = "drop-null-guard"
+file = "mutants/coord_alerts_subject_tenant_backfill_01/drop-null-guard.sql"
+why = "drops tenant_id IS NULL: re-stamps producer-written tenants from the subject's current tenant; Contradiction on keep-stamped (the re-tenanted subjects)"
+
+[[mutant]]
+name = "drop-kind-filter"
+file = "mutants/coord_alerts_subject_tenant_backfill_01/drop-kind-filter.sql"
+why = "drops the kind filter: stamps NULL-tenant alerts of other gate-keyed kinds this revision does not own; Contradiction under v2's cell rule (tenant_id is a column the stamp effects write), a Surprise under v1's"
+
+[[mutant]]
+name = "unguarded-cast"
+file = "mutants/coord_alerts_subject_tenant_backfill_01/unguarded-cast.sql"
+why = "drops the UUID check before ::uuid: one malformed detail.gate_id or unit_id raises 22P02 and rolls the deploy batch back; Failure"
+
+[[mutant]]
+name = "drop-tenants-join"
+file = "mutants/coord_alerts_subject_tenant_backfill_01/drop-tenants-join.sql"
+why = "drops the coord.tenants JOIN: a subject naming a ghost (deleted) tenant violates alerts_tenant_id_fkey (23503) and aborts the run; Failure"
