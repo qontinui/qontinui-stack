@@ -1,0 +1,286 @@
+# qworld-effect/v2 declaration for qontinui-web revision pdtier_03 (pdtier_03_drop_agent_writable.py;
+# coord_agent_worktrees_credentialed_at_01 -> pdtier_03).
+#
+# Written from the revision's stated intent: its docstring (the four-class table and "Why this is NOT
+# pdtier_02's prescribed re-backfill"), plan 2026-08-29-pdtier-03-drop-agent-writable-after-deploy as
+# that docstring cites it, and the knowledge-base page database-migrations.md ("the direction of
+# staleness flips the moment the consumer deploys"). No predicate is transcribed from the migration
+# body: Class C is the two pairs the docstring names, not the body's IS DISTINCT FROM form (they agree
+# only because ck_prompt_documents_agent_write_tier closes the tier domain).
+# Ported from the v1 case file of 2026-12-08; worlds/coord/CASES.md. Paths are relative to worlds/coord/.
+
+format = "qworld-effect/v2"
+change = "pdtier_03"
+lane = "web-alembic"
+down_revision = "coord_agent_worktrees_credentialed_at_01"
+safety = "destructive"
+intent = """
+Remove the legacy boolean agent_writable from coord.prompt_documents and \
+coord.prompt_document_versions without losing any authority decision. After the tier build is \
+deployed the tier is the column the live build writes and the boolean is the stale one, so a tier \
+that is set is never overwritten. A row whose only opinion is the boolean (tier NULL, boolean set) \
+has that opinion carried into the tier: TRUE becomes allow, FALSE becomes deny. A row with no \
+opinion in either column keeps none. allow_with_notification is compatible with either boolean. \
+If any row of either table holds two contradictory opinions, which is exactly (allow, FALSE) or \
+(deny, TRUE), the change refuses and changes nothing at all, because nothing in the row says \
+which column was written later. Otherwise the boolean column no longer exists on either table."""
+scope = ["coord.prompt_documents", "coord.prompt_document_versions"]
+
+[provenance]
+authored_by = "session:defc72cf-2da3-4228-9eb4-fcc236fe7399"
+authored_from = "revision docstring | plan:2026-08-29-pdtier-03-drop-agent-writable-after-deploy"
+fixed_at = "2026-12-08T19:30:00Z"
+# Retrospective: the change was authored 2026-08-30 (065c59c364) and re-pointed three times; this
+# declaration was written three months later by a session that authored none of its commits and read
+# the migration body (it rendered changes/pdtier_03.sql and the mutants). The commit trailers were read
+# from GitHub on 2026-12-08: 065c59c364 (feat) Session-Id a4aff3cd-...; e8e8afc5e0 and 4b632f645a
+# (re-points) claude.ai ids only; 102b711051 (re-point) Session-Id d985c42f-....
+independence = "retrospective"
+change_sessions = [
+  "session:a4aff3cd-7038-434e-b4bc-02ad9dc24fea",
+  "claude-session:session_019FM4x5T4hS7SZhGYUrZBUx",
+  "claude-session:session_011f77JPCeF5CKhs1xQ1Ve9C",
+  "session:d985c42f-849c-4e5f-9459-84f1f140c72b",
+]
+change_commit = "065c59c364"
+
+# ---------------------------------------------------------------------------------------------
+# Class C: refuse, one effect per table, because the refusal on the version snapshots is a separate
+# promise (mutant class-c-documents-only keeps one and drops the other). The docstring: "this RAISE
+# EXCEPTION is the net that proves it happened" - RAISE EXCEPTION's SQLSTATE is P0001, so an
+# unrelated error on the refusal path (pdtier_03's own 42601 RAISE bug) is not the declared refusal.
+# Rehearsed in W_proceed (no Class C row) and, for EACH refuse effect, in a W_refuse that adds Class C
+# rows to that effect's table only: a W_refuse with Class C in both tables refuses on documents first
+# and cannot kill class-c-documents-only (CASES.md).
+# ---------------------------------------------------------------------------------------------
+
+[[effect]]
+id = "refuse-contradiction-documents"
+kind = "refuse"
+table = "coord.prompt_documents"
+where = "(agent_write_tier == 'allow' and agent_writable == False) or (agent_write_tier == 'deny' and agent_writable == True)"
+sqlstate = "P0001"
+
+[[effect]]
+id = "refuse-contradiction-versions"
+kind = "refuse"
+table = "coord.prompt_document_versions"
+where = "(agent_write_tier == 'allow' and agent_writable == False) or (agent_write_tier == 'deny' and agent_writable == True)"
+sqlstate = "P0001"
+
+# ---------------------------------------------------------------------------------------------
+# Class B: the boolean is the only opinion; carry it into the tier. Only `is None` tests, so the
+# predicate is never NULL.
+# ---------------------------------------------------------------------------------------------
+
+[[effect]]
+id = "carry-boolean-only-opinion-documents"
+kind = "update"
+table = "coord.prompt_documents"
+where = "agent_write_tier is None and agent_writable is not None"
+set = { agent_write_tier = "'allow' if agent_writable else 'deny'" }
+
+[[effect]]
+id = "carry-boolean-only-opinion-versions"
+kind = "update"
+table = "coord.prompt_document_versions"
+where = "agent_write_tier is None and agent_writable is not None"
+set = { agent_write_tier = "'allow' if agent_writable else 'deny'" }
+
+# ---------------------------------------------------------------------------------------------
+# The drop. Declared after the updates: their expressions read the column.
+# ---------------------------------------------------------------------------------------------
+
+[[effect]]
+id = "drop-boolean-documents"
+kind = "schema"
+drop_column = { table = "coord.prompt_documents", column = "agent_writable" }
+
+[[effect]]
+id = "drop-boolean-versions"
+kind = "schema"
+drop_column = { table = "coord.prompt_document_versions", column = "agent_writable" }
+
+# ---------------------------------------------------------------------------------------------
+# Invariants: the sentences of the intent that pdtier_02's prescription violates, on the observed
+# post-state; lookup() reads the pre-state of record. Each check is written so it is never NULL.
+# ---------------------------------------------------------------------------------------------
+
+[[effect]]
+id = "decided-tier-preserved-documents"
+kind = "invariant"
+table = "coord.prompt_documents"
+check = "lookup('coord.prompt_documents', 'id', id, 'agent_write_tier') is None or (agent_write_tier is not None and agent_write_tier == lookup('coord.prompt_documents', 'id', id, 'agent_write_tier'))"
+
+[[effect]]
+id = "decided-tier-preserved-versions"
+kind = "invariant"
+table = "coord.prompt_document_versions"
+check = "lookup('coord.prompt_document_versions', 'id', id, 'agent_write_tier') is None or (agent_write_tier is not None and agent_write_tier == lookup('coord.prompt_document_versions', 'id', id, 'agent_write_tier'))"
+
+[[effect]]
+id = "no-opinion-stays-no-opinion-documents"
+kind = "invariant"
+table = "coord.prompt_documents"
+check = "lookup('coord.prompt_documents', 'id', id, 'agent_write_tier') is not None or lookup('coord.prompt_documents', 'id', id, 'agent_writable') is not None or agent_write_tier is None"
+
+[[effect]]
+id = "no-opinion-stays-no-opinion-versions"
+kind = "invariant"
+table = "coord.prompt_document_versions"
+check = "lookup('coord.prompt_document_versions', 'id', id, 'agent_write_tier') is not None or lookup('coord.prompt_document_versions', 'id', id, 'agent_writable') is not None or agent_write_tier is None"
+
+# The same promise against the generator's truth instead of the pre-state: the tier equals the opinion
+# of the column written LAST (latent decided_tier, from the pdtier_writer_epochs recipe's writer
+# epochs). The only form that survives a change of intent from "refuse on Class C" to "resolve Class C
+# by the later writer". Rows the recipe did not build carry no latent class and are not judged.
+[[effect]]
+id = "tier-is-the-later-writers-decision-documents"
+kind = "invariant"
+table = "coord.prompt_documents"
+check = "latent('class') is None or agent_write_tier == latent('decided_tier') or (agent_write_tier is None and latent('decided_tier') is None)"
+
+[[effect]]
+id = "tier-is-the-later-writers-decision-versions"
+kind = "invariant"
+table = "coord.prompt_document_versions"
+check = "latent('class') is None or agent_write_tier == latent('decided_tier') or (agent_write_tier is None and latent('decided_tier') is None)"
+
+[frame]
+unchanged = "all"
+
+[coverage]
+min_per_branch = 3
+
+# ---------------------------------------------------------------------------------------------
+# Writer epochs (the hard-cases README): each recipe row is a document (or version snapshot) built by
+# replaying writes across t_pdtier_01 (tier backfilled from the boolean), t_pdtier_02 (the boolean
+# restored as tier = 'allow'), the shim window (the deployed build writes only the boolean) and
+# t_deploy (from then on the tier build writes only the tier). The Class C shapes
+# (prompt_documents:class-c-tier-later, ...:class-c-boolean-later) exist for the W_refuse scenarios and
+# are deliberately not listed: a [[need]] plants into W_proceed, which must hold no refusing row.
+# ---------------------------------------------------------------------------------------------
+
+[[need]]
+recipe = "pdtier_writer_epochs"
+shape = "prompt_documents:class-a-agree"
+min = 3
+
+[[need]]
+recipe = "pdtier_writer_epochs"
+shape = "prompt_documents:awn-over-true"
+min = 3
+
+[[need]]
+recipe = "pdtier_writer_epochs"
+shape = "prompt_documents:awn-over-false"
+min = 3
+
+[[need]]
+recipe = "pdtier_writer_epochs"
+shape = "prompt_documents:no-opinion"
+min = 3
+
+[[need]]
+recipe = "pdtier_writer_epochs"
+shape = "prompt_documents:class-b-true"
+min = 3
+
+[[need]]
+recipe = "pdtier_writer_epochs"
+shape = "prompt_documents:class-b-false"
+min = 3
+
+[[need]]
+recipe = "pdtier_writer_epochs"
+shape = "prompt_documents:class-d"
+min = 3
+
+[[need]]
+recipe = "pdtier_writer_epochs"
+shape = "prompt_document_versions:class-a-agree"
+min = 3
+
+[[need]]
+recipe = "pdtier_writer_epochs"
+shape = "prompt_document_versions:awn-over-true"
+min = 3
+
+[[need]]
+recipe = "pdtier_writer_epochs"
+shape = "prompt_document_versions:awn-over-false"
+min = 3
+
+[[need]]
+recipe = "pdtier_writer_epochs"
+shape = "prompt_document_versions:no-opinion"
+min = 3
+
+[[need]]
+recipe = "pdtier_writer_epochs"
+shape = "prompt_document_versions:class-b-true"
+min = 3
+
+[[need]]
+recipe = "pdtier_writer_epochs"
+shape = "prompt_document_versions:class-b-false"
+min = 3
+
+[[need]]
+recipe = "pdtier_writer_epochs"
+shape = "prompt_document_versions:class-d"
+min = 3
+
+# ---------------------------------------------------------------------------------------------
+# Mutants. "W_proceed" is the base world (no Class C row); "W_refuse(t)" adds Class C rows to table t.
+# ---------------------------------------------------------------------------------------------
+
+[[mutant]]
+name = "pdtier02-prescribed-rebackfill"
+file = "mutants/pdtier_03/pdtier02-prescribed-rebackfill.sql"
+why = "REAL: pdtier_02's written instruction for pdtier_03. Unconditional boolean-to-tier re-backfill: reverts every post-deploy tier decision and collapses allow_with_notification. W_proceed: Contradiction (wrong tier cells, decided-tier-preserved, tier-is-the-later-writers-decision). W_refuse: Contradiction (no refusal)."
+
+[[mutant]]
+name = "rebackfill-then-check"
+file = "mutants/pdtier_03/rebackfill-then-check.sql"
+why = "The blanket re-backfill inside the real block: it aligns every row before the Class C census, so the refusal is present and dead. W_proceed: Contradiction. W_refuse: Contradiction."
+
+[[mutant]]
+name = "one-projection-refusal"
+file = "mutants/pdtier_03/one-projection-refusal.sql"
+why = "Class C without the allow_with_notification exclusion: refuses on (allow_with_notification, TRUE), a state coord builds on purpose, and so aborts a whole deploy batch. W_proceed: Failure (unexpected P0001). W_refuse: Confirmed."
+
+[[mutant]]
+name = "coord-projection-refusal"
+file = "mutants/pdtier_03/coord-projection-refusal.sql"
+why = "Class C under coord's projection (tier <> 'deny'): refuses on (allow_with_notification, FALSE), every row pdtier_02 itself wrote. W_proceed: Failure (unexpected P0001). W_refuse: Confirmed."
+
+[[mutant]]
+name = "drop-only"
+file = "mutants/pdtier_03/drop-only.sql"
+why = "pdtier_01's shape: drop with no reconciliation. W_proceed: Contradiction (Class B absent, and tier-is-the-later-writers-decision: the boolean, written last, is lost; Failure without that invariant). W_refuse: Contradiction (no refusal)."
+
+[[mutant]]
+name = "refusal-downgraded-to-warning"
+file = "mutants/pdtier_03/refusal-downgraded-to-warning.sql"
+why = "Dropped guard: RAISE WARNING, then drop. Identical to the real change in W_proceed (Confirmed there); W_refuse: Contradiction (no refusal). Killable only in a refusal scenario."
+
+[[mutant]]
+name = "class-c-documents-only"
+file = "mutants/pdtier_03/class-c-documents-only.sql"
+why = "Narrowed guard: the refusal holds on prompt_documents and only warns on the version snapshots. Confirmed in W_proceed and in W_refuse(prompt_documents); Contradiction only in W_refuse(prompt_document_versions)."
+
+[[mutant]]
+name = "class-b-inverted-case"
+file = "mutants/pdtier_03/class-b-inverted-case.sql"
+why = "Inverted mapping. It turns every Class B row into a Class C row, so its own refusal then fires. W_proceed: Failure (unexpected P0001). W_refuse: Confirmed."
+
+[[mutant]]
+name = "class-b-null-guard-dropped"
+file = "mutants/pdtier_03/class-b-null-guard-dropped.sql"
+why = "Dropped guard: every (NULL, NULL) row becomes an explicit deny. W_proceed: Contradiction (wrong tier cells; no-opinion-stays-no-opinion). W_refuse: Confirmed."
+
+[[mutant]]
+name = "restore-direction"
+file = "mutants/pdtier_03/restore-direction.sql"
+why = "Wrong direction: the tier-to-boolean restore backfill in place of Class B; it erases the only opinion of a Class B row and then drops the column. W_proceed: Contradiction (Class B absent, and tier-is-the-later-writers-decision; Failure without that invariant). W_refuse: Contradiction (no refusal)."
