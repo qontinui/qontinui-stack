@@ -34,7 +34,7 @@
 # twin), so clients on this box, health probes included, dial that address
 # for them. Every published port below but redis's names its
 # host address and carries a `# bind: <loopback|fleet>; auth: <...>` comment.
-# `loopback` items bind 127.0.0.1 only. `fleet` items bind
+# `loopback` items bind 127.0.0.1 and its [::1] twin only. `fleet` items bind
 # ${QONTINUI_FLEET_BIND:-127.0.0.1}, so they stay on loopback until the box that
 # serves the fleet sets QONTINUI_FLEET_BIND to its tailnet address. Another
 # machine reaches the box only over the tailnet, and only when
@@ -45,9 +45,11 @@
 # `docker compose config --format json | python scripts/stack-exposure-check.py`
 # refuses a non-loopback bind paired with a committed default.
 # scripts/tests/test_published_ports.py enforces the per-item declarations.
-# Loopback items carry no `[::1]` twin yet: a twin is added only once a probe
-# on the stack box shows Docker Desktop publishing on [::1] reaches the
-# container. A fleet item never gets one.
+# Every loopback item has a `[::1]` twin, so a `localhost` client (Windows
+# tries ::1 first) reaches it without a doomed ::1 connect: Phase 5 Step 0
+# measured Docker Desktop publishing on [::1] reaching the container
+# (2026-12-08, spaceship). A fleet item never gets one: re-point, never
+# twin (D9).
 
 # ═══════════════════════════════════════════════════════════════════════════
 # `pids_limit: 4096` on every service — why, and why that number.
@@ -543,6 +545,7 @@ services:
       SCCACHE_STATS_PORT: "4227"
     ports:
       - "127.0.0.1:${SCCACHE_STATS_PORT:-4227}:4227"  # bind: loopback; auth: none
+      - "[::1]:${SCCACHE_STATS_PORT:-4227}:4227"  # bind: loopback; auth: none
     healthcheck:
       # Hit 127.0.0.1 explicitly: alpine's busybox wget tries IPv6 (::1)
       # first for `localhost`, but Python's stdlib HTTPServer binds
@@ -637,7 +640,9 @@ services:
       BAZEL_REMOTE_S3_SECRET_ACCESS_KEY: ${S3_SECRET_KEY:-qontinui_dev_s3_secret}
     ports:
       - "127.0.0.1:${BAZEL_REMOTE_HTTP_PORT:-9094}:8080"  # bind: loopback; auth: none
+      - "[::1]:${BAZEL_REMOTE_HTTP_PORT:-9094}:8080"  # bind: loopback; auth: none
       - "127.0.0.1:${BAZEL_REMOTE_GRPC_PORT:-9095}:9092"  # bind: loopback; auth: none
+      - "[::1]:${BAZEL_REMOTE_GRPC_PORT:-9095}:9092"  # bind: loopback; auth: none
     volumes:
       - canonical_bazel_remote_data:/data
 
@@ -701,6 +706,7 @@ services:
     ports:
       - "${QONTINUI_FLEET_BIND:-127.0.0.1}:${NATS_CLIENT_PORT:-4223}:4222"  # bind: fleet; auth: nats-user
       - "127.0.0.1:${NATS_MONITOR_PORT:-8223}:8222"  # bind: loopback; auth: none
+      - "[::1]:${NATS_MONITOR_PORT:-8223}:8222"  # bind: loopback; auth: none
     volumes:
       - ./nats-config/nats-1.conf:/etc/nats/nats-1.conf:ro
       - canonical_nats_1_data:/data
@@ -788,8 +794,11 @@ services:
       MEMORY_MAX_TRACES: "${JAEGER_MAX_TRACES:-50000}"
     ports:
       - "127.0.0.1:${JAEGER_UI_PORT:-16686}:16686"  # bind: loopback; auth: none
+      - "[::1]:${JAEGER_UI_PORT:-16686}:16686"  # bind: loopback; auth: none
       - "127.0.0.1:${OTLP_GRPC_PORT:-4317}:4317"  # bind: loopback; auth: none
+      - "[::1]:${OTLP_GRPC_PORT:-4317}:4317"  # bind: loopback; auth: none
       - "127.0.0.1:${OTLP_HTTP_PORT:-4318}:4318"  # bind: loopback; auth: none
+      - "[::1]:${OTLP_HTTP_PORT:-4318}:4318"  # bind: loopback; auth: none
     healthcheck:
       # /api/services is the cheapest endpoint that proves the collector
       # is responsive — returns 200 with `{"data": null, ...}` when no

@@ -7,7 +7,10 @@ So in ``docker-compose.yml`` every ``ports:`` item names its host address and
 carries ``# bind: <loopback|fleet>; auth: <...>``:
 
 * ``loopback`` items bind the literal ``127.0.0.1`` (a ``[::1]`` twin may sit
-  beside one, never alone and never on a fleet port);
+  beside one, never alone and never on a fleet port). In ``docker-compose.yml``
+  every loopback item HAS its twin, because Phase 5 Step 0 measured Docker
+  Desktop publishing on ``[::1]`` reaching the container (D9), so a
+  ``localhost`` client that tries ``::1`` first is never stranded;
 * ``fleet`` items bind ``${QONTINUI_FLEET_BIND:-127.0.0.1}`` and never declare
   ``auth: none``; the fleet set is fixed below.
 
@@ -389,6 +392,22 @@ def check_main(items: list[PortItem]) -> list[str]:
     return errors
 
 
+def missing_v6_twins(items: list[PortItem]) -> list[str]:
+    """Loopback ``127.0.0.1`` items with no same-service ``[::1]`` twin (D9).
+
+    The reverse direction (a twin with no ``127.0.0.1`` item, a twin on a fleet
+    port) is ``check_main``'s.
+    """
+    v6 = {(it.service, _port_part(it.value)) for it in items if it.host == "[::1]"}
+    return [
+        f"{it.file}:{it.line} ({it.service}): loopback item has no `[::1]` twin for {_port_part(it.value)} (D9)"
+        for it in items
+        if it.host == "127.0.0.1"
+        and it.service != REDIS_EXCEPTION
+        and (it.service, _port_part(it.value)) not in v6
+    ]
+
+
 def check_other(items: list[PortItem]) -> list[str]:
     errors = []
     for it in items:
@@ -419,6 +438,14 @@ def test_main_compose_declares_every_bind():
     items = _items(MAIN_COMPOSE)
     assert items, "parser found no ports: items in docker-compose.yml"
     assert check_main(items) == []
+
+
+def test_every_loopback_item_has_its_v6_twin():
+    """Phase 5 Step 0 passed (2026-12-08, spaceship): each loopback port is twinned."""
+    items = _items(MAIN_COMPOSE)
+    assert missing_v6_twins(items) == []
+    v6 = [it for it in items if it.host == "[::1]"]
+    assert len(v6) == 7, f"expected the 7 measured loopback twins, found {len(v6)}"
 
 
 def test_redis_exception_is_still_needed():
@@ -514,6 +541,31 @@ def test_unknown_auth_value_fails():
 def test_lone_v6_twin_fails():
     bad = GOOD.replace('      - "127.0.0.1:${JAEGER_UI_PORT:-16686}:16686"  # bind: loopback; auth: none\n', "")
     assert any("[::1] item needs" in e for e in _check(bad))
+
+
+def test_missing_v6_twin_is_reported():
+    errors = missing_v6_twins(parse_ports(GOOD, "fixture.yml"))
+    assert len(errors) == 1 and "(nats-1)" in errors[0] and "NATS_MONITOR_PORT:-8223}:8222" in errors[0]
+
+
+def test_twinned_loopback_item_is_not_reported():
+    text = GOOD.replace(
+        '      - "127.0.0.1:${NATS_MONITOR_PORT:-8223}:8222"  # bind: loopback; auth: none\n',
+        '      - "127.0.0.1:${NATS_MONITOR_PORT:-8223}:8222"  # bind: loopback; auth: none\n'
+        '      - "[::1]:${NATS_MONITOR_PORT:-8223}:8222"  # bind: loopback; auth: none\n',
+    )
+    assert missing_v6_twins(parse_ports(text, "fixture.yml")) == []
+    assert _check(text) == []
+
+
+def test_twin_on_a_different_port_does_not_count():
+    text = GOOD.replace(
+        '      - "127.0.0.1:${NATS_MONITOR_PORT:-8223}:8222"  # bind: loopback; auth: none\n',
+        '      - "127.0.0.1:${NATS_MONITOR_PORT:-8223}:8222"  # bind: loopback; auth: none\n'
+        '      - "[::1]:${NATS_MONITOR_PORT:-8224}:8222"  # bind: loopback; auth: none\n',
+    )
+    assert any("(nats-1)" in e for e in missing_v6_twins(parse_ports(text, "fixture.yml")))
+    assert any("[::1] item needs" in e for e in _check(text))
 
 
 def test_v6_on_fleet_port_fails():
