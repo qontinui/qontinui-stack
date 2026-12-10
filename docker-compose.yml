@@ -50,6 +50,8 @@
 # measured Docker Desktop publishing on [::1] reaching the container
 # (2026-12-08, spaceship). A fleet item never gets one: re-point, never
 # twin (D9).
+# On a host that cannot bind ::1 (IPv6 disabled in the kernel) a twinned
+# service fails to start, so such a box drops the twins it cannot bind.
 
 # ═══════════════════════════════════════════════════════════════════════════
 # `pids_limit: 4096` on every service — why, and why that number.
