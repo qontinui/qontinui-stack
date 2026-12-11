@@ -456,24 +456,62 @@ def test_live_sampler_lock_makes_a_second_run_an_overlap(tmp_path):
 
 
 
-@pytest.mark.parametrize("past_boundary", [0, 50, 599])
-def test_window_end_is_relative_to_the_start_not_the_next_boundary(past_boundary):
-    # The headline defect: a run starting 50 s past a 600 s boundary used to
-    # end its window at the NEXT boundary - 2 (548 s), leaving the first ~52 s
-    # of every period unsampled. The window must be AlignSeconds - 2 long
-    # whenever the run starts.
+def _window_end(start, align, tick=None):
     script = str(CENSUS).replace("'", "''")
-    start = 1_800_000_000 + past_boundary  # 1.8e9 is a multiple of 600
-    proc = pwsh("-Command", f". '{script}'; Write-Output (Get-SampleWindowEnd -Now {start} -AlignSeconds 600)")
+    tick_arg = f" -TickSeconds {tick}" if tick is not None else ""
+    proc = pwsh(
+        "-Command",
+        f". '{script}'; Write-Output (Get-SampleWindowEnd -Now {start} -AlignSeconds {align}{tick_arg})",
+    )
     assert proc.returncode == 0, proc.stderr
-    assert int(float(proc.stdout.strip())) == start + 598
+    return int(float(proc.stdout.strip()))
+
+
+@pytest.mark.parametrize("past_boundary", [0, 5, 46, 599])
+def test_window_ends_before_the_tick_that_starts_the_successor(past_boundary):
+    # The runner scheduler drops a tick while the previous run is alive. A
+    # window measured from the start (start + 598) ran past the next tick
+    # whenever the launch was more than 2 s late, so every other period was
+    # lost (coverage 0.5 under a */10 cron). The window must end 10 s before
+    # the last tick inside the span, whatever the lateness.
+    start = 1_800_000_000 + past_boundary  # 1.8e9 is a multiple of 3600
+    end = _window_end(start, 3600, 600)
+    assert end == 1_800_000_000 + 3600 - 10
+    assert end < 1_800_000_000 + 3600  # ends before the successor's tick
+
+
+def test_a_mid_span_start_ends_at_the_last_tick_of_its_own_span():
+    # The span is AlignSeconds from the run's own start, not a clock hour: a
+    # run starting 605 s past the hour ends 10 s before the tick at +4200.
+    assert _window_end(1_800_000_605, 3600, 600) == 1_800_000_000 + 4200 - 10
+
+
+@pytest.mark.parametrize("past_boundary", [0, 50, 589])
+def test_tick_defaults_to_align_seconds(past_boundary):
+    # -TickSeconds omitted: the span is one tick, ending 10 s before the next.
+    start = 1_800_000_000 + past_boundary
+    assert _window_end(start, 600) == 1_800_000_000 + 590
+
+
+@pytest.mark.parametrize("tick", ["601", "-1", "700"])
+def test_sample_refuses_a_tick_it_cannot_align_to(tmp_path, tick):
+    # Longer than the span, negative, or not a divisor of 3600 (the end is
+    # snapped to multiples of the tick in UTC seconds).
+    proc = pwsh(
+        "-File", str(CENSUS), "-Sample", "-AlignSeconds", "3600", "-TickSeconds", tick,
+        "-IntervalSeconds", "5", "-OutDir", str(tmp_path),
+    )
+    assert proc.returncode == 2
+    assert "TickSeconds" in (proc.stdout + proc.stderr)
+    assert not list(tmp_path.glob("census-*.jsonl"))
 
 
 def test_a_live_holder_is_waited_for_so_start_jitter_costs_no_period(tmp_path):
     # Run n holds the lock until shortly after run n+1 fires when n+1's start
     # jitter is smaller. The later run must take the lock when it frees
     # (handoff), not log an overlap and lose its period. AlignSeconds 2 gives a
-    # zero-length window, so no tick (which needs Windows) runs.
+    # window that ends before the start (the last 2 s tick in the span, minus
+    # the 10 s margin), so no tick (which needs Windows) runs.
     import threading
     import time
 
@@ -492,7 +530,7 @@ def test_a_live_holder_is_waited_for_so_start_jitter_costs_no_period(tmp_path):
     assert "overlap" not in kinds, kinds
     start = next(e for e in events if e["event"] == "start")
     assert start["waited"] >= 1
-    assert start["align_end"] == start["ts"] + 2 - 2
+    assert start["align_end"] <= start["ts"]
     assert not lock.exists()
 
 

@@ -17,22 +17,31 @@
 
   VERBS
 
-    -Sample -AlignSeconds 600 -IntervalSeconds 5 -OutDir <dir> [-ExtraPorts <list>]
+    -Sample -AlignSeconds 600 [-TickSeconds <s>] -IntervalSeconds 5 -OutDir <dir> [-ExtraPorts <list>]
         -IntervalSeconds is 1..60 (each heartbeat covers one interval).
-        Samples every -IntervalSeconds for AlignSeconds - 2 s from the moment
-        the run holds <dir>\sampler.lock, so a run that starts late in its
-        slot still covers a full period (an end aligned to the wall-clock
-        boundary would leave the first part of every period unsampled). The
-        lock is taken with an exclusive create. A run that finds a live holder
+        Samples every -IntervalSeconds from the moment the run holds
+        <dir>\sampler.lock until 10 s before the last scheduler tick inside
+        its span: floor((start + AlignSeconds) / TickSeconds) * TickSeconds
+        - 10 (no tick starts after that, and the 10 s let the last tick finish
+        before the scheduler's). -TickSeconds is the period the scheduler
+        fires this script at (default: AlignSeconds); it must divide 3600,
+        because the end is snapped to multiples of it counted in UTC seconds,
+        which is the scheduler's grid for a */N-minute cron in a time zone
+        whose UTC offset is whole hours. The runner scheduler drops a tick while the
+        previous run of the task is alive, so a run must end before the tick
+        that starts its successor, and the unsampled gap per span is the
+        successor's launch lateness. A span of several ticks (-AlignSeconds
+        3600 -TickSeconds 600 under a */10 cron) pays that lateness once an
+        hour instead of once a tick, while a run that dies is still replaced
+        within one tick. The lock is taken with an exclusive create. A run that finds a live holder
         waits for it, polling every second for up to -LockWaitSeconds (default
-        min(90, AlignSeconds / 6)), since consecutive runs differ by the start
-        jitter; only if the holder outlasts the wait does it log an "overlap"
+        min(90, AlignSeconds / 6)); only if the holder outlasts the wait does it log an "overlap"
         line and exit 0. Lines are appended to
         <dir>\census-<yyyyMMdd>.jsonl (UTC day):
 
           {"event":"start","ts":..,"run":..,"pid":..,"wsl_subnets":[..],
            "align_end":..,"waited":..}   (align_end is the window end,
-                                          ts + AlignSeconds - 2; waited is
+                                          the last tick in the span - 10; waited is
                                           the seconds spent on the lock)
           {"event":"heartbeat","ts":..,"run":..,"interval":5,"ok":true,
            "ports":[{"port":5433,"source":"compose","project":..,"service":..}, ..]}
@@ -163,6 +172,7 @@ param(
     [switch]$Sample,
     [switch]$Summarize,
     [int]$AlignSeconds = 600,
+    [int]$TickSeconds = 0,
     [int]$IntervalSeconds = 5,
     [ValidateRange(-1, 3600)]
     [int]$LockWaitSeconds = -1,
@@ -642,18 +652,31 @@ function Clear-StaleLock {
     return $true
 }
 
-# The sampling window is relative to the moment the lock is held, not to a
-# wall-clock boundary: each run samples AlignSeconds - 2 s, so a late start
-# does not shrink its own coverage (the unsampled gap per period is then the
-# 2 s margin plus the lock handoff, not the start jitter).
+# The sampling window ends SampleEndMargin s before the last scheduler tick inside the run's
+# span. The runner scheduler drops a tick while the previous run of the task is
+# still alive, so a window that ran past the next tick (an end relative to the
+# start, now + AlignSeconds - 2, whenever the launch was more than 2 s late)
+# lost that tick's whole period. The margin is the budget for the last sample
+# tick (docker ps plus the NetTCPIP and firewall cmdlets) that may start just
+# before the end, so the process is gone when the scheduler ticks. Ticks are
+# multiples of TickSeconds in UTC seconds (a */N-minute cron, whole-hour zone).
+#
+# Ending before a tick lets the scheduler start
+# the successor on time; the gap per span is then the successor's launch
+# lateness, paid once per AlignSeconds rather than once per TickSeconds.
+$script:SampleEndMargin = 10
 function Get-SampleWindowEnd {
-    param([double]$Now, [int]$AlignSeconds)
-    return $Now + $AlignSeconds - 2
+    param([double]$Now, [int]$AlignSeconds, [int]$TickSeconds = 0)
+    $tick = if ($TickSeconds -gt 0) { $TickSeconds } else { $AlignSeconds }
+    return [Math]::Floor(($Now + $AlignSeconds) / $tick) * $tick - $script:SampleEndMargin
 }
 
 function Invoke-SampleMode {
     if (-not $OutDir) { Write-Fail '-Sample needs -OutDir.'; exit 2 }
     if ($AlignSeconds -le 0 -or $IntervalSeconds -le 0) { Write-Fail 'AlignSeconds and IntervalSeconds must be positive.'; exit 2 }
+    if ($TickSeconds -lt 0 -or $TickSeconds -gt $AlignSeconds) { Write-Fail 'TickSeconds must be 0 (= AlignSeconds) or 1..AlignSeconds.'; exit 2 }
+    $effTick = if ($TickSeconds -gt 0) { $TickSeconds } else { $AlignSeconds }
+    if ((3600 % $effTick) -ne 0) { Write-Fail "TickSeconds (or AlignSeconds when TickSeconds is 0) must divide 3600; got $effTick."; exit 2 }
     if ($IntervalSeconds -gt $script:MaxHeartbeatInterval) { Write-Fail "IntervalSeconds must be at most $($script:MaxHeartbeatInterval)."; exit 2 }
     if (-not (Test-Path -LiteralPath $OutDir)) { New-Item -ItemType Directory -Path $OutDir -Force | Out-Null }
     $run = '{0}-{1}' -f [DateTimeOffset]::UtcNow.ToUnixTimeSeconds(), $PID
@@ -732,10 +755,11 @@ function Invoke-SampleMode {
     }
 
     try {
-        # The window starts at acquisition, before the probes below, so the
-        # lock is held for the window plus only the 2 s margin.
+        # The window starts at acquisition, before the probes below. No tick
+        # starts after $end; the margin before the scheduler's tick is the
+        # last tick's budget, so the lock is released before the successor.
         $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-        $end = Get-SampleWindowEnd -Now $now -AlignSeconds $AlignSeconds
+        $end = Get-SampleWindowEnd -Now $now -AlignSeconds $AlignSeconds -TickSeconds $TickSeconds
         $extra = ConvertFrom-PortList $ExtraPorts
         $wsl = Get-WslSubnets
         $startAddrs = $null

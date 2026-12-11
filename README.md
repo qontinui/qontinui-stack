@@ -168,14 +168,22 @@ before anything is rebound or blocked. Container logs cannot answer that:
 Docker's forwarder rewrites a client's address to the compose gateway. The
 host's connection table sees the real peer.
 
-- `-Sample -AlignSeconds 600 -IntervalSeconds 5 -OutDir <dir> [-ExtraPorts <list>]`
-  runs unelevated, as a runner scheduler task every 10 minutes. It samples
-  for 598 s from the moment it holds `sampler.lock` (a window ended at the
-  next wall-clock boundary would leave the first part of every period
-  unsampled when the task starts late). A run that finds a live
-  `sampler.lock` waits for it, up to 90 s, so start jitter between
-  consecutive runs does not cost a period; if the holder outlasts the wait it
-  logs `overlap` and exits. Each tick records a
+- `-Sample -AlignSeconds 3600 -TickSeconds 600 -IntervalSeconds 5 -OutDir <dir> [-ExtraPorts <list>]`
+  runs unelevated, as a runner scheduler task on a `*/10` cron. It samples
+  from the moment it holds `sampler.lock` until 10 s before the last
+  10-minute tick within 3600 s of its own start (so a run started at
+  H:10:30 ends at H+1:09:50). The runner scheduler drops a tick while the
+  previous run of the task is still alive, so a run must end before the tick
+  that starts its successor; the 10 s let the last sample finish first. The
+  unsampled gap is then the margin plus the successor's launch lateness and
+  its pre-sample probes, paid once per span rather than once every 10
+  minutes, and a run that dies is replaced within one tick. A window
+  measured from the start instead (`start + 598`) ran past the next tick
+  whenever the launch was late and lost that whole period. `-TickSeconds`
+  must divide 3600: the end is snapped to its multiples in UTC seconds,
+  which is the cron's grid in a time zone whose UTC offset is whole hours.
+  A run that finds a live `sampler.lock` waits for it, up to 90 s; if the
+  holder outlasts the wait it logs `overlap` and exits. Each tick records a
   heartbeat and one line per established inbound connection to the
   qontinui-stack, qontinui-web and llama-swap compose ports, the dev ports
   (default `1420,8000,8770,9875-9900`) and any port a runner or supervisor
