@@ -1,7 +1,7 @@
 -- Bootstrap the five canonical schemas + pgvector extension.
 -- Runs once on first container start (when /var/lib/postgresql/data is empty).
 --
--- Per topology plan §4 the canonical DB owns five schemas:
+-- The canonical DB owns five schemas:
 --   project — durable project state (workflows, task runs, ML state)
 --   coord   — cross-machine/cross-session coordination (claims, leases)
 --   agent   — per-agent ephemeral state with TTL

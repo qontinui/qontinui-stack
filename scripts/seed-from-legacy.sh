@@ -3,10 +3,9 @@
 # (qontinui-web stack, port 5432). One-shot; run when both stacks are up
 # and the canonical PG is empty (post-`docker compose up -d` of qontinui-stack).
 #
-# This is the "Phase 1 item 4" deliverable from topology plan §9: bring the
-# canonical DB into existence with the same row-level state the user has
-# been developing against on the PC. After this completes, the runner can
-# point at the canonical DB and lose nothing.
+# Purpose: bring the canonical DB into existence with the same row-level
+# state the user has been developing against on the PC. After this
+# completes, the runner can point at the canonical DB and lose nothing.
 #
 # Strategy:
 #   1. pg_dump from legacy PG (5432) — schema-only, then data-only, both

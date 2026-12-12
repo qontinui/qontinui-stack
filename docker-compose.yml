@@ -5,13 +5,10 @@
 # (versitygw), plus a one-shot alembic migrator that brings the schema to head
 # on `up`.
 #
-# Topology plan: D:\qontinui-root\tmp_canonical_db_topology_plan.md (§9 Phase 1).
-#
 # Port choices: 5433 / 6380 / 9100 — deliberately offset from the current
 # qontinui-web stack (5432 / 6379 / 9000) so both can run side-by-side
-# during the cutover. After cutover completes (per topology plan §10), the
-# qontinui-web stack is decommissioned and this stack can move to the
-# standard ports if desired.
+# during the cutover. After cutover completes, the qontinui-web stack is
+# decommissioned and this stack can move to the standard ports if desired.
 #
 # Service summary:
 #   postgres   — canonical PG; pgvector enabled; four schemas pre-created.

@@ -358,8 +358,7 @@ resource "aws_iam_role_policy" "task_cognito_linking" {
 # Transactional email (SES). What actually sends through
 # EmailTransportService: org invitations and project-share notices
 # (app/services/collaboration/sharing_service.py), notification mail
-# (app/services/notifications/email.py), device-verification mail
-# (app/api/v1/endpoints/auth/helpers.py, via the worker queue), beta feedback,
+# (app/services/notifications/email.py), beta feedback,
 # and the tenant-member notices from /operations/coord/tenant-members. NOT
 # password resets: Cognito is the sole authenticator and sends those itself
 # from the pool's own EmailConfiguration, never through this role.
