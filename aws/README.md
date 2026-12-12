@@ -14,7 +14,7 @@ recreate data resources, so the names are preserved.
 | Cloudflare Tunnel| host daemon     | ALB → ACM cert → Route53 record  |
 
 The runner switches environments via the profile file
-(`~/.qontinui/profiles.json`) — see topology plan §3. No code changes;
+(`~/.qontinui/profiles.json`). No code changes;
 just a different `DATABASE_URL` / `REDIS_URL` / `coord_url`.
 
 ## Cost estimate (us-east-1, monthly, on)
@@ -134,21 +134,22 @@ Note: RDS supports stopping for up to 7 days, then auto-restarts. For
 longer pauses, snapshot + destroy the instance and recreate from
 snapshot when needed.
 
-## Why not Aurora / Neon / managed-anything-fancier
+## Why not Aurora / managed-anything-fancier
 
 * **Aurora Serverless v2** scales to 0.5 ACU minimum (~$45/mo idle),
   comparable to db.t4g.medium but with less predictable cost under spikes.
-* **Neon** is the right answer for a *managed cloud product* (per
-  business-model plan §1) but this environment is "user's own AWS" by
-  design — Neon would mean the user pays a third party for what's already
-  provisioned in their AWS account.
+* **Neon**: not used.
 * **RDS db.t4g.medium** is cheap, fully-managed Postgres (upsized from micro
   2026-06-09 after chronic 1GiB OOM). Single-AZ currently; flip to Multi-AZ
   when HA is needed (note: Multi-AZ is for availability, not the OOM fix).
 
-When `qontinui.cloud` (the managed cloud product) launches, it runs on
-Neon + Upstash + Cloudflare Workers — not on this Terraform. This
-directory targets self-hosters who want to deploy to their own AWS.
+This directory is qontinui.io's production. Self-hosters can deploy the same
+modules to their own AWS account. Where qontinui.cloud will run is not decided
+here.
+
+Production web Redis is an Upstash `rediss://` DSN in secret
+`qontinui/<env>/web/redis_url` (`aws/modules/web/main.tf`), not the
+ElastiCache instance above.
 
 ## What this configuration intentionally omits
 
@@ -156,6 +157,6 @@ directory targets self-hosters who want to deploy to their own AWS.
 * Backups beyond RDS's 7-day retention.
 * WAF rules.
 * Bastion host (use SSM Session Manager when you need shell into a task).
-* Custom DB roles + RLS. Auth/RLS land with topology plan Phase 7.
+* Custom DB roles + RLS.
 
 Each omission is a follow-up plan, not a scope creep against this skeleton.

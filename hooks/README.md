@@ -101,7 +101,7 @@ The script identifies the caller by `machine_id` (UUID), in this order:
 
 This matches the identity model documented in the Phase 6 plan
 ("Identity model" section) and the runner-side
-`~/.qontinui/machine.json` convention from the topology plan §3.
+`~/.qontinui/machine.json` convention (one stable machine id per box).
 
 ## Endpoints used
 

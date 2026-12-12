@@ -1,12 +1,10 @@
 # qontinui-stack
 
 The canonical-database stack for qontinui. One Postgres + one Redis + one S3 object store,
-shared by every machine that's developing against this project. Per topology
-plan §9 Phase 1 (`tmp_canonical_db_topology_plan.md`).
+shared by every machine that's developing against this project.
 
-This stack is the dev/self-host equivalent of what `qontinui.cloud` runs
-managed. Architecturally identical; same schemas, same wire protocols, same
-alembic chain.
+This stack is the dev/self-host equivalent of the production deployment defined
+in `aws/` (qontinui.io): same schemas, same wire protocols, same alembic chain.
 
 ## What's in here
 
@@ -478,7 +476,7 @@ PGPASSWORD=qontinui_dev_password pg_dump -h <host> -p 5433 -U qontinui_user qont
 ```
 
 A scheduled cron that uploads to S3 (or to the object store + offsite mirror) is on the
-roadmap (topology plan §10).
+roadmap.
 
 ## Coord redeploy procedure
 
@@ -631,10 +629,10 @@ path, AWS S3 lane is purely additive for host-machine builds.
 
 ## Promotion path
 
-This stack runs identically (different infrastructure, same shape) on AWS for
-staging/prod and on Neon/Upstash/R2 for `qontinui.cloud`. Profile switching
-in the runner is the only thing that changes between environments — see
-`tmp_canonical_db_topology_plan.md` §3.
+The same shape runs on AWS for production (see `aws/`; its staging names are
+production). qontinui.cloud has not launched (its site is a waitlist page), and
+no code in this repository targets Neon, R2 or Cloudflare Workers. Profile
+switching in the runner is the only thing that changes between environments.
 
 ## License
 
