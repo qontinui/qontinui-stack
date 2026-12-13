@@ -1,0 +1,314 @@
+"""spaceship's llama-swap deploy spec keeps its listener, its image and its mounts.
+
+Plan 2026-12-07-spaceship-llama-swap-serves-a-vllm-with-sixty-advisories,
+Phase 6 (D13). ``local/llama-swap/spaceship/`` is the spec the box exports and
+runs on ``:8100``. Every change to it is a PR here, and this test is what such
+a PR must keep true:
+
+* the one published port is loopback and declares its bind;
+* the image is first-party (``qontinui-llama-swap:<tag>``);
+* the config is mounted read-only from the box's export directory, never from
+  a checkout or an agent worktree;
+* every model upstream binds loopback, and no entry advertises a capability;
+* the spec names no host address other than ``127.0.0.1`` (this repository is
+  public).
+
+Standard library only: the CI job installs pytest and boto3, not PyYAML, so
+the files are read as text. Every expected value is a literal. Each check is a
+function over text, and each test also feeds its check a negative fixture the
+check must reject, so a check that cannot fail fails here.
+"""
+
+from __future__ import annotations
+
+import re
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SPEC_DIR = REPO_ROOT / "local" / "llama-swap" / "spaceship"
+COMPOSE = SPEC_DIR / "docker-compose.yml"
+CONFIG = SPEC_DIR / "config.yaml"
+README = SPEC_DIR / "README.md"
+
+EXPECTED_PORT = '"127.0.0.1:8100:8100"'
+EXPECTED_PORT_COMMENT = "# bind: loopback; auth: none"
+IMAGE_RE = re.compile(r"^qontinui-llama-swap:[A-Za-z0-9._-]+$")
+CONFIG_MOUNT_SOURCE = "D:/qontinui-root/.deploy/llama-swap/config.yaml"
+CONFIG_MOUNT_TARGET = "/etc/llama-swap/config.yaml"
+FORBIDDEN_MOUNT_FRAGMENTS = ("agent-worktrees", "qontinui-stack")
+LOOPBACK_HOST_ARG = "--host 127.0.0.1"
+IPV4_RE = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?!\.?\d)")
+HOST_ARG_RE = re.compile(r"--host[ =](\S+)")
+LONG_SYNTAX_RE = re.compile(r"^[a-z_]+:\s")
+MOUNT_RE = re.compile(r"^(?P<src>.+?):(?P<dst>/[^:]*)(?::(?P<mode>[a-z,]+))?$")
+
+
+def _read(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
+def _indent(line: str) -> int:
+    return len(line) - len(line.lstrip(" "))
+
+
+def _is_comment_or_blank(line: str) -> bool:
+    stripped = line.strip()
+    return not stripped or stripped.startswith("#")
+
+
+def _split_comment(item: str) -> tuple[str, str]:
+    """Split ``value  # comment`` outside quotes; return (value, comment)."""
+    quote = None
+    for i, ch in enumerate(item):
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in "\"'":
+            quote = ch
+        elif ch == "#" and (i == 0 or item[i - 1] in " \t"):
+            return item[:i].rstrip(), item[i:].strip()
+    return item.rstrip(), ""
+
+
+def _block_items(text: str, key: str) -> list[str]:
+    """The ``- item`` lines (raw, after the dash) of every ``key:`` block.
+
+    A block is the lines indented deeper than ``key:``. Comment lines inside it
+    are skipped; anything else that is not a ``- `` item is returned as-is with
+    a ``!`` prefix so a caller can fail closed on an unexpected shape.
+    """
+    items: list[str] = []
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if _is_comment_or_blank(line) or line.strip() != f"{key}:":
+            continue
+        base = _indent(line)
+        for body in lines[i + 1:]:
+            if _is_comment_or_blank(body):
+                continue
+            if _indent(body) <= base:
+                break
+            stripped = body.strip()
+            if stripped.startswith("- "):
+                items.append(stripped[2:])
+            else:
+                items.append("!" + stripped)
+    return items
+
+
+def check_listener(compose: str) -> list[str]:
+    errors = [
+        f"network_mode bypasses ports: {line.strip()}"
+        for line in compose.splitlines()
+        if not _is_comment_or_blank(line) and line.strip().startswith("network_mode:")
+    ]
+    items = _block_items(compose, "ports")
+    if len(items) != 1:
+        errors.append(f"expected exactly one ports item, found {len(items)}: {items}")
+    for item in items:
+        value, comment = _split_comment(item)
+        if value != EXPECTED_PORT:
+            errors.append(f"ports item {value!r} is not {EXPECTED_PORT}")
+        if comment != EXPECTED_PORT_COMMENT:
+            errors.append(f"ports item comment {comment!r} is not {EXPECTED_PORT_COMMENT!r}")
+    return errors
+
+
+def check_image(compose: str) -> list[str]:
+    images = [
+        _split_comment(line.strip()[len("image:"):].strip())[0].strip("\"'")
+        for line in compose.splitlines()
+        if not _is_comment_or_blank(line) and line.strip().startswith("image:")
+    ]
+    if len(images) != 1:
+        return [f"expected exactly one image:, found {images}"]
+    if not IMAGE_RE.match(images[0]):
+        return [f"image {images[0]!r} is not first-party qontinui-llama-swap:<tag>"]
+    return []
+
+
+def check_mounts(compose: str) -> list[str]:
+    errors = []
+    config_mounts = []
+    for item in _block_items(compose, "volumes"):
+        if item.startswith("!"):
+            continue  # the top-level named-volume declarations, not mounts
+        value = _split_comment(item)[0].strip("\"'")
+        if LONG_SYNTAX_RE.match(value):
+            errors.append(f"long-syntax mount {value!r} is not read; use short syntax")
+            continue
+        m = MOUNT_RE.match(value)
+        if not m:
+            errors.append(f"unreadable mount {value!r}")
+            continue
+        src = m.group("src")
+        for frag in FORBIDDEN_MOUNT_FRAGMENTS:
+            if frag in src:
+                errors.append(f"mount source {src!r} contains {frag!r}")
+        if m.group("dst") == CONFIG_MOUNT_TARGET:
+            config_mounts.append(m)
+    if len(config_mounts) != 1:
+        errors.append(f"expected one mount at {CONFIG_MOUNT_TARGET}, found {len(config_mounts)}")
+    for m in config_mounts:
+        if m.group("src") != CONFIG_MOUNT_SOURCE:
+            errors.append(f"config mount source {m.group('src')!r} is not {CONFIG_MOUNT_SOURCE}")
+        if "ro" not in (m.group("mode") or "").split(","):
+            errors.append("config mount is not read-only")
+    return errors
+
+
+def model_entries(config: str) -> dict[str, str]:
+    """Active entries under top-level ``models:``, each body joined by spaces."""
+    entries: dict[str, list[str]] = {}
+    in_models = False
+    entry_indent = None
+    current = None
+    for line in config.splitlines():
+        if _is_comment_or_blank(line):
+            continue
+        indent = _indent(line)
+        if indent == 0:
+            in_models = line.strip() == "models:"
+            current = None
+            continue
+        if not in_models:
+            continue
+        if entry_indent is None:
+            entry_indent = indent
+        if indent == entry_indent:
+            current = line.strip().rstrip(":").strip()
+            entries[current] = []
+        elif current is not None:
+            entries[current].append(line.strip())
+    return {name: " ".join(body) for name, body in entries.items()}
+
+
+def check_upstreams(config: str) -> list[str]:
+    errors = []
+    entries = model_entries(config)
+    if not entries:
+        errors.append("no active entry under models:")
+    for name, body in entries.items():
+        hosts = HOST_ARG_RE.findall(body)
+        if not hosts:
+            errors.append(f"model {name!r} does not pass {LOOPBACK_HOST_ARG}")
+        for host in hosts:
+            if host != "127.0.0.1":
+                errors.append(f"model {name!r} passes --host {host}")
+    for n, line in enumerate(config.splitlines(), 1):
+        if not _is_comment_or_blank(line) and "0.0.0.0" in _split_comment(line)[0]:
+            errors.append(f"line {n} binds 0.0.0.0: {line.strip()}")
+    return errors
+
+
+def check_no_capability(config: str) -> list[str]:
+    return [
+        f"line {n} advertises a capability: {line.strip()}"
+        for n, line in enumerate(config.splitlines(), 1)
+        if not _is_comment_or_blank(line) and "qontinui_capability" in line
+    ]
+
+
+def check_addresses(texts: dict[str, str]) -> list[str]:
+    return [
+        f"{name}:{n} names {addr}"
+        for name, text in texts.items()
+        for n, line in enumerate(text.splitlines(), 1)
+        for addr in IPV4_RE.findall(line)
+        if addr != "127.0.0.1"
+    ]
+
+
+class LocalLlamaSwapSpec(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.compose = _read(COMPOSE)
+        cls.config = _read(CONFIG)
+        cls.readme = _read(README)
+
+    def test_the_listener_is_loopback_and_declares_its_bind(self) -> None:
+        self.assertEqual(check_listener(self.compose), [])
+        for bad in (
+            '    ports:\n      - "8100:8100"  # bind: loopback; auth: none\n',
+            '    ports:\n      - "127.0.0.1:8100:8100"\n',
+            '    ports:\n      - "0.0.0.0:8100:8100"  # bind: loopback; auth: none\n',
+            '    ports:\n      - "127.0.0.1:8100:8100"  # bind: loopback; auth: none\n'
+            '      - "127.0.0.1:8101:8101"  # bind: loopback; auth: none\n',
+            '    network_mode: host\n'
+            '    ports:\n      - "127.0.0.1:8100:8100"  # bind: loopback; auth: none\n',
+        ):
+            with self.subTest(bad=bad):
+                self.assertTrue(check_listener(bad))
+
+    def test_the_image_is_first_party(self) -> None:
+        self.assertEqual(check_image(self.compose), [])
+        for bad in (
+            "    image: llama-swap-llama-swap:canonical\n",
+            "    image: ghcr.io/mostlygeek/llama-swap:cuda\n",
+            "    image: qontinui-llama-swap\n",
+        ):
+            with self.subTest(bad=bad):
+                self.assertTrue(check_image(bad))
+
+    def test_the_config_is_mounted_from_the_export_directory(self) -> None:
+        self.assertEqual(check_mounts(self.compose), [])
+        good_models = "      - D:/qontinui-root/models:/models:ro\n"
+        for bad_config in (
+            "      - D:/qontinui-root/.deploy/llama-swap/config.yaml:/etc/llama-swap/config.yaml\n",
+            "      - ./config.yaml:/etc/llama-swap/config.yaml:ro\n",
+            "      - D:/qontinui-root/qontinui-stack/local/llama-swap/spaceship/config.yaml"
+            ":/etc/llama-swap/config.yaml:ro\n",
+        ):
+            with self.subTest(bad=bad_config):
+                self.assertTrue(check_mounts("    volumes:\n" + bad_config + good_models))
+        worktree = (
+            "    volumes:\n"
+            "      - D:/qontinui-root/.deploy/llama-swap/config.yaml:/etc/llama-swap/config.yaml:ro\n"
+            "      - D:/qontinui-root/agent-worktrees/x/models:/models:ro\n"
+        )
+        self.assertTrue(check_mounts(worktree))
+        long_syntax = (
+            "    volumes:\n"
+            "      - D:/qontinui-root/.deploy/llama-swap/config.yaml:/etc/llama-swap/config.yaml:ro\n"
+            "      - source: D:/qontinui-root/agent-worktrees/x/models\n"
+            "        target: /models\n"
+        )
+        self.assertTrue(check_mounts(long_syntax))
+
+    def test_every_upstream_binds_loopback(self) -> None:
+        self.assertEqual(check_upstreams(self.config), [])
+        self.assertGreater(len(model_entries(self.config)), 0)
+        folded_wildcard = (
+            "models:\n  m:\n    cmd: >\n      serve --host\n      0.0.0.0\n"
+            "    proxy: \"http://127.0.0.1:${PORT}\"\n"
+        )
+        missing_host = "models:\n  m:\n    cmd: >\n      serve --port ${PORT}\n"
+        overridden = "models:\n  m:\n    cmd: >\n      serve --host 127.0.0.1 --host ::\n"
+        for bad in (folded_wildcard, missing_host, overridden):
+            with self.subTest(bad=bad):
+                self.assertTrue(check_upstreams(bad))
+        split_ok = "models:\n  m:\n    cmd: >\n      serve --host\n      127.0.0.1\n"
+        self.assertEqual(check_upstreams(split_ok), [])
+
+    def test_no_entry_advertises_a_capability(self) -> None:
+        self.assertEqual(check_no_capability(self.config), [])
+        self.assertEqual(check_no_capability("models:\n  # qontinui_capability: x\n"), [])
+        self.assertTrue(check_no_capability(
+            "models:\n  m:\n    metadata:\n      qontinui_capability: image.generate\n"))
+
+    def test_the_spec_names_no_other_host_address(self) -> None:
+        texts = {
+            "docker-compose.yml": self.compose,
+            "config.yaml": self.config,
+            "README.md": self.readme,
+        }
+        self.assertEqual(check_addresses(texts), [])
+        self.assertTrue(check_addresses({"README.md": "curl http://192.168.1.20:8100/running\n"}))
+        self.assertTrue(check_addresses({"c": "proxy: http://100.64.0.7:5800\n"}))
+        self.assertTrue(check_addresses({"README.md": "the box is at 192.168.1.20. Then\n"}))
+        self.assertEqual(check_addresses({"c": "vLLM 0.19.0, version 1.2.3.4.5\n"}), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

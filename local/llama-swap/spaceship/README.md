@@ -1,0 +1,158 @@
+# llama-swap `:8100` — spaceship's deploy spec
+
+**This directory is the deploy spec for the llama-swap model proxy on `:8100`
+on spaceship.** The box runs an export of it (see "How the box runs this
+spec"); this directory, at `origin/main`, is the authority. It exists to avoid a
+relative-path footgun in the in-repo compose.
+
+## Why this exists (the coupling it fixes)
+
+The in-repo compose (`qontinui/docker/llama-swap/docker-compose.yml`) mounts two
+things with **relative** paths:
+
+```yaml
+- ./config.yaml:/etc/llama-swap/config.yaml:ro      # → whatever config is in the deploy CWD
+- ../../../models:/models:ro                        # → <repo-parent>/models
+```
+
+So *what gets served depends on which directory/branch you deploy from*:
+
+- Deploy from the **main clone** (`D:\qontinui-root\qontinui\...`): `/models` →
+  `D:\qontinui-root\models` (correct), but `config.yaml` is whatever branch that
+  clone is on — and it has historically sat on a feature branch **without the
+  `paddleocr` entry**, so paddleocr silently wasn't served.
+- Deploy from a **worktree** (`D:\qontinui-root.wt\<x>\...`): the config has
+  paddleocr, but `../../../models` → `D:\qontinui-root.wt\models` (**empty**), so
+  the grounding models silently fail to load.
+
+No single in-repo deploy location gets both right. This standalone compose uses
+**absolute** paths to remove the coupling.
+
+## What this deploys
+
+- **Image:** `qontinui-llama-swap:pre-2026-12-07` — a first-party image, built
+  from qontinui `docker/llama-swap/` (PRs #5, the paddleocr backend, and #57, the
+  buildable-from-scratch Dockerfile). It is image id `sha256:f0bd9fdd4bc0…`, the
+  image the box served as `llama-swap-llama-swap:canonical` before plan
+  `2026-12-07-spaceship-llama-swap-serves-a-vllm-with-sixty-advisories`; that
+  plan's Phase 6 added this tag to the same image id (the old tag stays on it).
+- **Config:** `config.yaml` here is a copy of qontinui
+  `docker/llama-swap/config.yaml` at `ce25a2b` (includes the paddleocr
+  OpenAI-shim and the WSM `--limit-mm-per-prompt '{"image":2}'` fix from #58),
+  byte-identical to the file the box ran when it was imported (blob
+  `c6e0d80b0d9a9ad2bbeb0b43d9dff556c8ff9084`).
+- **Weights:** `/models` ← absolute `D:/qontinui-root/models` (grounding-v1/v5);
+  HF-cached models reuse the existing `llama-swap_llama-swap-hf-cache` volume.
+
+## Listener: loopback only (since 2026-12-07)
+
+`docker-compose.yml` publishes `127.0.0.1:8100:8100`, not `8100:8100`. The
+all-interface publish exposed an unauthenticated llama-swap (and the vLLM 0.19.0
+behind it: 60 OSV advisories, one critical auth bypass) to the LAN and to the
+tailnet. No off-box consumer was observed (no ESTABLISHED peer on :8100, an empty
+llama-swap log for 96 h, `{"running":[]}`); the 2026-10-13 image plan's 31-minute
+sample found only loopback clients as well. These readings, and the advisory count,
+are recorded in qontinui-dev-notes plan
+`2026-12-07-spaceship-llama-swap-serves-a-vllm-with-sixty-advisories` (Problem,
+Phase 0). Changed by session
+42a9697a-f90a-4feb-b92f-4a0fcecabdc4 (in-house services extension, triage T35);
+the previous file is `docker-compose.yml.bak-2026-12-07-before-loopback` in the
+box's export directory. Verify after any redeploy:
+`docker port llama-swap-llama-swap-1 8100` prints the loopback address only, and
+`curl http://<this box's LAN or tailnet IP>:8100/running` is refused.
+
+The ports item carries `# bind: loopback; auth: none`, the grammar
+`scripts/tests/test_published_ports.py` reads, and
+`scripts/tests/test_local_llama_swap_spec.py` holds this spec to it.
+
+Giving another fleet box access to this GPU is a separate decision: it needs an
+authenticated door (the fleet-capacity plan's split-out Phase 5), not a wider bind.
+`QONTINUI_IMAGEGEN_LISTENER=loopback` is deliberately NOT set here: the deployed image
+predates the image facade, and arming the facade belongs to the image plan's own step.
+
+## How the box runs this spec
+
+The box never runs a checkout of this repository: the stack's primary checkout
+on spaceship (`D:/qontinui-root/qontinui-stack`) also runs the canonical
+containers, so it is only ever fetched, never pulled, checked out or reset.
+Instead each of the three files is exported from `origin/main` into
+`D:/qontinui-root/.deploy/llama-swap/` with a `.pin` sidecar naming the commit.
+The export goes to a staging directory first and replaces the live files only
+when all three succeeded, so a failed export never leaves a half-exported spec:
+
+```bash
+ST=D:/qontinui-root/qontinui-stack
+DEP=D:/qontinui-root/.deploy/llama-swap
+PRD=D:/qontinui-root/qontinui-claude-config/scripts/lib/pinned-read.sh
+REF=refs/remotes/origin/main   # or a commit sha, for a rollback
+git -C "$ST" fetch -q origin
+STAGE="$DEP/.staging"; rm -rf "$STAGE"; mkdir -p "$STAGE"; ok=1
+for f in config.yaml docker-compose.yml README.md; do
+  bash "$PRD" --root "$ST" cat "$REF" "local/llama-swap/spaceship/$f" --save "$STAGE/$f" \
+    || { echo "export of $f FAILED: live files untouched; do not recreate"; ok=0; break; }
+done
+[ "$ok" = 1 ] && for f in config.yaml docker-compose.yml README.md; do
+  mv -f "$STAGE/$f" "$DEP/$f" && mv -f "$STAGE/$f.pin" "$DEP/$f.pin"
+done
+rm -rf "$STAGE"
+```
+
+Whether the box still runs main's spec (the recheck does not fetch, so fetch
+first, or CURRENT only means "current as of the last fetch"):
+
+```bash
+ST=D:/qontinui-root/qontinui-stack
+DEP=D:/qontinui-root/.deploy/llama-swap
+PRD=D:/qontinui-root/qontinui-claude-config/scripts/lib/pinned-read.sh
+git -C "$ST" fetch -q origin
+for f in config.yaml docker-compose.yml README.md; do bash "$PRD" recheck "$DEP/$f"; done
+```
+
+Read `state=` on each `pin-recheck:` line: `CURRENT` means the export matches
+main; `STALE` means main has moved past it; `EDITED` means the exported bytes
+were changed by hand; `UNKNOWN` means nothing was established. After a rollback
+exported from a commit sha, the sidecar names that sha, so the recheck answers
+about the rollback commit, not about main.
+
+An export takes effect only on a recreate. Run the recreate right after the
+export, never later (a restart between the two would serve a half-applied spec):
+
+```bash
+docker compose -p llama-swap -f D:/qontinui-root/.deploy/llama-swap/docker-compose.yml up -d
+```
+
+Use `-p llama-swap` so it replaces the running container rather than spawning a
+parallel stack (port conflict on 8100).
+
+## Changing the spec
+
+Open a PR to this repository that edits the files here; the `python script unit
+tests` job runs `scripts/tests/test_local_llama_swap_spec.py` on it. Once it
+lands, export and recreate as above.
+
+Never copy qontinui's whole `docker/llama-swap/config.yaml` over `config.yaml`
+here: that file can carry entries whose backing capability is not armed in the
+image this spec deploys, and a plain refresh would advertise them.
+
+## Rollback
+
+The previous spec is the previous commit of this directory: export the three
+files from that commit (`REF=<sha>` in the export block above) and recreate. The pre-2026-12-07 image stays on the box under
+`qontinui-llama-swap:pre-2026-12-07` (id `sha256:f0bd9fdd4bc0…`); do not remove
+that tag while a later image is on trial. Confirm the rollback with
+`docker inspect llama-swap-llama-swap-1 --format '{{.Image}}'`.
+
+## Do NOT redeploy from the in-repo compose
+
+Running `docker compose -f qontinui/docker/llama-swap/docker-compose.yml up` will
+reintroduce the relative-path coupling above (empty `/models` or a paddleocr-less
+config, depending on the clone's branch/CWD). Use this standalone compose instead.
+The repo compose now also honors `LLAMA_SWAP_MODELS` / `LLAMA_SWAP_CONFIG` env
+overrides (qontinui PR) if you prefer driving it directly with absolute paths.
+
+## Model status (as of 2026-05-25)
+
+- ✅ paddleocr, qontinui-grounding-v1/v5, UI-TARS (2B/7B/1.5-7B), CUA-WSM
+- ❌ Aria-UI-base / context-aware — OOMs on this 32 GB GPU (25B + large vision
+  attention). Opt-in healing backend only (`QONTINUI_ARIA_UI_ENABLED=true` +
+  `llm_mode=ARIA_UI`); not on the default path. See the open investigation.

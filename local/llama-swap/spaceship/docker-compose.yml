@@ -1,0 +1,59 @@
+# llama-swap :8100 on spaceship — the deploy spec, tracked here.
+#
+# The box does not run this checkout. It runs an EXPORT of this directory at
+# D:/qontinui-root/.deploy/llama-swap/ (each file with a pinned-read.sh `.pin`
+# sidecar naming the commit it came from); see README.md "How the box runs this
+# spec". Change it by a PR to this repository, never by editing the export.
+#
+# The image is first-party: built from qontinui `docker/llama-swap/`, tagged
+# `qontinui-llama-swap:<tag>` on the box. `pre-2026-12-07` is the image the box
+# served before plan 2026-12-07-spaceship-llama-swap-serves-a-vllm-with-sixty-
+# advisories, kept as its rollback (README "Rollback").
+#
+# Standalone deploy for llama-swap :8100 with ABSOLUTE volume paths.
+#
+# Why this exists: the in-repo compose uses RELATIVE mounts
+# (`./config.yaml`, `../../../models`), so the deployed config + weights
+# silently depended on which directory/branch you deployed from — which
+# caused an empty /models (worktree deploy) and a paddleocr-less config
+# (stale-branch deploy). Absolute paths here remove that coupling.
+#
+# Image: the canonical #5+#57 build (reproducible-from-source). Config: a
+# copy of origin/main's config.yaml (includes the paddleocr OpenAI-shim).
+# Reuses the existing hf-cache volume so cached VLM weights aren't re-pulled.
+#
+# Deploy:  docker compose -p llama-swap -f <this file> up -d
+services:
+  llama-swap:
+    image: qontinui-llama-swap:pre-2026-12-07
+    ports:
+      # Loopback only (2026-12-07, session 42a9697a): the all-interface publish exposed an
+      # unauthenticated llama-swap/vLLM 0.19.0 to the LAN and the tailnet.
+      # No off-box consumer was observed.
+      # Previous file: docker-compose.yml.bak-2026-12-07-before-loopback.
+      - "127.0.0.1:8100:8100"  # bind: loopback; auth: none
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    environment:
+      - HF_HOME=/root/.cache/huggingface
+      - CUDA_VISIBLE_DEVICES=0
+    volumes:
+      - llama-swap-hf-cache:/root/.cache/huggingface
+      - D:/qontinui-root/.deploy/llama-swap/config.yaml:/etc/llama-swap/config.yaml:ro
+      - D:/qontinui-root/models:/models:ro
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8100/running"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    restart: unless-stopped
+
+volumes:
+  llama-swap-hf-cache:
+    external: true
+    name: llama-swap_llama-swap-hf-cache
