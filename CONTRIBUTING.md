@@ -26,19 +26,19 @@ Trivial changes (typo fixes, single-line documentation tweaks) do not require a 
 
 ## Code style
 
-This repository follows the conventions documented in `CLAUDE.md` (project root). Highlights:
+This repository follows these conventions:
 
 - Edit existing files in preference to creating new ones; keep changes scoped to the task.
 - No comments unless the *why* is non-obvious. Don't narrate what well-named code already says.
 - No backwards-compatibility shims unless explicitly requested.
-- For Python: Black + ruff. For TypeScript/JavaScript: project's Prettier + ESLint config. For Rust: `cargo fmt` + `cargo clippy`.
-- Run the test suite before opening a PR. CI will reject unformatted or lint-failing code.
+- There is no Python formatter, linter or type-checker configured here and no pre-commit config. The checks that exist are: `terraform fmt -check -recursive aws/`, then `terraform -chdir=aws/staging init -backend=false -input=false -lockfile=readonly` and `terraform -chdir=aws/staging validate`; `python3 scripts/terraform-sensitive-lint.py aws` (flags Terraform values missing the `sensitive` marker); `python -m pytest scripts/tests/ aws/lambdas/ -q` (needs `pytest` and `boto3`); and, if you touch `local/postgres/`, `bash local/postgres/tests/run.sh` (needs Docker; `local/postgres/README.md` describes it).
+- `.github/workflows/qontinui-ci.yml` runs on every pull request: the `terraform fmt + validate` job (the three Terraform commands and the sensitivity lint above), the `python script unit tests` job (the pytest command above), and the `s3 store conformance` job (builds the object store with `docker compose` and runs `scripts/s3-store-check.sh` against it, against the SeaweedFS fallback, and against qontinui-web's pinned versitygw image). `.github/workflows/powershell-parse.yml` parses every `.ps1`/`.psm1` on pull requests to `main`, and `.github/workflows/local-postgres.yml` runs `shellcheck` and `local/postgres/tests/run.sh` only on pull requests that change `local/postgres/`. No Python format, lint or type-check runs on a pull request.
 
 ## Submitting a change
 
 1. Fork the repository and create a feature branch.
 2. Make your change. Add tests where appropriate.
-3. Run the local checks (lint, format, tests) — the per-repo `README` documents the exact commands.
+3. Run the local checks that cover what you changed (Terraform format and validate, the sensitivity lint, pytest, and the `local/postgres` suite) — the Code style section above names the commands.
 4. Open a pull request against `main`. Describe the *why* in the PR body, not the *what* — the diff already shows the *what*.
 5. Sign the CLA if the bot prompts you.
 6. A maintainer will review. Expect feedback; we keep the bar high because every change becomes part of the shipped product.
