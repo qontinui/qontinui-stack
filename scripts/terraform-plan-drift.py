@@ -38,19 +38,60 @@ but a scheduled job that captures its output to a log file creates a durable
 copy. Run it with stderr unredirected, or redirect it somewhere you would put
 the state file itself.
 
+Before planning
+---------------
+``run_plan`` first runs ``terraform init -backend=false -input=false
+-lockfile=readonly`` — the same invocation as qontinui-ci.yml's "terraform init
+(no backend, locked)" step, and never ``-upgrade``. A stack PR that adds a local
+module otherwise leaves this box's ``.terraform/`` behind the configuration, and
+every scheduled run fails with ``Module not installed`` until someone re-inits
+by hand. That is what kept coord's terraform_plan observation dark from
+2026-10-17 to 2026-12-14 (measured on the operator box: dev_ops alert 171283814
+at ``age_secs`` 4975109, and ``Module not installed`` x4 from this script's own
+plan invocation; plan
+``2026-12-14-devops-terraform-plan-observer-dark-57-days-because-a-module-added-after-init-fails-every-plan``).
+``-backend=false`` keeps whatever backend this box already initialized; it does
+not touch state. ``-lockfile=readonly`` installs exactly the checked-in provider
+versions and fails rather than resolving anything newer.
+
 Exit codes
 ----------
-``0`` posted (or ``--dry-run`` printed) successfully; ``1`` terraform failed;
-``2`` the post failed. Drift itself is **never** a non-zero exit: this is an
-observation, not a gate, and a red-on-drift check would block every unrelated
-stack PR on a condition its author cannot fix.
+``0`` ok — posted (or ``--dry-run`` printed) successfully.
+``1`` other — terraform failed for any reason not below, including a timeout
+      or ``show`` output that is not JSON.
+``2`` post failed — the post to coord failed or was refused, or the token is
+      unset. Never a terraform failure class. (Python and argparse also exit 2
+      when the script cannot start: a moved script path or a bad argument in
+      the scheduled task's action. Read stderr before blaming coord.)
+``3`` init_required — ``Module not installed``, a provider missing from or
+      inconsistent with the dependency lock file, ``Required plugins are not
+      installed`` — or the ``init`` step itself failed with any heading not
+      matched by 4 or 5.
+``4`` backend_init_required — ``Backend initialization required``,
+      ``Backend configuration changed``.
+``5`` credentials — AWS credential / auth failures (``No valid credential
+      sources found``, ``ExpiredToken``, ``InvalidClientTokenId``, …).
+
+A terraform failure is classified from terraform's stderr ``Error:`` HEADING
+lines only (see :data:`FAILURE_PATTERNS` and :func:`classify_terraform_failure`),
+and when several headings match, the precedence is ``5 > 4 > 3 > 1``: a dead
+credential is fixed outside the repo and masks everything after it, and a
+backend re-init subsumes a module/provider install. On every terraform failure
+the script prints terraform's stderr, then one ``failure_class=<name>
+exit=<n>`` line, and posts NOTHING to coord.
+
+Drift itself is **never** a non-zero exit: this is an observation, not a gate,
+and a red-on-drift check would block every unrelated stack PR on a condition
+its author cannot fix.
 """
 
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -424,6 +465,150 @@ def worst(records: list[dict[str, Any]]) -> str:
 # ---------------------------------------------------------------------------
 
 
+# Exit codes. 2 is the post-failed code and no failure class reuses it.
+EXIT_OTHER = 1
+EXIT_POST_FAILED = 2
+EXIT_INIT_REQUIRED = 3
+EXIT_BACKEND_INIT_REQUIRED = 4
+EXIT_CREDENTIALS = 5
+
+FAILURE_CLASS_NAMES: dict[int, str] = {
+    EXIT_OTHER: "other",
+    EXIT_INIT_REQUIRED: "init_required",
+    EXIT_BACKEND_INIT_REQUIRED: "backend_init_required",
+    EXIT_CREDENTIALS: "credentials",
+}
+
+# (exit code, substrings that must ALL occur in one heading), matched
+# case-insensitively against the text after ``Error:``. Wording is terraform's
+# and the hashicorp/aws provider's own. Order within the table does not matter:
+# :func:`classify_terraform_failure` applies the precedence 5 > 4 > 3.
+FAILURE_PATTERNS: tuple[tuple[int, tuple[str, ...]], ...] = (
+    (EXIT_CREDENTIALS, ("no valid credential sources",)),
+    (EXIT_CREDENTIALS, ("failed to refresh cached credentials",)),
+    (EXIT_CREDENTIALS, ("expiredtoken",)),
+    (EXIT_CREDENTIALS, ("invalidclienttokenid",)),
+    (EXIT_CREDENTIALS, ("security token included in the request is",)),
+    (EXIT_CREDENTIALS, ("validating provider credentials",)),
+    (EXIT_CREDENTIALS, ("configuring terraform aws provider", "credential")),
+    (EXIT_CREDENTIALS, ("sso session", "expired")),
+    (EXIT_BACKEND_INIT_REQUIRED, ("backend initialization required",)),
+    (EXIT_BACKEND_INIT_REQUIRED, ("backend configuration changed",)),
+    (EXIT_INIT_REQUIRED, ("module not installed",)),
+    (EXIT_INIT_REQUIRED, ("module source has changed",)),
+    (EXIT_INIT_REQUIRED, ("module version requirements have changed",)),
+    (EXIT_INIT_REQUIRED, ("inconsistent dependency lock file",)),
+    (EXIT_INIT_REQUIRED, ("provider dependency changes detected",)),
+    (EXIT_INIT_REQUIRED, ("required plugins are not installed",)),
+    (EXIT_INIT_REQUIRED, ("missing required provider",)),
+)
+
+_PRECEDENCE = (EXIT_CREDENTIALS, EXIT_BACKEND_INIT_REQUIRED, EXIT_INIT_REQUIRED)
+
+# A diagnostic opens with ``Error: <heading>`` at column 0. Two renderings:
+#  * boxed: ``╷`` opens the diagnostic, its FIRST line ``│ Error: <heading>`` is
+#    the heading, every later ``│`` line (blank ones included) is body, ``╵``
+#    closes it;
+#  * plain: the heading is a column-0 ``Error:`` line at the start of the text
+#    or after a blank line.
+# Indented lines are never headings.
+_BOX_OPEN, _BOX_CLOSE = "\u2577", "\u2575"
+_BOX_RULE = re.compile(r"^\u2502 ?")
+_ERROR_HEADING = re.compile(r"^Error: *(.+?)\s*$")
+
+
+def error_headings(stderr: str) -> list[str]:
+    """The text of every diagnostic HEADING in terraform's stderr.
+
+    Indented lines and lines wrapped directly under a heading are never read,
+    and in boxed rendering nothing after the first line of a box is. One
+    residual ambiguity, in the PLAIN rendering this script requests with
+    ``-no-color``: an unindented detail paragraph that begins with ``Error:``
+    after a blank line is indistinguishable from the next diagnostic's heading
+    and is read as one. That can only change WHICH failure class is reported
+    (by precedence), never whether the run fails or posts.
+    """
+    headings: list[str] = []
+    plain_boundary = True  # plain rendering: start of text, or after a blank line
+    box_first = False  # boxed rendering: the next ``│`` line is the heading
+    for raw in stderr.splitlines():
+        line = raw.rstrip()
+        stripped = line.strip()
+        if stripped.startswith(_BOX_OPEN):
+            box_first, plain_boundary = True, False
+            continue
+        if stripped.startswith(_BOX_CLOSE):
+            box_first, plain_boundary = False, True
+            continue
+        if _BOX_RULE.match(line):
+            content = _BOX_RULE.sub("", line, count=1)
+            if box_first and content.strip():
+                if m := _ERROR_HEADING.match(content):
+                    headings.append(m.group(1))
+                box_first = False
+            continue
+        if not stripped:
+            plain_boundary = True
+            continue
+        if plain_boundary and (m := _ERROR_HEADING.match(line)):
+            headings.append(m.group(1))
+        plain_boundary = False
+    return headings
+
+
+def classify_terraform_failure(stderr: str, step: str) -> int:
+    """Map a failed terraform step to its exit code (1, 3, 4 or 5).
+
+    Only what :func:`error_headings` returns is read (see its one plain-output
+    ambiguity); nothing matched is ever printed, since a diagnostic body can
+    echo configuration values. Precedence when several headings match: 5 > 4 > 3.
+    An unmatched ``init`` failure is 3 (re-init is what it needs); an unmatched
+    ``plan`` / ``show`` failure is 1.
+    """
+    matched: set[int] = set()
+    for heading in error_headings(stderr):
+        lowered = heading.lower()
+        for code, needles in FAILURE_PATTERNS:
+            if all(n in lowered for n in needles):
+                matched.add(code)
+    for code in _PRECEDENCE:
+        if code in matched:
+            return code
+    return EXIT_INIT_REQUIRED if step == "init" else EXIT_OTHER
+
+
+class TerraformStepFailed(RuntimeError):
+    """A terraform subprocess (``init``, ``plan`` or ``show``) exited non-zero."""
+
+    def __init__(self, step: str, returncode: int, stderr: str) -> None:
+        super().__init__(f"terraform {step} failed (exit {returncode})")
+        self.step = step
+        self.returncode = returncode
+        self.stderr = stderr
+
+
+def _run_step(step: str, argv: list[str], timeout_seconds: int) -> subprocess.CompletedProcess[bytes]:
+    """Run one terraform step; raise :class:`TerraformStepFailed` on non-zero."""
+    proc = subprocess.run(argv, capture_output=True, timeout=timeout_seconds)
+    if proc.returncode != 0:
+        stderr = proc.stderr.decode(errors="replace") if isinstance(proc.stderr, bytes) else str(proc.stderr or "")
+        raise TerraformStepFailed(step, proc.returncode, stderr)
+    return proc
+
+
+def init_argv(chdir: Path) -> list[str]:
+    """The pre-plan init. Mirrors qontinui-ci.yml's locked, backend-less init; never ``-upgrade``."""
+    return [
+        "terraform",
+        f"-chdir={chdir}",
+        "init",
+        "-backend=false",
+        "-input=false",
+        "-lockfile=readonly",
+        "-no-color",
+    ]
+
+
 class TerraformOutputUnparseable(RuntimeError):
     """``terraform show -json`` returned something that is not a JSON document."""
 
@@ -437,7 +622,13 @@ class PlanFileNotRemoved(RuntimeError):
 
 
 def run_plan(chdir: Path, timeout_seconds: int) -> tuple[dict[str, Any], float]:
-    """Run ``terraform plan`` + ``terraform show -json``; return (doc, seconds).
+    """Run ``terraform init`` + ``plan`` + ``show -json``; return (doc, seconds).
+
+    ``init`` runs first (see :func:`init_argv` and the module docstring) so a
+    configuration that gained a module or provider since this box last
+    initialized does not fail every run with ``Module not installed``. Each of
+    the three steps gets its own ``timeout_seconds``. A non-zero step raises
+    :class:`TerraformStepFailed`.
 
     ``-lock=false`` is mandatory, not an optimisation: a read-only observation
     must never contend for the ``qontinui-tfstate-lock`` DynamoDB lock with an
@@ -450,7 +641,9 @@ def run_plan(chdir: Path, timeout_seconds: int) -> tuple[dict[str, Any], float]:
     planfile = Path(tmpdir) / "plan.bin"
     started = time.monotonic()
     try:
-        subprocess.run(
+        _run_step("init", init_argv(chdir), timeout_seconds)
+        _run_step(
+            "plan",
             [
                 "terraform",
                 f"-chdir={chdir}",
@@ -460,26 +653,28 @@ def run_plan(chdir: Path, timeout_seconds: int) -> tuple[dict[str, Any], float]:
                 "-no-color",
                 f"-out={planfile}",
             ],
-            check=True,
-            capture_output=True,
-            timeout=timeout_seconds,
+            timeout_seconds,
         )
-        shown = subprocess.run(
-            ["terraform", f"-chdir={chdir}", "show", "-json", str(planfile)],
-            check=True,
-            capture_output=True,
-            timeout=timeout_seconds,
+        shown = _run_step(
+            "show",
+            ["terraform", f"-chdir={chdir}", "show", "-json", "-no-color", str(planfile)],
+            timeout_seconds,
         )
         elapsed = time.monotonic() - started
         try:
-            return json.loads(shown.stdout), elapsed
-        except json.JSONDecodeError as e:
+            doc = json.loads(shown.stdout)
+        except ValueError as e:  # JSONDecodeError, and UnicodeDecodeError on non-UTF-8 bytes
             # Not a leak — the message carries a position, not content — but an
             # uncaught traceback in a scheduled job is a worse signal than a
             # named failure.
             raise TerraformOutputUnparseable(
                 f"terraform show -json produced output that is not JSON: {e}"
             ) from e
+        if not isinstance(doc, dict):
+            raise TerraformOutputUnparseable(
+                f"terraform show -json produced a JSON {type(doc).__name__}, not an object"
+            )
+        return doc, elapsed
     finally:
         # These two failures are NOT the same severity, so they no longer share
         # an `except`. The plan file contains the secret values; the directory
@@ -514,13 +709,40 @@ def payload_for(records: list[dict[str, Any]], coverage: float) -> dict[str, Any
     }
 
 
-def post_to_coord(base_url: str, token: str, records: list[dict[str, Any]], coverage: float) -> dict[str, Any]:
-    """POST the classification. Local-only fields are stripped by :func:`payload_for`."""
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse every redirect of the ingest POST.
+
+    urllib would follow a 301/302/303 as a body-less GET that still carries the
+    bearer token, to whatever host ``Location`` names, and a 2xx on that GET
+    would read as an accepted post. A redirect therefore raises ``HTTPError``
+    (a failed post, exit 2) and the token goes nowhere but the URL we built.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        return None
+
+
+def _open_no_redirect(req: urllib.request.Request, timeout: float):
+    """``urlopen`` for the ingest POST, with redirects refused (see :class:`_NoRedirect`)."""
+    return urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout)
+
+
+class CoordUrlRefused(ValueError):
+    """The coord base URL would send the ingest token in cleartext."""
+
+
+def post_to_coord(base_url: str, token: str, records: list[dict[str, Any]], coverage: float) -> bytes:
+    """POST the classification and return coord's raw response body.
+
+    Local-only fields are stripped by :func:`payload_for`. The body is returned
+    unparsed so that every exception raised here is a failure to post, and a
+    reply coord sent after ACCEPTING the post is parsed by the caller apart.
+    """
     if not base_url.startswith("https://") and not base_url.startswith("http://127.0.0.1"):
         # The bearer is a shared production ingest token; over plain http it
         # crosses the wire in cleartext. 127.0.0.1 stays allowed for local
         # testing against a dev coord.
-        raise ValueError(f"refusing to send COORD_INGEST_TOKEN over a non-https base: {base_url}")
+        raise CoordUrlRefused(f"refusing to send COORD_INGEST_TOKEN over a non-https base: {base_url}")
     payload = payload_for(records, coverage)
     req = urllib.request.Request(
         f"{base_url.rstrip('/')}/coord/infra/plan-drift",
@@ -531,8 +753,14 @@ def post_to_coord(base_url: str, token: str, records: list[dict[str, Any]], cove
         },
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        return json.loads(resp.read().decode())
+    with _open_no_redirect(req, timeout=60) as resp:
+        return resp.read()
+
+
+def _failure_exit(code: int) -> int:
+    """Print the one-line failure class to stderr and return its exit code."""
+    print(f"failure_class={FAILURE_CLASS_NAMES[code]} exit={code}", file=sys.stderr)
+    return code
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -548,8 +776,8 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         default=900,
         help=(
-            "seconds before terraform is killed, PER INVOCATION - `plan` and "
-            "`show` are timed separately, so worst-case wall time is 2x this. "
+            "seconds before terraform is killed, PER INVOCATION - `init`, `plan` "
+            "and `show` are timed separately, so worst-case wall time is 3x this. "
             "Default 900. Sized against the TAIL, not the median: every untargeted "
             "plan during PR #66 finished inside 500s over ~159 resources, so this "
             "is that bound with headroom for a cold provider download. Re-measure "
@@ -571,23 +799,30 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--dry-run", action="store_true", help="classify and print; post nothing")
     args = ap.parse_args(argv)
 
+    # Every terraform failure returns here, BEFORE anything is posted: a failed
+    # run is not an observation, and coord must not read it as "no drift".
     try:
         plan, elapsed = run_plan(args.chdir, args.timeout)
-    except subprocess.TimeoutExpired:
-        print(f"terraform plan exceeded --timeout={args.timeout}s", file=sys.stderr)
-        return 1
-    except subprocess.CalledProcessError as e:
+    except subprocess.TimeoutExpired as e:
+        print(f"terraform exceeded --timeout={args.timeout}s: {e.cmd!r}", file=sys.stderr)
+        return _failure_exit(EXIT_OTHER)
+    except TerraformStepFailed as e:
         # See the module docstring: terraform diagnostics CAN echo a value for an
         # attribute it does not know is sensitive. Kept on stderr, never in a
         # payload, and never in the --dry-run stdout the operator might paste.
-        print(f"terraform failed (exit {e.returncode}):\n{e.stderr.decode(errors='replace')}", file=sys.stderr)
-        return 1
+        print(f"terraform {e.step} failed (exit {e.returncode}):\n{e.stderr}", file=sys.stderr)
+        return _failure_exit(classify_terraform_failure(e.stderr, e.step))
     except TerraformOutputUnparseable as e:
         print(str(e), file=sys.stderr)
-        return 1
+        return _failure_exit(EXIT_OTHER)
     except PlanFileNotRemoved as e:
         print(f"FATAL: {e}", file=sys.stderr)
-        return 1
+        return _failure_exit(EXIT_OTHER)
+    except OSError as e:
+        # terraform not on the scheduled task's PATH (FileNotFoundError), or not
+        # executable: still a classified failure, never a bare traceback.
+        print(f"could not run terraform: {e}", file=sys.stderr)
+        return _failure_exit(EXIT_OTHER)
 
     records = classify_plan(plan)
     summary = worst(records)
@@ -595,7 +830,7 @@ def main(argv: list[str] | None = None) -> int:
     # crates/coord/src/infra_plan_ingest.rs) and answers 413 above it - never a
     # silent truncation. At ~159 resources there is an order of magnitude of
     # headroom, so this is a note rather than a check.
-    print(f"plan completed in {elapsed:.1f}s; {len(records)} classified change(s); worst = {summary}")
+    print(f"init+plan+show completed in {elapsed:.1f}s; {len(records)} classified change(s); worst = {summary}")
     for r in records:
         print(f"  [{r['classification']}] {r['resource']}" + (f".{r['attribute']}" if r["attribute"] else "") + f" — {r['_reason']}")
 
@@ -605,16 +840,40 @@ def main(argv: list[str] | None = None) -> int:
     token = os.environ.get("COORD_INGEST_TOKEN", "").strip()
     if not token:
         print("COORD_INGEST_TOKEN is unset — refusing to post unauthenticated", file=sys.stderr)
-        return 2
+        return EXIT_POST_FAILED
 
     try:
-        resp = post_to_coord(args.coord_url, token, records, args.coverage)
+        body = post_to_coord(args.coord_url, token, records, args.coverage)
     except urllib.error.HTTPError as e:
-        print(f"coord ingest rejected the post: {e.code} {e.read().decode(errors='replace')}", file=sys.stderr)
-        return 2
+        try:
+            detail = e.read().decode(errors="replace")
+        except (OSError, http.client.HTTPException):
+            detail = "<response body unreadable>"
+        print(f"coord ingest rejected the post: {e.code} {detail}", file=sys.stderr)
+        return EXIT_POST_FAILED
     except OSError as e:
         print(f"coord ingest unreachable: {e}", file=sys.stderr)
-        return 2
+        return EXIT_POST_FAILED
+    except CoordUrlRefused as e:
+        # post_to_coord refuses a non-https coord URL: a post failure (2), not
+        # a terraform one. Only the refusal: a response coord ACCEPTED but whose
+        # body does not parse is not a failed post.
+        print(f"coord ingest refused: {e}", file=sys.stderr)
+        return EXIT_POST_FAILED
+    except (ValueError, http.client.HTTPException) as e:
+        # Anything else raised while building or sending the request, e.g. a
+        # token with an embedded CR/LF (ValueError) or a COORD_HTTP_URL with a
+        # bad port (http.client.InvalidURL): nothing reached coord.
+        print(f"coord ingest post failed: {type(e).__name__}: {e}", file=sys.stderr)
+        return EXIT_POST_FAILED
+
+    # coord ACCEPTED the post (a 2xx with no redirect followed); a reply that does not
+    # parse does not undo the observation that landed.
+    try:
+        resp = json.loads(body.decode())
+    except ValueError as e:
+        print(f"posted; coord's response body did not parse: {e}", file=sys.stderr)
+        return 0
 
     print(f"posted: {json.dumps(resp)}")
     return 0

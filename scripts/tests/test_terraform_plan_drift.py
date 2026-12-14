@@ -17,8 +17,15 @@ A classifier that keys on the terraform verb reproduces exactly that blindness.
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
+import json
+import os
+import subprocess
+import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 _MODULE_PATH = Path(__file__).resolve().parent.parent / "terraform-plan-drift.py"
@@ -531,6 +538,401 @@ class SeverityParityTests(unittest.TestCase):
         # An entry nobody can audit is an entry nobody will trust enough to keep.
         for key, reason in tpd.NEGATING_ATTRIBUTES.items():
             self.assertTrue(reason.strip(), f"{key} has no reason")
+
+
+
+# ---------------------------------------------------------------------------
+# terraform driver: init-before-plan and the failure-class exit codes.
+#
+# Regression for the scheduled run that exited 1 every 6 h for 57 days because
+# a stack PR added local modules after the box's last `terraform init`, so
+# `plan` failed with `Error: Module not installed` and nobody saw the reason.
+# subprocess.run is mocked throughout: no terraform, no network.
+# ---------------------------------------------------------------------------
+
+
+def _step_of(argv: list[str]) -> str:
+    """Which terraform subcommand an argv is (the token after -chdir=)."""
+    return argv[2]
+
+
+class _FakeTerraform:
+    """A subprocess.run stand-in. ``failures`` maps a step to (rc, stderr)."""
+
+    def __init__(self, failures: dict[str, tuple[int, str]] | None = None) -> None:
+        self.failures = failures or {}
+        self.calls: list[list[str]] = []
+
+    def __call__(self, argv, **kwargs):
+        self.calls.append(list(argv))
+        step = _step_of(argv)
+        if step in self.failures:
+            rc, err = self.failures[step]
+            if kwargs.get("check"):
+                raise subprocess.CalledProcessError(rc, argv, output=b"", stderr=err.encode())
+            return subprocess.CompletedProcess(argv, rc, stdout=b"", stderr=err.encode())
+        stdout = json.dumps({"resource_changes": []}).encode() if step == "show" else b""
+        return subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr=b"")
+
+    def steps(self) -> list[str]:
+        return [_step_of(c) for c in self.calls]
+
+
+def _diag(heading: str) -> str:
+    """terraform -no-color diagnostic shape: heading, blank, indented body."""
+    return f"\nError: {heading}\n\n  on main.tf line 12:\n  12: module \"x\" {{\n\nRun terraform init.\n"
+
+
+class RunPlanInitTests(unittest.TestCase):
+    def test_init_runs_before_plan_with_the_ci_flags_and_never_upgrade(self):
+        fake = _FakeTerraform()
+        with mock.patch.object(tpd.subprocess, "run", side_effect=fake):
+            doc, _ = tpd.run_plan(Path("/nonexistent/aws/staging"), 30)
+        self.assertEqual(doc, {"resource_changes": []})
+        self.assertEqual(fake.steps(), ["init", "plan", "show"])
+        init = fake.calls[0]
+        self.assertIn("-chdir=/nonexistent/aws/staging", init)
+        for flag in ("-backend=false", "-lockfile=readonly", "-input=false", "-no-color"):
+            self.assertIn(flag, init)
+        # Every step runs uncoloured: the heading parser reads plain/boxed text,
+        # and an ANSI-coloured failure would classify as nothing.
+        for call in fake.calls[1:]:
+            self.assertIn("-no-color", call)
+        self.assertNotIn("-upgrade", init)
+        self.assertFalse(any(a.startswith("-upgrade") for a in init))
+
+    def test_init_matches_the_ci_workflow_step(self):
+        # qontinui-ci.yml's "terraform init (no backend, locked)" is the
+        # hermetic reference; the drift box must not install anything CI would not.
+        workflow = (_MODULE_PATH.parent.parent / ".github" / "workflows" / "qontinui-ci.yml").read_text()
+        ci_line = next(
+            line for line in workflow.splitlines() if line.strip().startswith("run:") and " init " in line
+        )
+        ci_flags = [t for t in ci_line.split() if t.startswith("-") and not t.startswith("-chdir")]
+        init = tpd.init_argv(Path("aws/staging"))
+        for flag in ci_flags:
+            self.assertIn(flag, init)
+
+
+class MainFailureClassTests(unittest.TestCase):
+    """Every terraform failure: the class exit code, the one-line marker, no post."""
+
+    def _run_main(self, failures: dict[str, tuple[int, str]]):
+        fake = _FakeTerraform(failures)
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(
+            tpd.subprocess, "run", side_effect=fake
+        ), mock.patch.object(tpd, "post_to_coord") as post, mock.patch.object(
+            tpd, "_open_no_redirect"
+        ) as urlopen, mock.patch.dict(
+            os.environ, {"COORD_INGEST_TOKEN": "test-token"}
+        ), contextlib.redirect_stderr(
+            err
+        ), contextlib.redirect_stdout(
+            io.StringIO()
+        ):
+            code = tpd.main(["--chdir", d, "--coord-url", "https://coord.invalid"])
+        # Nothing is posted on ANY terraform failure.
+        post.assert_not_called()
+        urlopen.assert_not_called()
+        return code, fake, err.getvalue()
+
+    def test_failing_init_exits_3_and_never_plans(self):
+        code, fake, err = self._run_main({"init": (1, _diag("Failed to install provider"))})
+        self.assertEqual(code, 3)
+        self.assertEqual(fake.steps(), ["init"])
+        self.assertIn("failure_class=init_required exit=3", err)
+        self.assertIn("Failed to install provider", err)  # terraform's own stderr still printed
+
+    def test_plan_module_not_installed_exits_3(self):
+        code, _, err = self._run_main({"plan": (1, _diag("Module not installed"))})
+        self.assertEqual(code, 3)
+        self.assertIn("failure_class=init_required exit=3", err)
+
+    def test_plan_backend_heading_exits_4(self):
+        code, _, err = self._run_main({"plan": (1, _diag('Backend initialization required, please run "terraform init"'))})
+        self.assertEqual(code, 4)
+        self.assertIn("failure_class=backend_init_required exit=4", err)
+
+    def test_plan_credentials_heading_exits_5(self):
+        code, _, err = self._run_main(
+            {"plan": (1, _diag("No valid credential sources found"))}
+        )
+        self.assertEqual(code, 5)
+        self.assertIn("failure_class=credentials exit=5", err)
+
+    def test_plan_unrecognised_heading_exits_1(self):
+        code, _, err = self._run_main({"plan": (1, _diag("Unsupported argument"))})
+        self.assertEqual(code, 1)
+        self.assertIn("failure_class=other exit=1", err)
+
+    def test_timeout_exits_1_without_posting(self):
+        def boom(argv, **kwargs):
+            if _step_of(argv) == "plan":
+                raise subprocess.TimeoutExpired(argv, 30)
+            return _FakeTerraform()(argv, **kwargs)
+
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(
+            tpd.subprocess, "run", side_effect=boom
+        ), mock.patch.object(tpd, "post_to_coord") as post, mock.patch.dict(
+            os.environ, {"COORD_INGEST_TOKEN": "test-token"}
+        ), contextlib.redirect_stderr(err):
+            code = tpd.main(["--chdir", d])
+        self.assertEqual(code, 1)
+        post.assert_not_called()
+        self.assertIn("failure_class=other exit=1", err.getvalue())
+
+
+    def test_missing_terraform_binary_is_a_classified_failure(self):
+        # Review finding A2: terraform absent from the scheduled task's PATH.
+        def missing(argv, **kwargs):
+            raise FileNotFoundError(2, "No such file or directory", "terraform")
+
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(
+            tpd.subprocess, "run", side_effect=missing
+        ), mock.patch.object(tpd, "post_to_coord") as post, mock.patch.dict(
+            os.environ, {"COORD_INGEST_TOKEN": "test-token"}
+        ), contextlib.redirect_stderr(err):
+            code = tpd.main(["--chdir", d])
+        self.assertEqual(code, 1)
+        post.assert_not_called()
+        self.assertIn("failure_class=other exit=1", err.getvalue())
+
+
+class ShowOutputTests(unittest.TestCase):
+    def _show_returns(self, stdout: bytes):
+        def fake(argv, **kwargs):
+            if _step_of(argv) == "show":
+                return subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr=b"")
+            return _FakeTerraform()(argv, **kwargs)
+
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(
+            tpd.subprocess, "run", side_effect=fake
+        ), mock.patch.object(tpd, "post_to_coord") as post, mock.patch.dict(
+            os.environ, {"COORD_INGEST_TOKEN": "test-token"}
+        ), contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            code = tpd.main(["--chdir", d])
+        post.assert_not_called()
+        return code, err.getvalue()
+
+    def test_malformed_show_output_is_a_classified_failure(self):
+        # Review round 2 A5: non-UTF-8 bytes and non-object JSON.
+        for name, stdout in {"non-utf8": b"\xff\xfe{", "json list": b"[]", "json null": b"null"}.items():
+            with self.subTest(case=name):
+                code, err = self._show_returns(stdout)
+                self.assertEqual(code, 1)
+                self.assertIn("failure_class=other exit=1", err)
+
+
+class MainPostFailureTests(unittest.TestCase):
+    def test_a_refused_non_https_coord_url_is_a_post_failure(self):
+        # Review finding A3: post_to_coord's ValueError is exit 2, not the
+        # terraform "other" class.
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(
+            tpd.subprocess, "run", side_effect=_FakeTerraform()
+        ), mock.patch.object(tpd, "_open_no_redirect") as urlopen, mock.patch.dict(
+            os.environ, {"COORD_INGEST_TOKEN": "test-token"}
+        ), contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            code = tpd.main(["--chdir", d, "--coord-url", "http://coord.example.com"])
+        self.assertEqual(code, 2)
+        urlopen.assert_not_called()
+        self.assertIn("coord ingest refused", err.getvalue())
+
+    def _post_with(self, urlopen_effect, env=None):
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(
+            tpd.subprocess, "run", side_effect=_FakeTerraform()
+        ), mock.patch.object(tpd, "_open_no_redirect", side_effect=urlopen_effect) as urlopen, mock.patch.dict(
+            os.environ, env if env is not None else {"COORD_INGEST_TOKEN": "test-token"}, clear=env is not None
+        ), contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            code = tpd.main(["--chdir", d, "--coord-url", "https://coord.invalid"])
+        return code, urlopen, err.getvalue()
+
+    def test_every_post_failure_exits_2_and_never_reports_posted(self):
+        # Review round 3 A1/A2/A5: each way the post can fail is exit 2.
+        http_error = tpd.urllib.error.HTTPError("https://coord.invalid", 401, "no", {}, io.BytesIO(b"denied"))
+        for name, effect in {
+            "HTTPError": http_error,
+            "connection OSError": ConnectionRefusedError("refused"),
+            "pre-send ValueError (CR/LF in header)": ValueError("Invalid header value b'Bearer a\\nb'"),
+            "http.client.InvalidURL": tpd.http.client.InvalidURL("nonnumeric port: '443x'"),
+            "http.client.IncompleteRead": tpd.http.client.IncompleteRead(b""),
+        }.items():
+            with self.subTest(case=name):
+                code, _, err = self._post_with(effect)
+                self.assertEqual(code, 2)
+                self.assertNotIn("posted", err)
+
+    def test_a_redirect_is_a_failed_post_and_the_token_never_follows_it(self):
+        # Review round 4 A1/A4: a real loopback server answering the POST 302.
+        import http.server
+        import threading
+
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                seen.append(("POST", self.path))
+                self.send_response(302)
+                self.send_header("Location", "/login")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_GET(self):
+                seen.append(("GET", self.path, self.headers.get("Authorization")))
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            err = io.StringIO()
+            with tempfile.TemporaryDirectory() as d, mock.patch.object(
+                tpd.subprocess, "run", side_effect=_FakeTerraform()
+            ), mock.patch.dict(os.environ, {"COORD_INGEST_TOKEN": "test-token"}), contextlib.redirect_stderr(
+                err
+            ), contextlib.redirect_stdout(io.StringIO()):
+                code = tpd.main(["--chdir", d, "--coord-url", f"http://127.0.0.1:{server.server_port}"])
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertEqual(code, 2)
+        self.assertEqual(seen, [("POST", "/coord/infra/plan-drift")])
+        self.assertIn("rejected the post: 302", err.getvalue())
+
+    def test_an_unset_token_exits_2_without_posting(self):
+        code, urlopen, _ = self._post_with(AssertionError("must not post"), env={})
+        self.assertEqual(code, 2)
+        urlopen.assert_not_called()
+
+    def test_an_accepted_post_with_an_unparseable_body_is_not_a_refusal(self):
+        # Review round 2 A4: only the URL refusal is mapped to exit 2.
+        resp = mock.MagicMock()
+        resp.__enter__.return_value.read.return_value = b"<html>ok</html>"
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(
+            tpd.subprocess, "run", side_effect=_FakeTerraform()
+        ), mock.patch.object(tpd, "_open_no_redirect", return_value=resp), mock.patch.dict(
+            os.environ, {"COORD_INGEST_TOKEN": "test-token"}
+        ), contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            code = tpd.main(["--chdir", d, "--coord-url", "https://coord.invalid"])
+        self.assertEqual(code, 0)
+        self.assertNotIn("coord ingest refused", err.getvalue())
+        self.assertIn("posted; coord's response body did not parse", err.getvalue())
+
+
+class ClassifyTerraformFailureTests(unittest.TestCase):
+    """The pure, table-driven heading classifier."""
+
+    def test_credential_wordings(self):
+        for heading in (
+            "No valid credential sources found",
+            "configuring Terraform AWS Provider: no valid credential sources for Terraform AWS Provider found.",
+            "failed to refresh cached credentials, no EC2 IMDS role found",
+            "error configuring Terraform AWS Provider: error validating provider credentials: "
+            "error calling sts:GetCallerIdentity: operation error STS: GetCallerIdentity, "
+            "api error InvalidClientTokenId: The security token included in the request is invalid.",
+            "ExpiredToken: The security token included in the request is expired",
+        ):
+            with self.subTest(heading=heading):
+                self.assertEqual(tpd.classify_terraform_failure(_diag(heading), "plan"), 5)
+
+    def test_backend_and_init_wordings(self):
+        self.assertEqual(tpd.classify_terraform_failure(_diag("Backend configuration changed"), "plan"), 4)
+        for heading in (
+            "Module not installed",
+            "Inconsistent dependency lock file",
+            "Required plugins are not installed",
+            "Provider dependency changes detected",
+        ):
+            with self.subTest(heading=heading):
+                self.assertEqual(tpd.classify_terraform_failure(_diag(heading), "plan"), 3)
+
+    def test_precedence_is_5_over_4_over_3(self):
+        both = _diag("Module not installed") + _diag("Backend configuration changed")
+        self.assertEqual(tpd.classify_terraform_failure(both, "plan"), 4)
+        self.assertEqual(tpd.classify_terraform_failure(both + _diag("No valid credential sources found"), "plan"), 5)
+
+    def test_only_headings_are_read_never_the_body(self):
+        # A body line mentioning a credential phrase must not reclassify.
+        stderr = "Error: Unsupported argument\n\n  ExpiredToken mentioned in a body line\n"
+        self.assertEqual(tpd.classify_terraform_failure(stderr, "plan"), 1)
+
+    def test_unmatched_init_defaults_to_3_and_unmatched_plan_to_1(self):
+        self.assertEqual(tpd.classify_terraform_failure(_diag("Something new"), "init"), 3)
+        self.assertEqual(tpd.classify_terraform_failure(_diag("Something new"), "plan"), 1)
+        self.assertEqual(tpd.classify_terraform_failure("", "show"), 1)
+
+    def test_boxed_heading_is_read(self):
+        self.assertEqual(tpd.classify_terraform_failure("\u2577\n\u2502 Error: Module not installed\n\u2575\n", "plan"), 3)
+
+    def test_error_prefixed_body_lines_never_raise_the_class(self):
+        # Review finding A1/A4: a body line that itself starts with ``Error:``
+        # must not be read as a heading, whether wrapped straight under the
+        # heading, indented, or inside a box after a blank ``│`` line.
+        cases = {
+            "plain, wrapped under the heading": "Error: Unsupported argument\nError: ExpiredToken in wrapped detail\n",
+            "plain, indented": "Error: Unsupported argument\n\n  Error: ExpiredToken\n",
+            "boxed, after a blank rule": (
+                "\u2577\n\u2502 Error: Unsupported argument\n\u2502\n"
+                "\u2502 Error: failed to refresh cached credentials, no EC2 IMDS role found\n\u2575\n"
+            ),
+        }
+        cases["plain, an ASCII pipe line is not a box rule"] = (
+            "Error: Unsupported argument\n\n| table\nError: ExpiredToken\n"
+        )
+        for name, stderr in cases.items():
+            with self.subTest(case=name):
+                self.assertEqual(tpd.error_headings(stderr), ["Unsupported argument"])
+                self.assertEqual(tpd.classify_terraform_failure(stderr, "plan"), 1)
+
+    def test_a_plain_heading_right_after_a_box_is_read(self):
+        stderr = "\u2577\n\u2502 Error: Unsupported argument\n\u2575\nError: Module not installed\n"
+        self.assertEqual(tpd.error_headings(stderr), ["Unsupported argument", "Module not installed"])
+
+    def test_every_failure_pattern_row_classifies_its_own_heading(self):
+        # Review round 4 A3: deleting any FAILURE_PATTERNS row turns this red.
+        for code, needles in tpd.FAILURE_PATTERNS:
+            heading = " ".join(needles).capitalize()
+            with self.subTest(heading=heading):
+                self.assertEqual(tpd.classify_terraform_failure(_diag(heading), "plan"), code)
+
+    def test_named_wordings_stay_covered(self):
+        # Pins rows by their terraform wording, so a row cannot be deleted
+        # together with its generated case above.
+        for heading, code in (
+            ("SSO session has expired or is invalid", 5),
+            ("Missing required provider", 3),
+            ("Module source has changed", 3),
+            ("Module version requirements have changed", 3),
+        ):
+            with self.subTest(heading=heading):
+                self.assertEqual(tpd.classify_terraform_failure(_diag(heading), "plan"), code)
+
+    def test_two_boxed_diagnostics_each_yield_their_heading(self):
+        stderr = (
+            "\u2577\n\u2502 Error: Module not installed\n\u2502\n\u2502 body\n\u2575\n"
+            "\u2577\n\u2502 Error: No valid credential sources found\n\u2502\n"
+            "\u2502 Error: failed to refresh cached credentials\n\u2575\n"
+        )
+        self.assertEqual(tpd.error_headings(stderr), ["Module not installed", "No valid credential sources found"])
+        self.assertEqual(tpd.classify_terraform_failure(stderr, "plan"), 5)
+
+    def test_crlf_output_is_read(self):
+        self.assertEqual(tpd.classify_terraform_failure("\r\nError: Module not installed\r\n", "plan"), 3)
+
+    def test_no_class_reuses_the_post_failed_code(self):
+        self.assertNotIn(2, tpd.FAILURE_CLASS_NAMES)
+        self.assertNotIn(2, {code for code, _ in tpd.FAILURE_PATTERNS})
 
 
 if __name__ == "__main__":
