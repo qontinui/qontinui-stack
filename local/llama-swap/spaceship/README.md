@@ -47,11 +47,16 @@ No single in-repo deploy location gets both right. This standalone compose uses
   `Aria-UI/Aria-UI-base` (OOMs on the 32 GB GPU); `Aria-UI/Aria-UI-context-aware`
   was already absent from the source. Every kept entry's weights are licensed
   Apache-2.0, as read from each Hub card's `license` field on 2026-12-14
-  (grounding-v1/v5 take their base model UI-TARS-1.5-7B's; the list is in the
-  qontinui-stack PR that moved the spec to this image).
+  (grounding-v1/v5 are local fine-tunes with no card, so they take their base
+  model UI-TARS-1.5-7B's): ByteDance-Seed/UI-TARS-2B-SFT, UI-TARS-7B-SFT and
+  UI-TARS-1.5-7B; Zery/CUA_World_State_Model; paddleocr (PaddlePaddle's
+  PP-OCR models); gemma-4-26b-a4b (google/gemma-4-26B-A4B-it via
+  unsloth/gemma-4-26B-A4B-it-GGUF); qwen3-coder-30b-a3b
+  (Qwen/Qwen3-Coder-30B-A3B-Instruct via its unsloth GGUF); gpt-oss-20b
+  (openai/gpt-oss-20b via ggml-org/gpt-oss-20b-GGUF).
   The pre-2026-12-07 config is qontinui `ce25a2b`'s, blob
   `c6e0d80b0d9a9ad2bbeb0b43d9dff556c8ff9084`; find its commit here with
-  `git log --find-object=c6e0d80b0d9a9ad2bbeb0b43d9dff556c8ff9084 -- local/llama-swap/spaceship/config.yaml`.
+  `git log --diff-filter=A --find-object=c6e0d80b0d9a9ad2bbeb0b43d9dff556c8ff9084 -- local/llama-swap/spaceship/config.yaml`.
 - **Weights:** `/models` ← absolute `D:/qontinui-root/models` (grounding-v1/v5,
   and `gguf/` for the three llama-server entries);
   HF-cached models reuse the existing `llama-swap_llama-swap-hf-cache` volume.
