@@ -11,7 +11,10 @@ a PR must keep true:
   a checkout or an agent worktree;
 * every model upstream binds loopback, and no entry advertises a capability;
 * the spec names no host address other than ``127.0.0.1`` (this repository is
-  public).
+  public);
+* the config is a render of qontinui's ``docker/llama-swap/config.yaml`` at the
+  sha the compose image is tagged with, with the unloadable and unarmed entries
+  dropped, and the pair is the audited build (Phase 9).
 
 Standard library only: the CI job installs pytest and boto3, not PyYAML, so
 the files are read as text. Every expected value is a literal. Each check is a
@@ -42,6 +45,20 @@ IPV4_RE = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?!\.?\d)")
 HOST_ARG_RE = re.compile(r"--host[ =](\S+)")
 LONG_SYNTAX_RE = re.compile(r"^[a-z_]+:\s")
 MOUNT_RE = re.compile(r"^(?P<src>.+?):(?P<dst>/[^:]*)(?::(?P<mode>[a-z,]+))?$")
+RENDERED_MARKER = (
+    "# RENDERED by docker/llama-swap/render_deploy_config.py - do not edit; re-render instead."
+)
+SOURCE_LINE_RE = re.compile(r"^# source: (?P<sha>[0-9a-f]{40}):docker/llama-swap/config\.yaml ")
+IMAGE_TAG_RE = re.compile(r"^qontinui-llama-swap:(?P<tag>[0-9a-f]{12})$")
+DROPPED_ENTRIES = (
+    "qontinui-imagegen",
+    "Aria-UI/Aria-UI-base",
+    "Aria-UI/Aria-UI-context-aware",
+)
+# The audited build: qontinui main at the Phase 9 A/B. A later spec PR moves
+# both literals together with the spec.
+AUDITED_BUILD_SHA = "6e4a2d8d9115b3c0a5475b012c22abc61ea50372"
+AUDITED_IMAGE = "qontinui-llama-swap:6e4a2d8d9115"
 
 
 def _read(path: Path) -> str:
@@ -210,6 +227,54 @@ def check_no_capability(config: str) -> list[str]:
     ]
 
 
+def compose_image(compose: str) -> str | None:
+    images = [
+        _split_comment(line.strip()[len("image:"):].strip())[0].strip("\"'")
+        for line in compose.splitlines()
+        if not _is_comment_or_blank(line) and line.strip().startswith("image:")
+    ]
+    return images[0] if len(images) == 1 else None
+
+
+def render_source_sha(config: str) -> str | None:
+    lines = config.splitlines()
+    if len(lines) < 2:
+        return None
+    m = SOURCE_LINE_RE.match(lines[1])
+    return m.group("sha") if m else None
+
+
+def check_rendered_from_image_sha(compose: str, config: str) -> list[str]:
+    errors = []
+    lines = config.splitlines()
+    if not lines or lines[0] != RENDERED_MARKER:
+        errors.append("line 1 of config.yaml is not the RENDERED marker")
+    sha = render_source_sha(config)
+    if sha is None:
+        errors.append("line 2 of config.yaml names no <40 hex>:docker/llama-swap/config.yaml source")
+    image = compose_image(compose)
+    m = IMAGE_TAG_RE.match(image or "")
+    if not m:
+        errors.append(f"compose image {image!r} is not qontinui-llama-swap:<12 hex>")
+    if sha and m and not sha.startswith(m.group("tag")):
+        errors.append(f"render source {sha} does not start with the image tag {m.group('tag')}")
+    return errors
+
+
+def check_dropped_entries(config: str) -> list[str]:
+    entries = model_entries(config)
+    return [f"entry {name!r} is served" for name in DROPPED_ENTRIES if name in entries]
+
+
+def check_audited_build(compose: str, config: str) -> list[str]:
+    errors = []
+    if compose_image(compose) != AUDITED_IMAGE:
+        errors.append(f"compose image {compose_image(compose)!r} is not {AUDITED_IMAGE}")
+    if render_source_sha(config) != AUDITED_BUILD_SHA:
+        errors.append(f"render source {render_source_sha(config)!r} is not {AUDITED_BUILD_SHA}")
+    return errors
+
+
 def check_addresses(texts: dict[str, str]) -> list[str]:
     return [
         f"{name}:{n} names {addr}"
@@ -308,6 +373,38 @@ class LocalLlamaSwapSpec(unittest.TestCase):
         self.assertTrue(check_addresses({"c": "proxy: http://100.64.0.7:5800\n"}))
         self.assertTrue(check_addresses({"README.md": "the box is at 192.168.1.20. Then\n"}))
         self.assertEqual(check_addresses({"c": "vLLM 0.19.0, version 1.2.3.4.5\n"}), [])
+
+    def test_the_config_is_rendered_from_the_sha_the_image_names(self) -> None:
+        self.assertEqual(check_rendered_from_image_sha(self.compose, self.config), [])
+        tag = "    image: qontinui-llama-swap:6e4a2d8d9115\n"
+        src = "# source: 6e4a2d8d9115b3c0a5475b012c22abc61ea50372:docker/llama-swap/config.yaml blob x\n"
+        other = "# source: 1111111111111111111111111111111111111111:docker/llama-swap/config.yaml blob x\n"
+        good = RENDERED_MARKER + "\n" + src + "models:\n"
+        self.assertEqual(check_rendered_from_image_sha(tag, good), [])
+        for compose, config in (
+            (tag, "models:\n"),
+            (tag, src + RENDERED_MARKER + "\n"),
+            (tag, RENDERED_MARKER + "\n" + other),
+            ("    image: qontinui-llama-swap:pre-2026-12-07\n", good),
+        ):
+            with self.subTest(compose=compose, config=config):
+                self.assertTrue(check_rendered_from_image_sha(compose, config))
+
+    def test_the_render_dropped_the_unloadable_and_unarmed_entries(self) -> None:
+        self.assertEqual(check_dropped_entries(self.config), [])
+        self.assertEqual(check_dropped_entries("models:\n  paddleocr:\n    cmd: x\n"), [])
+        for name in DROPPED_ENTRIES:
+            with self.subTest(name=name):
+                self.assertTrue(check_dropped_entries(f"models:\n  {name}:\n    cmd: x\n"))
+
+    def test_the_spec_deploys_the_audited_build(self) -> None:
+        self.assertEqual(check_audited_build(self.compose, self.config), [])
+        tag = f"    image: {AUDITED_IMAGE}\n"
+        src = f"{RENDERED_MARKER}\n# source: {AUDITED_BUILD_SHA}:docker/llama-swap/config.yaml blob x\n"
+        self.assertEqual(check_audited_build(tag, src), [])
+        self.assertTrue(check_audited_build("    image: qontinui-llama-swap:pre-2026-12-07\n", src))
+        self.assertTrue(check_audited_build(
+            tag, f"{RENDERED_MARKER}\n# source: {'1' * 40}:docker/llama-swap/config.yaml blob x\n"))
 
 
 if __name__ == "__main__":

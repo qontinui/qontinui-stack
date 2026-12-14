@@ -30,17 +30,26 @@ No single in-repo deploy location gets both right. This standalone compose uses
 
 ## What this deploys
 
-- **Image:** `qontinui-llama-swap:pre-2026-12-07` — a first-party image, built
-  from qontinui `docker/llama-swap/` (PRs #5, the paddleocr backend, and #57, the
-  buildable-from-scratch Dockerfile). It is image id `sha256:f0bd9fdd4bc0…`, the
-  image the box served as `llama-swap-llama-swap:canonical` before plan
-  `2026-12-07-spaceship-llama-swap-serves-a-vllm-with-sixty-advisories`; that
-  plan's Phase 6 added this tag to the same image id (the old tag stays on it).
-- **Config:** `config.yaml` here is a copy of qontinui
-  `docker/llama-swap/config.yaml` at `ce25a2b` (includes the paddleocr
-  OpenAI-shim and the WSM `--limit-mm-per-prompt '{"image":2}'` fix from #58),
-  byte-identical to the file the box ran when it was imported (blob
-  `c6e0d80b0d9a9ad2bbeb0b43d9dff556c8ff9084`).
+- **Image:** `qontinui-llama-swap:6e4a2d8d9115` — a first-party image, built
+  from qontinui `docker/llama-swap/` at `6e4a2d8d9115b3c0a5475b012c22abc61ea50372`
+  (qontinui `main` after plan
+  `2026-12-07-spaceship-llama-swap-serves-a-vllm-with-sixty-advisories` Phases
+  1–5 and its PaddleOCR model bake landed; CI run 49161086972 green on that sha).
+  It is image id `sha256:3f178a91c37c…`: vLLM 0.34.0 in a hash-locked CPython
+  3.12 venv, torch 2.14.0 on CUDA 13.0, llama.cpp `v1.1.0`
+  (`171527522610996f5f0acf12334e185156ca8f44`, RPC off), llama-swap 277, and
+  PaddleOCR's det/rec/cls models baked in (a recreate fetches nothing).
+- **Config:** `config.yaml` here is a RENDER, not a copy: line 1 is the
+  `RENDERED` marker and line 2 names its source,
+  `6e4a2d8d9115b3c0a5475b012c22abc61ea50372:docker/llama-swap/config.yaml`,
+  the same sha the image is built from. The render dropped
+  `qontinui-imagegen` (its capability is not armed on this box) and
+  `Aria-UI/Aria-UI-base` (OOMs on the 32 GB GPU); `Aria-UI/Aria-UI-context-aware`
+  was already absent from the source. Every kept entry's weights are licensed
+  Apache-2.0.
+  The pre-2026-12-07 config (qontinui `ce25a2b`, blob
+  `c6e0d80b0d9a9ad2bbeb0b43d9dff556c8ff9084`) is this directory's previous
+  commit.
 - **Weights:** `/models` ← absolute `D:/qontinui-root/models` (grounding-v1/v5);
   HF-cached models reuse the existing `llama-swap_llama-swap-hf-cache` volume.
 
@@ -137,6 +146,13 @@ lands, export and recreate as above.
 Never copy qontinui's whole `docker/llama-swap/config.yaml` over `config.yaml`
 here: that file can carry entries whose backing capability is not armed in the
 image this spec deploys, and a plain refresh would advertise them.
+Re-render it instead, from the sha the new image is built from, with qontinui's
+`docker/llama-swap/render_deploy_config.py` (`--source` the in-tree file of a
+clean qontinui checkout at that sha, `--source-ref <sha>:docker/llama-swap/config.yaml`,
+one `--drop` per unarmed or unloadable entry), and move the compose `image:` tag
+in the same PR. `scripts/tests/test_local_llama_swap_spec.py` refuses a spec
+whose render sha does not start with the image tag, and pins both literals to
+the audited build, so such a PR updates those literals too.
 
 ## Rollback
 
@@ -160,3 +176,8 @@ overrides (qontinui PR) if you prefer driving it directly with absolute paths.
 - ❌ Aria-UI-base / context-aware — OOMs on this 32 GB GPU (25B + large vision
   attention). Opt-in healing backend only (`QONTINUI_ARIA_UI_ENABLED=true` +
   `llm_mode=ARIA_UI`); not on the default path. See the open investigation.
+
+On 2026-12-14 (image `6e4a2d8d9115`): Aria-UI is not deployed (dropped from the
+render); paddleocr, grounding-v1/v5, UI-TARS (2B/7B/1.5-7B), CUA-WSM and the
+GGUF entries `gemma-4-26b-a4b`, `qwen3-coder-30b-a3b` and `gpt-oss-20b` are. No
+`shm_size` or compile-cache setting was added.

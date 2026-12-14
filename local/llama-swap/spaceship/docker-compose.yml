@@ -18,15 +18,16 @@
 # caused an empty /models (worktree deploy) and a paddleocr-less config
 # (stale-branch deploy). Absolute paths here remove that coupling.
 #
-# Image and config provenance: README.md "What this deploys" (the config is
-# qontinui ce25a2b's, and is never refreshed from qontinui wholesale).
+# Image and config provenance: README.md "What this deploys" (the image is
+# built from qontinui 6e4a2d8d9115, and config.yaml is a render of that sha's
+# docker/llama-swap/config.yaml, never a wholesale copy).
 # Reuses the existing hf-cache volume so cached VLM weights aren't re-pulled.
 #
 # Deploy:  docker compose -p llama-swap -f D:/qontinui-root/.deploy/llama-swap/docker-compose.yml up -d --force-recreate
 #          (the image runs llama-swap without --watch-config; README "How the box runs this spec")
 services:
   llama-swap:
-    image: qontinui-llama-swap:pre-2026-12-07
+    image: qontinui-llama-swap:6e4a2d8d9115
     ports:
       # Loopback only (2026-12-07, session 42a9697a): the all-interface publish exposed an
       # unauthenticated llama-swap/vLLM 0.19.0 to the LAN and the tailnet.
