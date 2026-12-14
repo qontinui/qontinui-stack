@@ -49,13 +49,14 @@ No single in-repo deploy location gets both right. This standalone compose uses
 `docker-compose.yml` publishes `127.0.0.1:8100:8100`, not `8100:8100`. The
 all-interface publish exposed an unauthenticated llama-swap (and the vLLM 0.19.0
 behind it: 60 OSV advisories, one critical auth bypass) to the LAN and to the
-tailnet. No off-box consumer was observed: the live instance's llama-swap log was
+tailnet. No off-box consumer is known, though the evidence cannot exclude one
+(Docker Desktop hides client addresses from the container log): the live instance's llama-swap log was
 empty for 96 h before the change (coord finding d03c4670), `GET /running` returned
 `{"running":[]}` (plan `2026-12-07-spaceship-llama-swap-serves-a-vllm-with-sixty-advisories`,
 Problem P7, 06:22Z), and the 2026-10-13 image plan's 31-minute ESTABLISHED sample
 (`plans/2026-10-13-image-generation-and-visual-judgment.md`, row 7) found only
 loopback clients, with Docker Desktop's proxy visibility unverified there. The
-advisory count is in the same plan's title and Problem P6/P7. Changed by session
+advisory count is in the same plan's title and Problem P3. Changed by session
 42a9697a-f90a-4feb-b92f-4a0fcecabdc4 (in-house services extension, triage T35);
 the previous file is `docker-compose.yml.bak-2026-12-07-before-loopback` in the
 box's export directory. Verify after any redeploy:

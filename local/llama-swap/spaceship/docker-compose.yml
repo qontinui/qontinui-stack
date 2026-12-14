@@ -22,7 +22,7 @@
 # qontinui ce25a2b's, and is never refreshed from qontinui wholesale).
 # Reuses the existing hf-cache volume so cached VLM weights aren't re-pulled.
 #
-# Deploy:  docker compose -p llama-swap -f <this file> up -d --force-recreate
+# Deploy:  docker compose -p llama-swap -f D:/qontinui-root/.deploy/llama-swap/docker-compose.yml up -d --force-recreate
 #          (the image runs llama-swap without --watch-config; README "How the box runs this spec")
 services:
   llama-swap:
