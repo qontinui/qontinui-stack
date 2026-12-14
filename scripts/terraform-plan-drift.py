@@ -731,12 +731,13 @@ class CoordUrlRefused(ValueError):
     """The coord base URL would send the ingest token in cleartext."""
 
 
-def post_to_coord(base_url: str, token: str, records: list[dict[str, Any]], coverage: float) -> bytes:
+def post_to_coord(base_url: str, token: str, records: list[dict[str, Any]], coverage: float) -> bytes | None:
     """POST the classification and return coord's raw response body.
 
-    Local-only fields are stripped by :func:`payload_for`. The body is returned
-    unparsed so that every exception raised here is a failure to post, and a
-    reply coord sent after ACCEPTING the post is parsed by the caller apart.
+    Local-only fields are stripped by :func:`payload_for`. Every exception
+    raised here is a failure to post. Once coord has answered 2xx the post is
+    accepted, so a failure to READ the reply body is not raised: it returns
+    ``None`` and the caller reports the post as landed with an unread reply.
     """
     if not base_url.startswith("https://") and not base_url.startswith("http://127.0.0.1"):
         # The bearer is a shared production ingest token; over plain http it
@@ -754,7 +755,10 @@ def post_to_coord(base_url: str, token: str, records: list[dict[str, Any]], cove
         method="POST",
     )
     with _open_no_redirect(req, timeout=60) as resp:
-        return resp.read()
+        try:
+            return resp.read()
+        except (OSError, http.client.HTTPException):
+            return None
 
 
 def _failure_exit(code: int) -> int:
@@ -869,6 +873,9 @@ def main(argv: list[str] | None = None) -> int:
 
     # coord ACCEPTED the post (a 2xx with no redirect followed); a reply that does not
     # parse does not undo the observation that landed.
+    if body is None:
+        print("posted; coord's response body could not be read", file=sys.stderr)
+        return 0
     try:
         resp = json.loads(body.decode())
     except ValueError as e:
