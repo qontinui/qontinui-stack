@@ -5,8 +5,7 @@
 # Purpose
 #   Guard branch-mutating git operations (`git switch`, `git checkout <branch>`,
 #   `git reset --hard`) against a working tree the caller does NOT hold a live
-#   `Worktree` claim for in qontinui-coord. Originally Phase 6 Item 1
-#   enforcement; hardened by plan
+#   `Worktree` claim for in qontinui-coord. Hardened by plan
 #   `2026-06-03-shared-checkout-coordination-gap-fix.md` (Layer 1) to:
 #     - resolve the TARGET tree from an explicit cwd (issue A - the hook
 #       process cwd is the non-git umbrella root, so the old

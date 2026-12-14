@@ -11,10 +11,9 @@
 #   1. pg_dump from legacy PG (5432) — schema-only, then data-only, both
 #      compressed; --schema=runner --schema=public to skip alembic_version
 #      meta if needed.
-#   2. Restore schema-only into canonical PG (5433). The four canonical
-#      schemas (project/coord/agent/auth) already exist via init-scripts;
-#      the legacy `runner` schema is restored too — Phase 1 of the
-#      consolidation plan will rename runner→project later.
+#   2. Restore schema-only into canonical PG (5433). The five canonical
+#      schemas (project/coord/agent/auth/cloud) already exist via
+#      init-scripts; the legacy `runner` schema is restored too.
 #   3. Restore data-only.
 #   4. Sanity check: row counts in legacy.runner.task_runs ==
 #      canonical.runner.task_runs (for one anchor table).

@@ -8,8 +8,7 @@
 --   auth    — identity (when self-hosting auth without an external IdP)
 --   cloud   — cloud-only tables (subscriptions, admin notif settings, beta signup);
 --             empty on self-host installs. Migrations live in OSS; the ORM
---             classes live in the private qontinui-cloud-control repo.
---             See tmp_cloud_control_carve_out.md §5.
+--             classes live in the qontinui-cloud-control repo.
 --
 -- Idempotent (IF NOT EXISTS) so wiping and re-creating the volume is safe,
 -- and so a future alembic migration can also run these statements without

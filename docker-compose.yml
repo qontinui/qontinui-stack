@@ -11,7 +11,7 @@
 # decommissioned and this stack can move to the standard ports if desired.
 #
 # Service summary:
-#   postgres   — canonical PG; pgvector enabled; four schemas pre-created.
+#   postgres   — canonical PG; pgvector enabled; five schemas pre-created.
 #   redis      — claims, pub/sub, presence; sub-second TTL primitives.
 #   object-store — S3-compatible blob (versitygw); dev-only; staging+prod
 #                use real S3. `object-store-seaweedfs` is its fallback, behind

@@ -12,9 +12,10 @@
 #     is itself AGPL/public now, so this is composition hygiene, not secrecy.)
 #   - Lets the deploy concern live alongside other deploy concerns in
 #     qontinui-stack (mirroring the qontinui-stack/migrator/ pattern).
-#   - Matches the carve-out design in tmp_cloud_control_carve_out.md §6.1:
-#     cloud-control is editable-installed on top of qontinui-web, side-effect
-#     registers its routes + models via main.py:18's try/except ImportError.
+#
+# cloud-control is editable-installed on top of qontinui-web. Importing it
+# registers its routes and models through the try/except ImportError in
+# qontinui-web's backend/app/main.py.
 #
 # Build:
 #   # 1. Build the OSS slim image first (from qontinui-web/backend/):

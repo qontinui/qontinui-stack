@@ -3,9 +3,6 @@
 #
 # qontinui canonical sccache — LAN-shared rustc compile-unit cache.
 #
-# Row 2 Phase 2 of the fleet topology design:
-#   D:/qontinui-root/plans/2026-05-14-fleet-topology-and-build-pool-design.md
-#
 # The actual cache lives in the stack's object store (bucket
 # `qontinui-sccache`). Each agent / build machine runs its own local `sccache`
 # daemon configured to talk S3 to that bucket — the wire-level shared
@@ -19,11 +16,9 @@
 #      `/metrics` scraper. Coord sums these with per-machine local sccache
 #      stats it pulls from each runner / supervisor at scrape time.
 #
-# Phase 6 (cloud-burst CI workers) will additionally consume sccache as a
-# daemon inside containerized build slots — at that point this container
-# also runs `sccache --start-server` and CI containers point at it via
-# SCCACHE_ENDPOINT. For Phase 2 the daemon role is dormant; we still
-# expose the port so the wiring is in place when Phase 6 lands.
+# The entrypoint also starts an sccache server on 4226. It binds 127.0.0.1
+# inside the container and is not published (docker-compose.yml), so it is
+# dormant.
 #
 # Pins (D5 of plan 2026-11-22-fetches-stop-depending-on-upstreams): the base
 # image by digest and the sccache tarball by sha256, each with a

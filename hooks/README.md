@@ -7,17 +7,16 @@ must not block real work.
 
 ## What lives here
 
-| Script | Purpose | Phase 6 plan reference |
-|---|---|---|
-| `pre-checkout-coord-guard.sh` | Reject `git switch` / `git checkout <branch>` / `git reset --hard` when no live `Worktree` claim exists for the current working tree on this machine. | Item 1 — Worktree claims (Hard enforcement, 6.1) |
+| Script | Purpose |
+|---|---|
+| `pre-checkout-coord-guard.sh` | Reject `git switch` / `git checkout <branch>` / `git reset --hard` when no live `Worktree` claim exists for the current working tree on this machine. |
 
 ## Why these aren't real git hooks
 
 `pre-checkout-coord-guard.sh` is named after a hook git does not actually
 ship (`pre-checkout`). The closest native hooks are `post-checkout` (fires
 **after** HEAD already moved — too late to block) and `pre-commit` (fires
-on commit, not on checkout). The Phase 6 plan uses the name as a logical
-label.
+on commit, not on checkout). The name is a logical label.
 
 The script is therefore a **standalone wrapper** the caller invokes
 **before** the underlying git command. It does not run git itself — that
@@ -99,9 +98,8 @@ The script identifies the caller by `machine_id` (UUID), in this order:
    without an identity, so it lets the operation proceed and prints to
    stderr.
 
-This matches the identity model documented in the Phase 6 plan
-("Identity model" section) and the runner-side
-`~/.qontinui/machine.json` convention (one stable machine id per box).
+This matches the runner-side `~/.qontinui/machine.json` convention (one
+stable machine id per box).
 
 ## Endpoints used
 
@@ -179,15 +177,9 @@ unprefixed:
 POST <COORD_URL>/claims/acquire
 ```
 
-(The Phase 6 plan's "Endpoint prefix policy" anticipates a future cleanup
-that will re-mount the legacy `/claims/*` routes under `/coord/claims/*`
-with the bare paths kept as deprecated aliases. Until that lands, the
-acquire path is bare; the by-resource lookup is `/coord`-prefixed.)
+(The acquire path is bare; the by-resource lookup is `/coord`-prefixed.)
 
 ## References
 
-- Phase 6 plan: `D:/qontinui-root/tmp_coord_phase6_agent_coordination_hardening.md`
-  (Item 1 — Worktree claims, especially the "Naming note" and
-  "Enforcement" subsections)
-- Claim primitives: `D:/qontinui-root/qontinui-coord/src/claims.rs`
-  (lines 32-60 for `ClaimKind`, lines ~219+ for the Redis key shape)
+- Claim primitives: qontinui-coord `crates/coord/src/claims.rs` (`ClaimKind`;
+  its module doc gives the Redis key shape `claim:<kind>:<resource_key>`).
