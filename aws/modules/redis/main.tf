@@ -33,18 +33,26 @@ resource "aws_elasticache_parameter_group" "main" {
   name   = "qontinui-${var.environment}-redis7"
   family = "redis7"
 
-  # Match the local stack's eviction policy.
+  # coord's claims are authoritative here, so an evicted key is a silently
+  # lost claim: a full instance must refuse writes instead of evicting.
+  #
+  # Set by hand first: a ModifyCacheParameterGroup call at 2026-12-07T01:08:02Z
+  # set maxmemory-policy = noeviction on this group. Codified here per the
+  # aws-cli-authorized policy, item 5 ("brought under code").
   parameter {
     name  = "maxmemory-policy"
-    value = "allkeys-lru"
+    value = "noeviction"
   }
 
   # Keyspace notifications for expired keys ("E" keyevent channel, "x" expired
   # events). qontinui-coord's claims_expiry_watcher
   # (crates/coord/src/claims_expiry_watcher.rs) is written to subscribe to
-  # __keyevent@0__:expired and needs Ex. As of 2026-10-14 it does not subscribe
-  # in production: ElastiCache refuses its startup CONFIG GET (coord findings
-  # 048552d6 and d8a4bc44).
+  # __keyevent@0__:expired and needs Ex. Since qontinui-coord d471809e1
+  # (2026-10-22) and 8f2e2c14d it subscribes even when ElastiCache refuses its
+  # startup CONFIG GET: it confirms delivery with a probe key and logs
+  # "delivery verified", or "expiry delivery UNVERIFIED" after 30 s
+  # (crates/coord/src/claims_expiry_watcher.rs:36-56,1032 @ ed348a64d). The
+  # claims.expiry_sweep (bdd3a16c1, 2026-11-25) recovers missed expiries.
   #
   # Set by hand first: a ModifyCacheParameterGroup call at 2026-09-08T06:29:05Z
   # (CloudTrail) set notify-keyspace-events = "Ex" on this group. That change was
