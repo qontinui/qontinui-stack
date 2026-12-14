@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib.util
+import http.client
 import io
 import json
 import os
@@ -811,11 +812,13 @@ class MainPostFailureTests(unittest.TestCase):
 
     def test_a_failed_read_of_an_accepted_reply_is_still_posted(self):
         # Review round 5 A2: coord answered 2xx, then the reply body read fails.
-        resp = mock.MagicMock()
-        resp.__enter__.return_value.read.side_effect = TimeoutError("read timed out after 2xx")
-        code, _, err = self._post_with(lambda *a, **k: resp)
-        self.assertEqual(code, 0)
-        self.assertIn("posted; coord's response body could not be read", err)
+        for exc in (TimeoutError("read timed out after 2xx"), http.client.IncompleteRead(b"partial")):
+            with self.subTest(exc=type(exc).__name__):
+                resp = mock.MagicMock()
+                resp.__enter__.return_value.read.side_effect = exc
+                code, _, err = self._post_with(lambda *a, **k: resp)
+                self.assertEqual(code, 0)
+                self.assertIn("posted; coord's response body could not be read", err)
 
     def test_an_unset_token_exits_2_without_posting(self):
         code, urlopen, _ = self._post_with(AssertionError("must not post"), env={})
@@ -929,6 +932,10 @@ class ClassifyTerraformFailureTests(unittest.TestCase):
             ("The security token included in the request is invalid", 5),
             ("validating provider credentials: retrieving caller identity", 5),
             ("configuring Terraform AWS Provider: no usable credential chain", 5),
+            # Negative pins for the two multi-needle rows (review round 6 A1):
+            # dropping the second needle would misreport these as credentials.
+            ("configuring Terraform AWS Provider: invalid AWS Region: x", 1),
+            ("SSO session not configured for profile x", 1),
         ):
             with self.subTest(heading=heading):
                 self.assertEqual(tpd.classify_terraform_failure(_diag(heading), "plan"), code)
