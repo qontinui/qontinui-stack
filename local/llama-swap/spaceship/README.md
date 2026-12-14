@@ -49,12 +49,13 @@ No single in-repo deploy location gets both right. This standalone compose uses
 `docker-compose.yml` publishes `127.0.0.1:8100:8100`, not `8100:8100`. The
 all-interface publish exposed an unauthenticated llama-swap (and the vLLM 0.19.0
 behind it: 60 OSV advisories, one critical auth bypass) to the LAN and to the
-tailnet. No off-box consumer was observed (no ESTABLISHED peer on :8100, an empty
-llama-swap log for 96 h, `{"running":[]}`); the 2026-10-13 image plan's 31-minute
-sample found only loopback clients as well. These readings, and the advisory count,
-are recorded in qontinui-dev-notes plan
-`2026-12-07-spaceship-llama-swap-serves-a-vllm-with-sixty-advisories` (Problem,
-Phase 0). Changed by session
+tailnet. No off-box consumer was observed: the live instance's llama-swap log was
+empty for 96 h before the change (coord finding d03c4670), `GET /running` returned
+`{"running":[]}` (plan `2026-12-07-spaceship-llama-swap-serves-a-vllm-with-sixty-advisories`,
+Problem P7, 06:22Z), and the 2026-10-13 image plan's 31-minute ESTABLISHED sample
+(`plans/2026-10-13-image-generation-and-visual-judgment.md`, row 7) found only
+loopback clients, with Docker Desktop's proxy visibility unverified there. The
+advisory count is in the same plan's title and Problem P6/P7. Changed by session
 42a9697a-f90a-4feb-b92f-4a0fcecabdc4 (in-house services extension, triage T35);
 the previous file is `docker-compose.yml.bak-2026-12-07-before-loopback` in the
 box's export directory. Verify after any redeploy:
@@ -118,10 +119,12 @@ An export takes effect only on a recreate. Run the recreate right after the
 export, never later (a restart between the two would serve a half-applied spec):
 
 ```bash
-docker compose -p llama-swap -f D:/qontinui-root/.deploy/llama-swap/docker-compose.yml up -d
+docker compose -p llama-swap -f D:/qontinui-root/.deploy/llama-swap/docker-compose.yml up -d --force-recreate
 ```
 
-Use `-p llama-swap` so it replaces the running container rather than spawning a
+Use `--force-recreate`: the image runs llama-swap without `--watch-config`, so a
+config-only export or rollback (same image, same compose) is otherwise never
+applied. Use `-p llama-swap` so it replaces the running container rather than spawning a
 parallel stack (port conflict on 8100).
 
 ## Changing the spec

@@ -18,11 +18,12 @@
 # caused an empty /models (worktree deploy) and a paddleocr-less config
 # (stale-branch deploy). Absolute paths here remove that coupling.
 #
-# Image: the canonical #5+#57 build (reproducible-from-source). Config: a
-# copy of origin/main's config.yaml (includes the paddleocr OpenAI-shim).
+# Image and config provenance: README.md "What this deploys" (the config is
+# qontinui ce25a2b's, and is never refreshed from qontinui wholesale).
 # Reuses the existing hf-cache volume so cached VLM weights aren't re-pulled.
 #
-# Deploy:  docker compose -p llama-swap -f <this file> up -d
+# Deploy:  docker compose -p llama-swap -f <this file> up -d --force-recreate
+#          (the image runs llama-swap without --watch-config; README "How the box runs this spec")
 services:
   llama-swap:
     image: qontinui-llama-swap:pre-2026-12-07
