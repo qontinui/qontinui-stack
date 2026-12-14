@@ -809,6 +809,14 @@ class MainPostFailureTests(unittest.TestCase):
         self.assertEqual(seen, [("POST", "/coord/infra/plan-drift")])
         self.assertIn("rejected the post: 302", err.getvalue())
 
+    def test_a_failed_read_of_an_accepted_reply_is_still_posted(self):
+        # Review round 5 A2: coord answered 2xx, then the reply body read fails.
+        resp = mock.MagicMock()
+        resp.__enter__.return_value.read.side_effect = TimeoutError("read timed out after 2xx")
+        code, _, err = self._post_with(lambda *a, **k: resp)
+        self.assertEqual(code, 0)
+        self.assertIn("posted; coord's response body could not be read", err)
+
     def test_an_unset_token_exits_2_without_posting(self):
         code, urlopen, _ = self._post_with(AssertionError("must not post"), env={})
         self.assertEqual(code, 2)
@@ -914,6 +922,13 @@ class ClassifyTerraformFailureTests(unittest.TestCase):
             ("Missing required provider", 3),
             ("Module source has changed", 3),
             ("Module version requirements have changed", 3),
+            # One heading per credential row that matches ONLY that row, so
+            # deleting any single row turns this red (review round 5 A1).
+            ("reading S3 Bucket (x): api error ExpiredToken", 5),
+            ("reading S3 Bucket (x): api error InvalidClientTokenId", 5),
+            ("The security token included in the request is invalid", 5),
+            ("validating provider credentials: retrieving caller identity", 5),
+            ("configuring Terraform AWS Provider: no usable credential chain", 5),
         ):
             with self.subTest(heading=heading):
                 self.assertEqual(tpd.classify_terraform_failure(_diag(heading), "plan"), code)
