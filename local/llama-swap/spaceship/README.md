@@ -46,11 +46,14 @@ No single in-repo deploy location gets both right. This standalone compose uses
   `qontinui-imagegen` (its capability is not armed on this box) and
   `Aria-UI/Aria-UI-base` (OOMs on the 32 GB GPU); `Aria-UI/Aria-UI-context-aware`
   was already absent from the source. Every kept entry's weights are licensed
-  Apache-2.0.
-  The pre-2026-12-07 config (qontinui `ce25a2b`, blob
-  `c6e0d80b0d9a9ad2bbeb0b43d9dff556c8ff9084`) is this directory's previous
-  commit.
-- **Weights:** `/models` ← absolute `D:/qontinui-root/models` (grounding-v1/v5);
+  Apache-2.0, as read from each Hub card's `license` field on 2026-12-14
+  (grounding-v1/v5 take their base model UI-TARS-1.5-7B's; the list is in the
+  qontinui-stack PR that moved the spec to this image).
+  The pre-2026-12-07 config is qontinui `ce25a2b`'s, blob
+  `c6e0d80b0d9a9ad2bbeb0b43d9dff556c8ff9084`; find its commit here with
+  `git log --find-object=c6e0d80b0d9a9ad2bbeb0b43d9dff556c8ff9084 -- local/llama-swap/spaceship/config.yaml`.
+- **Weights:** `/models` ← absolute `D:/qontinui-root/models` (grounding-v1/v5,
+  and `gguf/` for the three llama-server entries);
   HF-cached models reuse the existing `llama-swap_llama-swap-hf-cache` volume.
 
 ## Listener: loopback only (since 2026-12-07)
@@ -78,8 +81,9 @@ The ports item carries `# bind: loopback; auth: none`, the grammar
 
 Giving another fleet box access to this GPU is a separate decision: it needs an
 authenticated door (the fleet-capacity plan's split-out Phase 5), not a wider bind.
-`QONTINUI_IMAGEGEN_LISTENER=loopback` is deliberately NOT set here: the deployed image
-predates the image facade, and arming the facade belongs to the image plan's own step.
+`QONTINUI_IMAGEGEN_LISTENER=loopback` is deliberately NOT set here: `qontinui-imagegen`
+is dropped from the render (its capability is not armed on this box), and arming it
+belongs to the image plan's own step.
 
 ## How the box runs this spec
 

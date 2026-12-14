@@ -132,12 +132,16 @@ def check_listener(compose: str) -> list[str]:
     return errors
 
 
-def check_image(compose: str) -> list[str]:
-    images = [
+def _compose_images(compose: str) -> list[str]:
+    return [
         _split_comment(line.strip()[len("image:"):].strip())[0].strip("\"'")
         for line in compose.splitlines()
         if not _is_comment_or_blank(line) and line.strip().startswith("image:")
     ]
+
+
+def check_image(compose: str) -> list[str]:
+    images = _compose_images(compose)
     if len(images) != 1:
         return [f"expected exactly one image:, found {images}"]
     if not IMAGE_RE.match(images[0]):
@@ -228,11 +232,7 @@ def check_no_capability(config: str) -> list[str]:
 
 
 def compose_image(compose: str) -> str | None:
-    images = [
-        _split_comment(line.strip()[len("image:"):].strip())[0].strip("\"'")
-        for line in compose.splitlines()
-        if not _is_comment_or_blank(line) and line.strip().startswith("image:")
-    ]
+    images = _compose_images(compose)
     return images[0] if len(images) == 1 else None
 
 
@@ -262,7 +262,7 @@ def check_rendered_from_image_sha(compose: str, config: str) -> list[str]:
 
 
 def check_dropped_entries(config: str) -> list[str]:
-    entries = model_entries(config)
+    entries = {name.strip("\"'") for name in model_entries(config)}
     return [f"entry {name!r} is served" for name in DROPPED_ENTRIES if name in entries]
 
 
@@ -384,6 +384,8 @@ class LocalLlamaSwapSpec(unittest.TestCase):
         for compose, config in (
             (tag, "models:\n"),
             (tag, src + RENDERED_MARKER + "\n"),
+            (tag, "# hand-written\n" + src + "models:\n"),
+            (tag, RENDERED_MARKER + "\nmodels:\n"),
             (tag, RENDERED_MARKER + "\n" + other),
             ("    image: qontinui-llama-swap:pre-2026-12-07\n", good),
         ):
@@ -396,6 +398,7 @@ class LocalLlamaSwapSpec(unittest.TestCase):
         for name in DROPPED_ENTRIES:
             with self.subTest(name=name):
                 self.assertTrue(check_dropped_entries(f"models:\n  {name}:\n    cmd: x\n"))
+                self.assertTrue(check_dropped_entries(f'models:\n  "{name}":\n    cmd: x\n'))
 
     def test_the_spec_deploys_the_audited_build(self) -> None:
         self.assertEqual(check_audited_build(self.compose, self.config), [])
