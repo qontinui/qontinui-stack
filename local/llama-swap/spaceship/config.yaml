@@ -1,12 +1,12 @@
 # RENDERED by docker/llama-swap/render_deploy_config.py - do not edit; re-render instead.
-# source: 6e4a2d8d9115b3c0a5475b012c22abc61ea50372:docker/llama-swap/config.yaml blob 4da16dee99e0b5e5ec59370137aa43e2f4ecf8e0; dropped: qontinui-imagegen, Aria-UI/Aria-UI-base; absent: Aria-UI/Aria-UI-context-aware; rendered_at: 2026-12-14T11:18:30Z
+# source: 18a180dcf20081276877461b319bc5f374f3e089:docker/llama-swap/config.yaml blob 9db71830f28ae0d765a24ddb75b378f863a95c47; dropped: qontinui-imagegen, Aria-UI/Aria-UI-base; absent: Aria-UI/Aria-UI-context-aware; rendered_at: 2026-12-15T12:36:00Z
 healthCheckTimeout: 900
 logLevel: info
 logToStdout: both
 startPort: 5800
 models:
   ByteDance-Seed/UI-TARS-2B-SFT:
-    cmd: "/opt/venvs/vllm/bin/vllm serve ByteDance-Seed/UI-TARS-2B-SFT --host 127.0.0.1 --port ${PORT} --dtype bfloat16 --max-model-len 4096 --trust-remote-code\n"
+    cmd: "/opt/venvs/vllm/bin/vllm serve ByteDance-Seed/UI-TARS-2B-SFT --host 127.0.0.1 --port ${PORT} --dtype bfloat16 --max-model-len 8192 --trust-remote-code\n"
     proxy: http://127.0.0.1:${PORT}
     checkEndpoint: /health
     ttl: 300
@@ -14,7 +14,7 @@ models:
     aliases:
     - ui-tars-2b
   ByteDance-Seed/UI-TARS-7B-SFT:
-    cmd: "/opt/venvs/vllm/bin/vllm serve ByteDance-Seed/UI-TARS-7B-SFT --host 127.0.0.1 --port ${PORT} --dtype bfloat16 --max-model-len 4096 --trust-remote-code\n"
+    cmd: "/opt/venvs/vllm/bin/vllm serve ByteDance-Seed/UI-TARS-7B-SFT --host 127.0.0.1 --port ${PORT} --dtype bfloat16 --max-model-len 8192 --trust-remote-code\n"
     proxy: http://127.0.0.1:${PORT}
     checkEndpoint: /health
     ttl: 300
@@ -22,7 +22,7 @@ models:
     aliases:
     - ui-tars-7b
   ByteDance-Seed/UI-TARS-1.5-7B:
-    cmd: "/opt/venvs/vllm/bin/vllm serve ByteDance-Seed/UI-TARS-1.5-7B --host 127.0.0.1 --port ${PORT} --dtype bfloat16 --max-model-len 4096 --trust-remote-code\n"
+    cmd: "/opt/venvs/vllm/bin/vllm serve ByteDance-Seed/UI-TARS-1.5-7B --host 127.0.0.1 --port ${PORT} --dtype bfloat16 --max-model-len 8192 --trust-remote-code\n"
     proxy: http://127.0.0.1:${PORT}
     checkEndpoint: /health
     ttl: 300
