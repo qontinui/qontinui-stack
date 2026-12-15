@@ -11,14 +11,19 @@
 #   dump.sh clean RUN                  delete s3://<blob>/prodmove/RUN/ (ask-first:
 #                                      run it only after the restore is verified)
 #
-# RUN defaults to a UTC timestamp and is printed; pass the same RUN to fetch.
+# RUN (a UTC timestamp like 20261215T180000Z) defaults to now for rds and
+# jetstream and is printed; fetch and clean require it.
 # Every step's wall time goes to the runbook's Phase 5 table.
 here="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=lib.sh
 . "$here/lib.sh"
 
 cmd="${1:-}"; shift || true
-run="${1:-$(date -u +%Y%m%dT%H%M%SZ)}"; [ $# -gt 0 ] && shift
+if [ $# -gt 0 ] && [ "${1#-}" = "$1" ]; then run="$1"; shift
+else
+  case "$cmd" in fetch|clean) die "dump.sh $cmd needs the RUN the export printed" ;; esac
+  run="$(date -u +%Y%m%dT%H%M%SZ)"
+fi
 case "$run" in *[!0-9TZ]*) die "RUN must look like 20261215T180000Z, got $run" ;; esac
 require_prod_account
 t0=$(date +%s)

@@ -99,7 +99,15 @@ def collect_env(services: list[str]) -> dict:
 
 
 def presign(bucket: str, prefix: str, exclude: list[str], expires: int) -> list[dict]:
-    s3 = _session().client("s3")
+    session = _session()
+    creds = session.get_credentials()
+    if creds is not None and creds.get_frozen_credentials().token:
+        # A URL signed with temporary credentials (SSO, an assumed role) dies
+        # when they do, whatever ExpiresIn says. fetch.sh skips finished files,
+        # so re-running `dump.sh fetch RUN` with fresh credentials resumes.
+        print("aws_helpers: WARNING: temporary credentials; the URLs expire with them, not after "
+              f"{expires}s. Re-run `dump.sh fetch RUN` to resume if the download outlives them.", file=sys.stderr)
+    s3 = session.client("s3")
     out = []
     for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
         for o in page.get("Contents", []):

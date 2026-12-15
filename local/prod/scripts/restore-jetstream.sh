@@ -17,10 +17,15 @@ dst=/data/prod/nats
 [ -s "$tarf" ] || { echo "restore-jetstream: $tarf missing" >&2; exit 2; }
 dc() { docker compose -f "$here/../docker-compose.yml" --env-file /data/prod/secrets/compose.env "$@"; }
 start=$(date +%s)
-dc stop nats 2>/dev/null || true
+dc stop nats
+if [ "$(docker inspect -f '{{.State.Running}}' qontinui-prod-nats 2>/dev/null || echo false)" = true ]; then
+  echo "restore-jetstream: nats is still running; refusing to move its store" >&2; exit 1
+fi
 if [ -d "$dst" ] && [ -n "$(ls -A "$dst" 2>/dev/null)" ]; then
-  mv "$dst" "$dst.before-$run"
-  echo "restore-jetstream: previous store kept at $dst.before-$run"
+  keep="$dst.before-$run"
+  [ ! -e "$keep" ] || keep="$keep.$(date -u +%Y%m%dT%H%M%SZ)"
+  mv "$dst" "$keep"
+  echo "restore-jetstream: previous store kept at $keep"
 fi
 install -d "$dst"
 tar -C "$dst" -xf "$tarf"

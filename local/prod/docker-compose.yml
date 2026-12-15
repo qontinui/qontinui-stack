@@ -63,7 +63,13 @@ services:
       object-store-init:
         condition: service_completed_successfully
     volumes:
-      - /data/prod/coord/mirrors:/var/lib/qontinui-coord/mirrors
+      # create_host_path false: if the LUKS volume is not mounted, refuse to start
+      # rather than create /data/prod/coord/mirrors on the unencrypted disk underneath it.
+      - type: bind
+        source: /data/prod/coord/mirrors
+        target: /var/lib/qontinui-coord/mirrors
+        bind:
+          create_host_path: false
     stop_grace_period: 60s
 
   web:
@@ -119,32 +125,30 @@ services:
     container_name: qontinui-prod-redis
     # The two parameters coord depends on, as ElastiCache's qontinui-staging-redis7
     # group sets them: allkeys-lru, and Ex keyspace events (claims_expiry_watcher).
+    # The password goes into a config file written by the shell's printf builtin,
+    # never onto a process's command line (host `ps` shows container processes,
+    # and this host runs CI and agent jobs).
+    entrypoint: ["/bin/sh", "-c"]
     command:
-      - redis-server
-      - --appendonly
-      - "no"
-      - --save
-      - ""
-      - --maxmemory
-      - 4gb
-      - --maxmemory-policy
-      - allkeys-lru
-      - --notify-keyspace-events
-      - Ex
-      - --requirepass
-      - ${REDIS_PASSWORD:?set REDIS_PASSWORD in /data/prod/secrets/compose.env}
+      - |
+        umask 077
+        printf 'requirepass "%s"\n' "$$REDIS_PASSWORD" > /tmp/redis.conf
+        exec redis-server /tmp/redis.conf --appendonly no --save "" --maxmemory 4gb --maxmemory-policy allkeys-lru --notify-keyspace-events Ex
     healthcheck:
-      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
       interval: 10s
       timeout: 5s
       retries: 5
     environment:
-      REDIS_PASSWORD: ${REDIS_PASSWORD:?}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD in /data/prod/secrets/compose.env}
 
   # Single node with JetStream, as ECS runs it (aws/modules/nats: `nats-server -m
-  # 8222 -js -sd /data --user qontinui_client --pass $NATS_PASSWORD`). The store
-  # copied from EFS at cutover lands in /data/prod/nats. 2.15.3 is newer than the
-  # build ECS runs, and a newer server reads an older store.
+  # 8222 -js -sd /data --user qontinui_client --pass $NATS_PASSWORD`), but with
+  # the password in a config file: nats-server resolves `$NATS_PASSWORD` from its
+  # environment, so it is never on the command line. The store copied from EFS
+  # at cutover lands in /data/prod/nats. ECS runs the floating `nats:2-alpine`,
+  # whose running digest matched no current 2.x tag on 2026-12-15 (an older 2.x);
+  # a newer server reads an older store.
   nats:
     restart: unless-stopped
     pids_limit: 4096
@@ -158,11 +162,25 @@ services:
     image: nats:2.15.3-alpine@sha256:558394a23dd3c36f2d3a64b51865fd09908010e80a542cea5e75c2af543ed62a # released: 2026-11-12 pinned: 2026-12-15
     container_name: qontinui-prod-nats
     entrypoint: ["/bin/sh", "-c"]
-    command: ["exec nats-server -m 8222 -js -sd /data --user qontinui_client --pass \"$$NATS_PASSWORD\""]
+    command:
+      - |
+        cat > /tmp/nats.conf <<'CONF'
+        port: 4222
+        http_port: 8222
+        jetstream { store_dir: "/data" }
+        authorization { user: qontinui_client, password: $$NATS_PASSWORD }
+        CONF
+        exec nats-server -c /tmp/nats.conf
     environment:
       NATS_PASSWORD: ${NATS_PASSWORD:?set NATS_PASSWORD in /data/prod/secrets/compose.env}
     volumes:
-      - /data/prod/nats:/data
+      # create_host_path false: if the LUKS volume is not mounted, refuse to start
+      # rather than create /data/prod/nats on the unencrypted disk underneath it.
+      - type: bind
+        source: /data/prod/nats
+        target: /data
+        bind:
+          create_host_path: false
     healthcheck:
       test: ["CMD", "wget", "-q", "-O-", "http://localhost:8222/healthz"]
       interval: 10s
@@ -198,7 +216,13 @@ services:
       VGW_VIRTUAL_DOMAIN: object-store
     # ext4 on the LUKS volume supports user xattrs, so no metadata sidecar.
     volumes:
-      - /data/prod/s3/data:/data
+      # create_host_path false: if the LUKS volume is not mounted, refuse to start
+      # rather than create /data/prod/s3/data on the unencrypted disk underneath it.
+      - type: bind
+        source: /data/prod/s3/data
+        target: /data
+        bind:
+          create_host_path: false
     networks:
       qontinui-prod:
         aliases:

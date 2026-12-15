@@ -67,30 +67,41 @@ One-time setup (Phase 1, mostly done on 2026-12-15; see the runbook):
 # Nilan, from a clone of this repo (a Linux clone: a Windows checkout has CRLF)
 sudo local/prod/install.sh --prepare-volume 1500
 sudo local/postgres/install.sh --config /root/qontinui-pg.conf
-sudo local/prod/install.sh
+sudo local/prod/install.sh          # units, drop-ins, network, directories; starts nothing
 # spaceship
 terraform -chdir=aws/staging apply -target=module.nilan_service_users
 local/prod/scripts/iam-keys.sh
 local/prod/scripts/pull-images.sh
 local/prod/scripts/env-from-ecs.sh
-# Nilan
-sudo local/prod/install.sh --enable && sudo local/prod/install.sh --check
+# Nilan: the stateful pieces only, to prove them; coord and web stay stopped
+cd /opt/qontinui-prod/local/prod
+sudo docker compose --env-file /data/prod/secrets/compose.env up -d redis nats object-store object-store-init
+sudo /opt/qontinui-prod/local/prod/install.sh --check
 ```
 
-Rehearsal (Phase 2), with production still serving:
+**coord and web stay stopped until the cutover.** Their env files carry
+production's live credentials (GitHub App, pager, mail). A coord started
+against an empty database or a rehearsal copy would run its workers beside the
+one in AWS and act on GitHub and the pager a second time, from the wrong state.
+`restore.sh` refuses to run while either container runs.
+
+Rehearsal (Phase 2), with production still serving. RUN is a UTC timestamp,
+and later steps take the one `dump.sh rds` printed:
 
 ```bash
-local/prod/scripts/dump.sh rds R1
-local/prod/scripts/dump.sh jetstream R1 --live
-local/prod/scripts/dump.sh fetch R1
-ssh nilan sudo systemd-run --unit prodmove-restore-R1 --slice prod.slice \
-  /opt/qontinui-prod/local/prod/scripts/restore.sh R1 --replace
+local/prod/scripts/dump.sh rds 20261216T090000Z
+local/prod/scripts/dump.sh jetstream 20261216T090000Z --live
+local/prod/scripts/dump.sh fetch 20261216T090000Z
+ssh nilan sudo systemd-run --unit prodmove-restore-20261216T090000Z --slice prod.slice \
+  /opt/qontinui-prod/local/prod/scripts/restore.sh 20261216T090000Z --replace
 local/prod/scripts/sync-buckets.sh D:/prodmove-buckets
 ```
 
 The cutover (Phase 5) is the same sequence inside the announced window, with
-coord and web scaled to 0 and NATS stopped first. `restore.sh` then runs with
-`--strict-counts`, and Cloudflare DNS is switched to the tunnel last. The
+coord and web scaled to 0 in ECS and NATS stopped first. `restore.sh` runs
+with `--strict-counts`; then `sudo touch /data/prod/SERVING` (from here on
+`restore.sh --replace` refuses: `qontinui_db` is production) and
+`sudo install.sh --enable`. Cloudflare DNS switches to the tunnel last. The
 runbook's checklist gives every step and its go/no-go reading.
 
 ## Things that look wrong but are deliberate
@@ -104,7 +115,19 @@ runbook's checklist gives every step and its go/no-go reading.
 - **web's `REDIS_URL` is not overridden.** web uses Upstash, which stays.
 - **Postgres listens on `172.30.0.1`**, the gateway of the external
   `qontinui-prod` docker network, so containers reach it at a fixed address
-  without host networking. pg_hba admits that /24 with scram.
+  without host networking. pg_hba admits that /24 with scram. The address
+  exists only once dockerd has made the bridge, so the Postgres unit's drop-in
+  orders it after docker (`systemd/postgresql@16-qontinui.service.d/`). The
+  listen address and the /24 come from Nilan's `/root/qontinui-pg.conf`
+  (`tailnet_cidrs`), which holds secrets and is not in git; the runbook
+  records the values.
+- **docker starts after the volume mount, but does not require it.** CI on
+  this host needs docker even if the volume cannot be unlocked. The prod
+  containers then fail to start, because their bind mounts set
+  `create_host_path: false` and the directories exist only inside the volume.
+- **Redis and NATS read their passwords from a config file** written inside
+  the container by a shell builtin, so neither password is on a command line
+  that the host's `ps` shows.
 - **`TUNNEL_TOKEN` is the one secret that is not `:?`.** A required token would
   stop the stack before a tunnel exists. `COMPOSE_PROFILES=tunnel` is set
   together with the token (`set-compose-env.sh --tunnel-token`).
