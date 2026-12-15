@@ -797,11 +797,9 @@ header file and never on argv:
          -H @\"\$hdr\" -H 'Content-Type: application/json' \\
          -d '{\"kind\":\"worktree\",\"resource_key\":\"$canonical_path\",\"machine_id\":\"$machine_id\"}'; rm -f \"\$hdr\"
     (mktemp creates the file 0600. A device JWT lives about 4 h. On a qontinui
-    fleet box, source qontinui-claude-config's scripts/lib/coord-tenant-credential.sh
-    and pass the header file \`ctc_stage_for_tenant <tenant>\` prints as -H @<file>
-    in place of \$hdr. To keep the claim alive afterwards, run
-    scripts/coord-claim-heartbeat.sh start --ledger <f>, then
-    add --ledger <f> --kind worktree --key <path> --ttl <ttl_seconds from the acquire>.)" \
+    fleet box, qontinui-claude-config's scripts/lib/coord-tenant-credential.sh
+    stages a fresh credential and scripts/coord-claim-heartbeat.sh keeps a claim
+    alive; each file's header is its usage contract.)" \
     "none"
 fi
 
