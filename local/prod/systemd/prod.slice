@@ -1,0 +1,10 @@
+[Unit]
+Description=Qontinui production (coord, web, Postgres) - reserved share over CI and agent slices
+Documentation=file:///opt/qontinui-prod/local/prod/README.md
+
+[Slice]
+# CI and agent slices run at the default weight 100; production wins any
+# contention for CPU and I/O by 10:1 and keeps 64G of memory from reclaim.
+CPUWeight=1000
+IOWeight=1000
+MemoryMin=64G
