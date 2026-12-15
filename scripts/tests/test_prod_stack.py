@@ -62,10 +62,23 @@ class Compose(unittest.TestCase):
         self.assertNotRegex(COMPOSE, r"(?m)^\s*<<:", "test_published_ports cannot read ports through a merge key")
 
     def test_ports_publish_on_loopback_only(self) -> None:
+        found = []
         for name, block in SERVICES.items():
-            for item in re.findall(r'^\s+- "?([^"\n]+)"?\s*$', block.split("ports:", 1)[1], re.M) if "ports:" in block else []:
-                if re.match(r"^[\d.:\[\]]+:\d+:\d+", item):
-                    self.assertRegex(item, r"^(127\.0\.0\.1|\[::1\]):", f"{name} publishes {item} beyond loopback")
+            if "\n    ports:\n" not in "\n" + block:
+                continue
+            for line in block.split("    ports:\n", 1)[1].splitlines():
+                if not line.startswith("      - "):
+                    break  # end of the ports list
+                item = line[len("      - "):].split("#", 1)[0].strip().strip("\"'")
+                found.append((name, item))
+                # Every form that does not name a loopback host (`9100:9000`,
+                # `9000`, `0.0.0.0:...`, a variable) publishes beyond it.
+                self.assertRegex(item, r"^(127\.0\.0\.1|\[::1\]):\d+:\d+$", f"{name} publishes {item} beyond loopback")
+        self.assertEqual({n for n, _ in found}, {"object-store", "edge"}, found)
+
+    def test_loopback_check_rejects_the_bare_form(self) -> None:
+        for bad in ("9100:9000", "9000", "0.0.0.0:9100:9000", "${BIND}:9100:9000"):
+            self.assertNotRegex(bad, r"^(127\.0\.0\.1|\[::1\]):\d+:\d+$")
 
     def test_interpolated_secrets_are_required(self) -> None:
         for var in re.findall(r"\$\{([A-Z_][A-Z0-9_]*)([^}]*)\}", COMPOSE):

@@ -87,7 +87,7 @@ for svc in coord web; do
     echo "receive-env: $svc: all $(wc -l < "$S/$svc.digests") variables arrive intact"
   else
     echo "receive-env: $svc: these variables do NOT arrive intact (names only):" >&2
-    diff <(sort "$S/$svc.digests") <(printf '%s\n' "$got" | sort) | sed -n 's/^< \([^ ]*\) .*/  \1/p' | sort -u >&2
+    { diff <(sort "$S/$svc.digests") <(printf '%s\n' "$got" | sort) | sed -n 's/^< \([^ ]*\) .*/  \1/p' | sort -u >&2; } || true
     fail=1
   fi
 done

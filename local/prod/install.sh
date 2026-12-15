@@ -27,7 +27,14 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
 OPT=/opt/qontinui-prod
-UNITS=(prod.slice qontinui-prod.service qontinui-prod-logical-dump.service qontinui-prod-logical-dump.timer)
+# Paths under systemd/ and /etc/systemd/system/. The drop-ins put Postgres in
+# prod.slice and after docker (it listens on the docker bridge gateway), and
+# start docker after the volume is mounted. A daemon-reload applies them; docker
+# itself is never restarted here (CI runs on it), so its ordering takes effect
+# at the next boot.
+UNITS=(prod.slice qontinui-prod.service qontinui-prod-logical-dump.service qontinui-prod-logical-dump.timer
+  postgresql@16-qontinui.service.d/40-after-mount.conf postgresql@16-qontinui.service.d/50-prod-slice.conf
+  docker.service.d/40-after-prod-volume.conf)
 NET=qontinui-prod
 SUBNET=172.30.0.0/24
 GATEWAY=172.30.0.1
@@ -70,7 +77,9 @@ prepare_volume() {
   if [ "$DRY" = 1 ] || ! cryptsetup isLuks "$VOL_IMG"; then
     run cryptsetup luksFormat --type luks2 --batch-mode --key-file "$VOL_KEY" "$VOL_IMG"
     if [ "$DRY" = 0 ]; then
-      ( umask 077; head -c 24 /dev/urandom | base64 > "$PASS_FILE" )
+      # No trailing newline: luksAddKey takes every byte of a key file, while a
+      # passphrase typed at the prompt arrives without the newline.
+      ( umask 077; head -c 24 /dev/urandom | base64 | tr -d '\n' > "$PASS_FILE" )
       cryptsetup luksAddKey --key-file "$VOL_KEY" "$VOL_IMG" "$PASS_FILE"
       say "offline passphrase written to $PASS_FILE (0600 root): copy it offline, then delete it here"
     fi
@@ -108,7 +117,7 @@ install_all() {
   run mv "$OPT.new" "$OPT"
   run rm -rf "$OPT.old"
   say "units"
-  for u in "${UNITS[@]}"; do run install -m 0644 "$HERE/systemd/$u" "/etc/systemd/system/$u"; done
+  for u in "${UNITS[@]}"; do run install -D -m 0644 "$HERE/systemd/$u" "/etc/systemd/system/$u"; done
   run systemctl daemon-reload
   say "docker network $NET ($SUBNET)"
   if docker network inspect "$NET" >/dev/null 2>&1; then

@@ -7,7 +7,10 @@
 # qontinui-staging-session-output-cold-ad2c0776: `aws s3 sync` from AWS into
 # STAGING_DIR on this machine, then `aws s3 sync` from there into the local
 # store through an ssh tunnel to its loopback-only port. Re-running copies only
-# what changed, so the rehearsal does the bulk and the cutover the delta.
+# what changed, so the rehearsal does the bulk and the cutover the delta. Both
+# legs pass --delete, so an object deleted or expired in AWS since the last run
+# is deleted here too and the counts compare like with like. STAGING_DIR keeps
+# a full copy of both buckets on this machine: delete it after the cutover.
 #
 # The local store's key is the qontinui-prod-coord IAM key pair; it is read from
 # Nilan into the environment of the one upload command, never onto disk here.
@@ -28,7 +31,7 @@ kill -0 "$tunnel" 2>/dev/null || die "ssh tunnel to the local object store did n
 for b in qontinui-staging-blob-3eb4c9bd qontinui-staging-session-output-cold-ad2c0776; do
   t0=$(date +%s)
   say "$b: AWS -> $stage/$b"
-  aws s3 sync --only-show-errors --exclude "$PRODMOVE_PREFIX/*" "s3://$b" "$stage/$b"
+  aws s3 sync --only-show-errors --delete --exclude "$PRODMOVE_PREFIX/*" "s3://$b" "$stage/$b"
   say "$b: $stage/$b -> local store"
   (
     creds="$(ssh -o BatchMode=yes "$PROD_HOST" "sudo jq -r '.AccessKey.AccessKeyId, .AccessKey.SecretAccessKey' $PROD_SECRETS/iam-coord.json")"
@@ -37,7 +40,7 @@ for b in qontinui-staging-blob-3eb4c9bd qontinui-staging-session-output-cold-ad2
     export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
     unset AWS_PROFILE AWS_SESSION_TOKEN
     export AWS_REQUEST_CHECKSUM_CALCULATION=when_required AWS_RESPONSE_CHECKSUM_VALIDATION=when_required
-    aws s3 sync --only-show-errors --endpoint-url "http://127.0.0.1:$port" "$stage/$b" "s3://$b"
+    aws s3 sync --only-show-errors --delete --endpoint-url "http://127.0.0.1:$port" "$stage/$b" "s3://$b"
     n_local="$(aws s3 ls --recursive --endpoint-url "http://127.0.0.1:$port" "s3://$b" | wc -l)"
     printf '%s\n' "$n_local" > "$stage/.$b.local-count"
   )

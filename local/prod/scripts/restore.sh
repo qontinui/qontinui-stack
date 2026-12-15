@@ -15,7 +15,14 @@
 #    between the count and the dump snapshot, so mismatches are reported only;
 #    --strict-counts (the cutover, writes stopped) fails on any.
 # Every pg_restore error is listed; any not matching a known-benign RDS pattern
-# fails the run. Run detached: on_prod_detached prodmove-restore-RUN restore.sh RUN.
+# fails the run, and so does a non-zero pg_restore exit that left no error line
+# (a kill or an OOM). Run detached: on_prod_detached prodmove-restore-RUN restore.sh RUN.
+#
+# Refuses while the stack's coord or web container runs: they would write into
+# the database while it is dropped and refilled, and a coord started on a
+# rehearsal copy acts on production's GitHub, pager and mail with stale state.
+# Refuses --replace once /data/prod/SERVING exists (the cutover creates it: from
+# then on qontinui_db IS production, and only its removal by hand re-arms this).
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 run="${1:?usage: restore.sh RUN [--replace] [--strict-counts]}"; shift
@@ -23,6 +30,14 @@ replace=0; strict=0
 for a in "$@"; do case "$a" in --replace) replace=1 ;; --strict-counts) strict=1 ;; *) echo "restore: unknown $a" >&2; exit 2 ;; esac; done
 dir=/data/prod/transfer/$run
 [ "$(id -u)" = 0 ] || { echo "restore: run as root" >&2; exit 2; }
+for c in qontinui-prod-coord qontinui-prod-web; do
+  if [ "$(docker inspect -f '{{.State.Running}}' "$c" 2>/dev/null || echo false)" = true ]; then
+    echo "restore: $c is running; stop coord and web first (docker compose stop coord web)" >&2; exit 2
+  fi
+done
+if [ "$replace" = 1 ] && [ -e /data/prod/SERVING ]; then
+  echo "restore: /data/prod/SERVING exists: qontinui_db is production; --replace refused" >&2; exit 2
+fi
 for f in roles.sql counts.tsv db/toc.dat; do [ -s "$dir/$f" ] || { echo "restore: $dir/$f missing" >&2; exit 2; }; done
 psql_pg() { runuser -u postgres -- psql -X -q -v ON_ERROR_STOP=1 "$@"; }
 start=$(date +%s)
@@ -54,6 +69,11 @@ grep -E '^pg_restore: error:' "$dir/restore.err" > "$dir/restore.errors" || true
 grep -vE "$benign" "$dir/restore.errors" > "$dir/restore.unexpected" || true
 echo "restore: $(wc -l < "$dir/restore.errors") errors, $(wc -l < "$dir/restore.unexpected") not known-benign"
 if [ -s "$dir/restore.unexpected" ]; then head -40 "$dir/restore.unexpected"; echo "DONE fail (unexpected restore errors)"; exit 1; fi
+# pg_restore exits 1 after errors it reported and went past; any other non-zero
+# exit, or 1 with no error line, means it stopped early.
+if [ "$rc" != 0 ] && { [ "$rc" != 1 ] || [ ! -s "$dir/restore.errors" ]; }; then
+  tail -20 "$dir/restore.err"; echo "DONE fail (pg_restore exit $rc without reported errors: killed?)"; exit 1
+fi
 
 echo "restore: analyze"
 t2=$(date +%s)
@@ -73,7 +93,7 @@ for line in open(sys.argv[1], encoding="utf-8"):
 PY
 n=$(wc -l < "$dir/counts.tsv")
 mism=$(diff <(sort "$dir/counts.tsv") <(sort "$dir/counts.restored.tsv") | grep -c '^<' || true)
-diff <(sort "$dir/counts.tsv") <(sort "$dir/counts.restored.tsv") | sed -n 's/^< /  dump:     /p; s/^> /  restored: /p' | head -60
+{ diff <(sort "$dir/counts.tsv") <(sort "$dir/counts.restored.tsv") | sed -n 's/^< /  dump:     /p; s/^> /  restored: /p' | head -60; } || true
 echo "restore: $n tables compared, $mism differ"
 if [ "$mism" -gt 0 ] && [ "$strict" = 1 ]; then echo "DONE fail (counts differ with writes stopped)"; exit 1; fi
 echo "restore: run $run finished in $(( $(date +%s) - start ))s"
