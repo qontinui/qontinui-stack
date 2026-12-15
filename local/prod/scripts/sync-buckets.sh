@@ -20,6 +20,11 @@ here="$(cd "$(dirname "$0")" && pwd)"
 
 stage="${1:?usage: sync-buckets.sh STAGING_DIR}"
 require_prod_account
+# After the cutover the local store IS production's S3: a --delete sync from the
+# stale AWS copy would erase every object coord has written on Nilan since.
+if ssh -o BatchMode=yes "$PROD_HOST" test -e "$PROD_ROOT/SERVING"; then
+  die "$PROD_ROOT/SERVING exists on $PROD_HOST: the local store is production; refusing to sync over it"
+fi
 mkdir -p "$stage"
 port=19100
 ssh -o BatchMode=yes -o ExitOnForwardFailure=yes -N -L "$port:127.0.0.1:9100" "$PROD_HOST" &
