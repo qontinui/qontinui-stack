@@ -30,18 +30,19 @@ No single in-repo deploy location gets both right. This standalone compose uses
 
 ## What this deploys
 
-- **Image:** `qontinui-llama-swap:6e4a2d8d9115` — a first-party image, built
-  from qontinui `docker/llama-swap/` at `6e4a2d8d9115b3c0a5475b012c22abc61ea50372`
+- **Image:** `qontinui-llama-swap:18a180dcf200` — a first-party image, built
+  from qontinui `docker/llama-swap/` at `18a180dcf20081276877461b319bc5f374f3e089`
   (qontinui `main` after plan
-  `2026-12-07-spaceship-llama-swap-serves-a-vllm-with-sixty-advisories` Phases
-  1–5 and its PaddleOCR model bake landed; CI run 49161086972 green on that sha).
-  It is image id `sha256:3f178a91c37c…`: vLLM 0.34.0 in a hash-locked CPython
+  `2026-12-13-llama-swap-vision-entries-refuse-full-frames-and-the-ab-cannot-judge-them`
+  Phases 1–2 landed: the UI-TARS entries serve an 8192-token context; CI run
+  49540736489 green on that sha).
+  It is image id `sha256:8eaef9003df6…`: vLLM 0.34.0 in a hash-locked CPython
   3.12 venv, torch 2.14.0 on CUDA 13.0, llama.cpp `v1.1.0`
   (`171527522610996f5f0acf12334e185156ca8f44`, RPC off), llama-swap 277, and
   PaddleOCR's det/rec/cls models baked in (a recreate fetches nothing).
 - **Config:** `config.yaml` here is a RENDER, not a copy: line 1 is the
   `RENDERED` marker and line 2 names its source,
-  `6e4a2d8d9115b3c0a5475b012c22abc61ea50372:docker/llama-swap/config.yaml`,
+  `18a180dcf20081276877461b319bc5f374f3e089:docker/llama-swap/config.yaml`,
   the same sha the image is built from. The render dropped
   `qontinui-imagegen` (its capability is not armed on this box) and
   `Aria-UI/Aria-UI-base` (OOMs on the 32 GB GPU); `Aria-UI/Aria-UI-context-aware`
@@ -186,7 +187,8 @@ overrides (qontinui PR) if you prefer driving it directly with absolute paths.
   attention). Opt-in healing backend only (`QONTINUI_ARIA_UI_ENABLED=true` +
   `llm_mode=ARIA_UI`); not on the default path. See the open investigation.
 
-On 2026-12-14 (image `6e4a2d8d9115`): Aria-UI is not deployed (dropped from the
+On 2026-12-15 (image `18a180dcf200`; unchanged from `6e4a2d8d9115` except the
+UI-TARS context): Aria-UI is not deployed (dropped from the
 render); paddleocr, grounding-v1/v5, UI-TARS (2B/7B/1.5-7B), CUA-WSM and the
 GGUF entries `gemma-4-26b-a4b`, `qwen3-coder-30b-a3b` and `gpt-oss-20b` are. No
 `shm_size` or compile-cache setting was added.

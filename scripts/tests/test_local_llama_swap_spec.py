@@ -57,8 +57,8 @@ DROPPED_ENTRIES = (
 )
 # The audited build: qontinui main at the Phase 9 A/B. A later spec PR moves
 # both literals together with the spec.
-AUDITED_BUILD_SHA = "6e4a2d8d9115b3c0a5475b012c22abc61ea50372"
-AUDITED_IMAGE = "qontinui-llama-swap:6e4a2d8d9115"
+AUDITED_BUILD_SHA = "18a180dcf20081276877461b319bc5f374f3e089"
+AUDITED_IMAGE = "qontinui-llama-swap:18a180dcf200"
 
 
 def _read(path: Path) -> str:
