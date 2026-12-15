@@ -791,14 +791,17 @@ if [[ "$trimmed" == "null" || -z "$trimmed" ]]; then
 device credential (coord will refuse anonymous claim writes; plan
 2026-10-15-main-merge-claims-are-takeable-by-any-caller), staged in a 0600
 header file and never on argv:
-    hdr=\$(mktemp) && printf 'Authorization: Bearer %s\\n' \"\${COORD_DEVICE_JWT:?set COORD_DEVICE_JWT to a fresh device JWT}\" > \"\$hdr\" &&
+    : \"\${COORD_DEVICE_JWT:?set COORD_DEVICE_JWT to a fresh device JWT}\" && hdr=\$(mktemp) &&
+    printf 'Authorization: Bearer %s\\n' \"\$COORD_DEVICE_JWT\" > \"\$hdr\" &&
     curl -X POST $coord_url/claims/acquire \\
          -H @\"\$hdr\" -H 'Content-Type: application/json' \\
          -d '{\"kind\":\"worktree\",\"resource_key\":\"$canonical_path\",\"machine_id\":\"$machine_id\"}'; rm -f \"\$hdr\"
-    (mktemp creates the file 0600. A device JWT lives about 4 h; on a qontinui
-    fleet box qontinui-claude-config's scripts/lib/coord-tenant-credential.sh
-    stages a fresh one, and scripts/coord-claim-heartbeat.sh add keeps the
-    claim alive after you acquire it.)" \
+    (mktemp creates the file 0600. A device JWT lives about 4 h. On a qontinui
+    fleet box, source qontinui-claude-config's scripts/lib/coord-tenant-credential.sh
+    and pass the header file \`ctc_stage_for_tenant <tenant>\` prints as -H @<file>
+    in place of \$hdr. To keep the claim alive afterwards, run
+    scripts/coord-claim-heartbeat.sh start --ledger <f>, then
+    add --ledger <f> --kind worktree --key <path> --ttl <ttl_seconds from the acquire>.)" \
     "none"
 fi
 
