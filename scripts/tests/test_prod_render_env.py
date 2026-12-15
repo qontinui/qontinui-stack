@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import pathlib
+import stat
 import subprocess
 import sys
 import tempfile
@@ -105,6 +107,12 @@ class Overrides(unittest.TestCase):
 
 class Encoding(unittest.TestCase):
     def test_round_trip_of_awkward_values(self) -> None:
+        """The encoder against a MODEL of compose's double-quoted decoding.
+
+        This pins render_env's side of the contract only. Whether compose itself
+        decodes the same way (`\\$` above all) is proven where it matters, on
+        Nilan: receive-env.sh's envcheck compares each value's digest as the
+        container receives it, and refuses to finish on any mismatch."""
         pem = "-----BEGIN PRIVATE KEY-----\nMIIabc+/=\n-----END PRIVATE KEY-----\n"
         for v in [pem, 'quote " here', "dollar $HOME ${X}", "back\\slash", "", "a\r\nb"]:
             canonical = v.replace("\r\n", "\n")
@@ -163,6 +171,9 @@ class CommittedOverrides(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn('DATABASE_URL="postgresql://qontinui_user:x@172.30.0.1:5432/qontinui_db"', (p / "m.env").read_text())
             self.assertNotIn("x@172", r.stdout + r.stderr, "a value was printed")
+            if os.name != "nt":  # Windows has no POSIX mode bits to check
+                for f in ("m.env", "m.digests"):
+                    self.assertEqual(stat.S_IMODE((p / f).stat().st_mode), 0o600, f)
 
 
 class RolesFilter(unittest.TestCase):
