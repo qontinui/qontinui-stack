@@ -1642,8 +1642,9 @@ def test_coverage_just_below_the_floor_is_unknown_even_when_it_rounds_to_it(tmp_
 # --- bounded-memory summary (plan 2026-12-15-docker-port-census-summarize-holds-the-whole-window-in-memory)
 
 # Golden verdicts. Each file under fixtures/docker-port-census/golden/ is the
-# verdict.json the summary wrote BEFORE it was changed to stream, generated
-# under pwsh 7 on Linux with exactly these arguments (plus the fixed -To and
+# verdict.json the summary wrote BEFORE it was changed to stream (the script
+# at qontinui-stack 6633d48), generated under pwsh 7 on Linux (WSL Ubuntu)
+# through this module's summarize(), with exactly these arguments (plus the fixed -To and
 # -TailscaleStatusJson summarize() always passes; -HostAddresses rides with
 # every -FirewallLog so no live host read enters the file). The new summary
 # must write the same bytes: union seconds, consumer order, first/last_seen
@@ -1757,7 +1758,8 @@ def _peak_working_set(out: Path) -> int:
 def test_peak_working_set_does_not_grow_with_conn_lines(tmp_path):
     # Today's data: 2.4 M lines, most of them conn lines. Holding each parsed
     # record until every file is read made the peak grow with the line count
-    # (about 23 GB for a 168 h window). Aggregated as they are read, 4x the
+    # (measured 2026-12-15 on these rows: +497 MB from 20 k to 80 k under 5.1,
+    # +481 MB under pwsh 7). Aggregated as they are read, 4x the
     # lines must cost well under 64 MB more.
     small = tmp_path / "small"
     large = tmp_path / "large"

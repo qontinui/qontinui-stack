@@ -251,8 +251,8 @@ $script:Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 # port entries (anything else still takes the interpreted checks, which alone
 # write a reason), and the connection-row aggregate. Interpreted, the checks
 # were most of a 168 h summary's CPU under Windows PowerShell 5.1 (measured
-# on a 50 k-line slice: about 12 ms a heartbeat for the finite-number walk,
-# 0.5 ms a conn row for the record check). The source is C# 5, so 5.1's
+# 2026-12-15 on spaceship, a synthetic 50 k-line slice: the record check took
+# 71.5 s of a 120 s summary; compiled, 4.5 s of 17.4 s). The source is C# 5, so 5.1's
 # compiler builds it; it is compiled once per process, on first use
 # (Initialize-CensusScan), so -Sample never pays for it.
 $script:Scan = $null
@@ -298,7 +298,10 @@ namespace QontinuiCensus {
 
         // False when value, or anything nested in it (object properties,
         // hashtable values, enumerable items), is a double or single NaN or
-        // infinity, or when the nesting is deeper than 32.
+        // infinity, or when the nesting is deeper than 32. Unlike the
+        // interpreted walk it replaced, it enumerates any IDictionary (an
+        // [ordered] one too); census records are always PSCustomObject, so
+        // no verdict depends on the difference.
         public static bool AllNumbersFinite(object value, int depth) {
             if (depth > 32) { return false; }
             if (value == null) { return true; }
@@ -376,6 +379,11 @@ namespace QontinuiCensus {
             if (!IsPlainPort(PlainProp(record, "port", out found))) { return false; }
             string remote = PlainProp(record, "remote", out found) as string;
             if (remote == null) { return false; }
+            // ASCII only: the interpreted Get-AddressBytes finds the zone
+            // '%' with a culture-sensitive IndexOf, which a combining mark
+            // after it can hide; ordinal and cultural agree on ASCII, so a
+            // non-ASCII remote takes the interpreted checks instead.
+            for (int i = 0; i < remote.Length; i++) { if (remote[i] > '\u007f') { return false; } }
             int pct = remote.IndexOf('%');
             if (pct >= 0) { remote = remote.Substring(0, pct); }
             System.Net.IPAddress ip;
@@ -1380,8 +1388,8 @@ function Get-CensusRecordProblem {
 function Test-AllNumbersFinite {
     # Pure. False when $Value, or anything nested in it (object properties,
     # array items), is a floating-point NaN or infinity. Compiled
-    # (QontinuiCensus.Scan.AllNumbersFinite): the interpreted recursion cost
-    # about 12 ms a heartbeat under Windows PowerShell 5.1.
+    # (QontinuiCensus.Scan.AllNumbersFinite): the interpreted recursion was
+    # most of the record check's cost under Windows PowerShell 5.1.
     param($Value, [int]$Depth = 0)
     if ($null -eq $script:Scan) { Initialize-CensusScan }
     return ${script:Scan}::AllNumbersFinite($Value, $Depth)
