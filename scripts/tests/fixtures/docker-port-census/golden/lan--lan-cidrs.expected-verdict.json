@@ -1,0 +1,60 @@
+{
+  "schema": 1,
+  "window_hours": 1.0,
+  "from": "2026-12-08T10:00:00Z",
+  "to": "2026-12-08T11:00:00Z",
+  "log_span": null,
+  "allowed_span": null,
+  "log_allowed_heartbeats": {
+    "confirmed": 60,
+    "unconfirmed": 0,
+    "log_file_unconfirmed": 0,
+    "firewall_enabled_unconfirmed": 0
+  },
+  "census_state": "ok",
+  "firewall_log": "not_requested",
+  "firewall_log_events_lost": null,
+  "firewall_log_unparsed_lines": null,
+  "host_addresses": null,
+  "tailscale_status": "read",
+  "lan_cidrs": "10.0.0.0/8",
+  "tailnet_cidrs": "100.64.0.0/10,fd7a:115c:a1e0::/48",
+  "runs": 1,
+  "overlaps": [],
+  "malformed_lines": 0,
+  "ports": [
+    {
+      "port": 5433,
+      "source": "compose",
+      "project": "qontinui-stack",
+      "service": "postgres",
+      "coverage": 1.0,
+      "consumers": {
+        "other": [
+          {
+            "remote": "192.168.8.21",
+            "first_seen": "2026-12-08T10:00:00Z",
+            "last_seen": "2026-12-08T10:45:00Z",
+            "samples": 4,
+            "via": [
+              "connection_table"
+            ]
+          },
+          {
+            "remote": "192.168.8.22",
+            "first_seen": "2026-12-08T10:02:00Z",
+            "last_seen": "2026-12-08T10:02:00Z",
+            "samples": 1,
+            "via": [
+              "connection_table"
+            ]
+          }
+        ]
+      },
+      "firewall_log_lines": null,
+      "dropped_inbound": null,
+      "verdict": "OTHER",
+      "reason": "consumer(s) of class other seen"
+    }
+  ]
+}

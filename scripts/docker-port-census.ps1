@@ -71,6 +71,13 @@
         -TailscaleStatusJson it runs `tailscale status --json` when tailscale
         is on PATH.
 
+        Memory is bounded: connection rows are aggregated as they are read
+        (one set of timestamps per port, remote and client) and ok heartbeat
+        intervals are coalesced per port, so the working set does not grow
+        with the line count. The per-line checks are compiled once per run
+        (Add-Type, C# 5). stdout carries peak_working_set_bytes <n>, the
+        process's peak working set (not in verdict.json).
+
         Per port: coverage is the union of ok heartbeat intervals naming the
         port, divided by the window, so two overlapping sampler runs are
         counted once. A port some heartbeat listed but none in the window
@@ -238,6 +245,262 @@ $script:SkipTags = @('header', 'outside-window', 'send', 'protocol-not-tracked',
     'file-absent', 'port-has-row', 'counted')
 $script:AppendRetryDelayMs = 200
 $script:Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+# The summary's per-line work, compiled: the line syntax scan, the
+# finite-number walk, a fast ACCEPT for a plain conn row and a heartbeat's
+# port entries (anything else still takes the interpreted checks, which alone
+# write a reason), and the connection-row aggregate. Interpreted, the checks
+# were most of a 168 h summary's CPU under Windows PowerShell 5.1 (measured
+# on a 50 k-line slice: about 12 ms a heartbeat for the finite-number walk,
+# 0.5 ms a conn row for the record check). The source is C# 5, so 5.1's
+# compiler builds it; it is compiled once per process, on first use
+# (Initialize-CensusScan), so -Sample never pays for it.
+$script:Scan = $null
+$script:ScanSource = @'
+using System;
+using System.Collections;
+using System.Management.Automation;
+
+namespace QontinuiCensus {
+    public static class Scan {
+        // False when, outside a double-quoted string, the line holds '/',
+        // a single quote or '#', or a bare word other than true, false,
+        // null, e or E (a word is a run of char.IsLetter characters), or
+        // when a double-quoted string is left open. A backslash inside a
+        // string escapes the next character.
+        public static bool JsonLineSyntax(string line) {
+            string s = (line ?? "") + " ";
+            bool inStr = false;
+            bool esc = false;
+            int wordStart = -1;
+            for (int i = 0; i < s.Length; i++) {
+                char ch = s[i];
+                if (inStr) {
+                    if (esc) { esc = false; }
+                    else if (ch == '\\') { esc = true; }
+                    else if (ch == '"') { inStr = false; }
+                }
+                else if (char.IsLetter(ch)) {
+                    if (wordStart < 0) { wordStart = i; }
+                }
+                else {
+                    if (wordStart >= 0) {
+                        string w = s.Substring(wordStart, i - wordStart);
+                        if (w != "true" && w != "false" && w != "null" && w != "e" && w != "E") { return false; }
+                        wordStart = -1;
+                    }
+                    if (ch == '"') { inStr = true; }
+                    else if (ch == '/' || ch == '\'' || ch == '#') { return false; }
+                }
+            }
+            return !inStr;
+        }
+
+        // False when value, or anything nested in it (object properties,
+        // hashtable values, enumerable items), is a double or single NaN or
+        // infinity, or when the nesting is deeper than 32.
+        public static bool AllNumbersFinite(object value, int depth) {
+            if (depth > 32) { return false; }
+            if (value == null) { return true; }
+            PSObject pso = value as PSObject;
+            if (pso != null) {
+                if (pso.BaseObject is PSCustomObject) {
+                    foreach (PSPropertyInfo p in pso.Properties) {
+                        if (!AllNumbersFinite(p.Value, depth + 1)) { return false; }
+                    }
+                    return true;
+                }
+                value = pso.BaseObject;
+                if (value == null) { return true; }
+            }
+            if (value is string || value is bool) { return true; }
+            if (value is double) { double d = (double)value; return !(double.IsNaN(d) || double.IsInfinity(d)); }
+            if (value is float) { float f = (float)value; return !(float.IsNaN(f) || float.IsInfinity(f)); }
+            Hashtable h = value as Hashtable;
+            if (h != null) {
+                ArrayList keys = new ArrayList(h.Keys);
+                foreach (object k in keys) {
+                    if (!AllNumbersFinite(h[k], depth + 1)) { return false; }
+                }
+                return true;
+            }
+            IEnumerable e = value as IEnumerable;
+            if (e != null) {
+                foreach (object x in e) {
+                    if (!AllNumbersFinite(x, depth + 1)) { return false; }
+                }
+                return true;
+            }
+            return true;
+        }
+
+        // The value of a ConvertFrom-Json object's property, or null when
+        // value is not such an object or has no such property.
+        static object PlainProp(object value, string name, out bool found) {
+            found = false;
+            PSObject pso = value as PSObject;
+            if (pso == null || !(pso.BaseObject is PSCustomObject)) { return null; }
+            PSPropertyInfo p = pso.Properties[name];
+            if (p == null) { return null; }
+            found = true;
+            return p.Value;
+        }
+
+        static bool IsPlainPort(object v) {
+            if (v is int) { int i = (int)v; return i >= 1 && i <= 65535; }
+            if (v is long) { long l = (long)v; return l >= 1 && l <= 65535; }
+            return false;
+        }
+
+        // A fast ACCEPT for the commonest census record, a conn row; never a
+        // rejection. True only when Get-CensusRecordProblem would return
+        // $null: an object holding no non-finite number, event exactly
+        // "conn", ts an int, long or double that is finite, positive and
+        // (dayStart > 0) within a day of the file's day, port an int or long
+        // in 1..65535, and remote a string that parses as an address (after
+        // any %zone). False means only "not on the fast path": the
+        // interpreted checks then decide, and write the reason.
+        public static bool IsPlainConnRecord(object record, double dayStart) {
+            if (dayStart < 0) { return false; }
+            bool found;
+            object ev = PlainProp(record, "event", out found);
+            if (!found || !(ev is string) || (string)ev != "conn") { return false; }
+            object tsv = PlainProp(record, "ts", out found);
+            double ts;
+            if (tsv is int) { ts = (int)tsv; }
+            else if (tsv is long) { ts = (long)tsv; }
+            else if (tsv is double) { ts = (double)tsv; }
+            else { return false; }
+            if (double.IsNaN(ts) || double.IsInfinity(ts) || !(ts > 0)) { return false; }
+            if (dayStart > 0 && !(ts >= dayStart - 86400 && ts < dayStart + 2 * 86400)) { return false; }
+            if (!IsPlainPort(PlainProp(record, "port", out found))) { return false; }
+            string remote = PlainProp(record, "remote", out found) as string;
+            if (remote == null) { return false; }
+            int pct = remote.IndexOf('%');
+            if (pct >= 0) { remote = remote.Substring(0, pct); }
+            System.Net.IPAddress ip;
+            if (!System.Net.IPAddress.TryParse(remote, out ip)) { return false; }
+            return AllNumbersFinite(record, 0);
+        }
+
+        // The index of the first entry of a heartbeat's ports (as the
+        // interpreted check enumerates them) that is not a ConvertFrom-Json
+        // object whose port is an int or long in 1..65535, or -1 when every
+        // entry is. Entries before the index pass the interpreted check;
+        // from the index on, the interpreted check runs as before.
+        public static int FirstUnplainPortEntry(object[] entries) {
+            if (entries == null) { return 0; }
+            for (int i = 0; i < entries.Length; i++) {
+                bool found;
+                object v = PlainProp(entries[i], "port", out found);
+                if (!found || !IsPlainPort(v)) { return i; }
+            }
+            return -1;
+        }
+
+        // The port of every entry of a heartbeat's ports when every entry
+        // is a ConvertFrom-Json object with an int or long port in
+        // 1..65535 (as Get-CensusRecordProblem has already required), else
+        // null: the caller then reads them one by one.
+        public static int[] PlainPortNumbers(object[] entries) {
+            if (entries == null) { return null; }
+            int[] numbers = new int[entries.Length];
+            for (int i = 0; i < entries.Length; i++) {
+                bool found;
+                object v = PlainProp(entries[i], "port", out found);
+                if (!found || !IsPlainPort(v)) { return null; }
+                numbers[i] = (v is int) ? (int)v : (int)(long)v;
+            }
+            return numbers;
+        }
+    }
+
+    // One (port, remote, client) the connection table showed, and every
+    // timestamp it was seen at.
+    public sealed class ConnSample {
+        public int Port;
+        public string Remote;
+        public object Client;
+        public System.Collections.Generic.HashSet<double> Samples;
+    }
+
+    // The connection-table rows of a summary, aggregated as they are read:
+    // keyed by the string "<port>|<remote>|<client>" (ordinal), in the order
+    // each key was first added. Memory grows with distinct keys and
+    // timestamps, not with rows.
+    public sealed class ConnAggregate {
+        readonly System.Collections.Generic.Dictionary<string, ConnSample> byKey =
+            new System.Collections.Generic.Dictionary<string, ConnSample>(StringComparer.Ordinal);
+        readonly System.Collections.Generic.List<ConnSample> order = new System.Collections.Generic.List<ConnSample>();
+
+        public System.Collections.Generic.List<ConnSample> Entries { get { return order; } }
+
+        // clientText is the client as the summary prints it into the key
+        // ("$client": empty for null).
+        public void Add(int port, string remote, object client, string clientText, double ts) {
+            string key = port.ToString(System.Globalization.CultureInfo.InvariantCulture) + "|" + remote + "|" + clientText;
+            ConnSample c;
+            if (!byKey.TryGetValue(key, out c)) {
+                c = new ConnSample();
+                c.Port = port; c.Remote = remote; c.Client = client;
+                c.Samples = new System.Collections.Generic.HashSet<double>();
+                byKey[key] = c;
+                order.Add(c);
+            }
+            c.Samples.Add(ts);
+        }
+
+        // Adds a ConvertFrom-Json conn record whose remote is a string and
+        // whose client is absent, null or a string; false (nothing added)
+        // for any other record, which the caller adds through Add.
+        public bool TryAddPlain(object record, int port, double ts) {
+            PSObject pso = record as PSObject;
+            if (pso == null || !(pso.BaseObject is PSCustomObject)) { return false; }
+            PSPropertyInfo rp = pso.Properties["remote"];
+            if (rp == null) { return false; }
+            string remote = rp.Value as string;
+            if (remote == null) { return false; }
+            PSPropertyInfo cp = pso.Properties["client"];
+            object client = (cp == null) ? null : cp.Value;
+            if (client != null && !(client is string)) { return false; }
+            Add(port, remote, client, (client == null) ? "" : (string)client, ts);
+            return true;
+        }
+
+        // The reader's fast path. For a record Scan.IsPlainConnRecord
+        // accepts (so Get-CensusRecordProblem would find no problem) whose
+        // ts lies in [fromTs, toTs] and whose client is absent, null or a
+        // string: adds it as TryAddPlain does and returns its port. Returns
+        // 0, having added nothing, for every other record (an out-of-window
+        // row included), which the interpreted reader then handles.
+        public int AddPlainConnRecord(object record, double dayStart, double fromTs, double toTs) {
+            if (!Scan.IsPlainConnRecord(record, dayStart)) { return 0; }
+            PSObject pso = (PSObject)record;
+            object tsv = pso.Properties["ts"].Value;
+            double ts = (tsv is int) ? (int)tsv : (tsv is long) ? (double)(long)tsv : (double)tsv;
+            if (!(ts >= fromTs && ts <= toTs)) { return 0; }
+            object pv = pso.Properties["port"].Value;
+            int port = (pv is int) ? (int)pv : (int)(long)pv;
+            if (!TryAddPlain(record, port, ts)) { return 0; }
+            return port;
+        }
+
+        public void Clear() { byKey.Clear(); order.Clear(); }
+    }
+}
+'@
+
+function Initialize-CensusScan {
+    # Compiles QontinuiCensus.Scan once per process (a dot-sourced copy in
+    # the same session reuses it).
+    # The type is held in $script:Scan and called through it: a function
+    # body is compiled on its first call, and a type literal it names that
+    # did not exist then cannot be found later.
+    if (-not ('QontinuiCensus.Scan' -as [type])) {
+        Add-Type -TypeDefinition $script:ScanSource -Language CSharp
+    }
+    $script:Scan = 'QontinuiCensus.Scan' -as [type]
+}
 
 # --- Pure helpers ---------------------------------------------------------------
 
@@ -1034,10 +1297,15 @@ function Get-CensusRecordProblem {
     # name with no day) makes every record malformed; 0 skips the check.
     param($Record, [double]$DayStart = 0)
     if ($DayStart -lt 0) { return 'census file name carries no day' }
+    if ($null -eq $script:Scan) { Initialize-CensusScan }
+    # Fast accept for a plain conn row (most census lines): compiled, and
+    # true only where every check below would pass. Anything else, every
+    # rejection included, goes through the checks below.
+    if (${script:Scan}::IsPlainConnRecord($Record, $DayStart)) { return $null }
     if (-not (Test-IsObject $Record)) { return 'not an object' }
     # Every number anywhere in the record must be finite: a NaN compares
     # false both ways and would slip through any threshold.
-    if (-not (Test-AllNumbersFinite $Record)) { return 'a number is not finite' }
+    if (-not ${script:Scan}::AllNumbersFinite($Record, 0)) { return 'a number is not finite' }
     $ev = Get-Prop $Record 'event'
     if (-not ($ev -is [string]) -or @('start', 'overlap', 'heartbeat', 'conn') -notcontains $ev) { return "unknown event '$ev'" }
     $ts = Get-Prop $Record 'ts'
@@ -1077,9 +1345,17 @@ function Get-CensusRecordProblem {
         }
         $ports = Get-Prop $Record 'ports'
         if ($null -eq $ports -and -not (Test-HasProp $Record 'ports')) { return 'no ports' }
-        foreach ($p in @($ports)) {
-            if (-not (Test-IsObject $p)) { return 'a ports entry is not an object' }
-            if (-not (Test-IsPortNumber (Get-Prop $p 'port'))) { return "invalid port '$(Get-Prop $p 'port')'" }
+        # Entries the compiled check accepts (an object with an int or long
+        # port in 1..65535) are skipped; from the first other one on, each
+        # entry is checked here as before.
+        $entries = [object[]]@($ports)
+        $from = ${script:Scan}::FirstUnplainPortEntry($entries)
+        if ($from -ge 0) {
+            for ($i = $from; $i -lt $entries.Count; $i++) {
+                $p = $entries[$i]
+                if (-not (Test-IsObject $p)) { return 'a ports entry is not an object' }
+                if (-not (Test-IsPortNumber (Get-Prop $p 'port'))) { return "invalid port '$(Get-Prop $p 'port')'" }
+            }
         }
     }
     if ($ev -eq 'start') {
@@ -1103,24 +1379,12 @@ function Get-CensusRecordProblem {
 
 function Test-AllNumbersFinite {
     # Pure. False when $Value, or anything nested in it (object properties,
-    # array items), is a floating-point NaN or infinity.
+    # array items), is a floating-point NaN or infinity. Compiled
+    # (QontinuiCensus.Scan.AllNumbersFinite): the interpreted recursion cost
+    # about 12 ms a heartbeat under Windows PowerShell 5.1.
     param($Value, [int]$Depth = 0)
-    if ($Depth -gt 32) { return $false }
-    if ($null -eq $Value -or $Value -is [string] -or $Value -is [bool]) { return $true }
-    if ($Value -is [double] -or $Value -is [single]) { return -not ([double]::IsNaN([double]$Value) -or [double]::IsInfinity([double]$Value)) }
-    if ($Value -is [System.Management.Automation.PSCustomObject]) {
-        foreach ($p in $Value.PSObject.Properties) { if (-not (Test-AllNumbersFinite $p.Value ($Depth + 1))) { return $false } }
-        return $true
-    }
-    if ($Value -is [hashtable]) {
-        foreach ($k in @($Value.Keys)) { if (-not (Test-AllNumbersFinite $Value[$k] ($Depth + 1))) { return $false } }
-        return $true
-    }
-    if ($Value -is [System.Collections.IEnumerable]) {
-        foreach ($x in $Value) { if (-not (Test-AllNumbersFinite $x ($Depth + 1))) { return $false } }
-        return $true
-    }
-    return $true
+    if ($null -eq $script:Scan) { Initialize-CensusScan }
+    return ${script:Scan}::AllNumbersFinite($Value, $Depth)
 }
 
 function Test-IsObject {
@@ -1145,26 +1409,11 @@ function Test-JsonLineSyntax {
     # Also $false for any bare word outside a string other than true, false,
     # null or a number's exponent e/E: NaN, Infinity, undefined and
     # unquoted property names are lenient-parser extensions.
+    # Compiled (QontinuiCensus.Scan.JsonLineSyntax): the same scan, one
+    # character at a time, without an interpreted loop per character.
     param([string]$Line)
-    $inStr = $false
-    $esc = $false
-    $word = ''
-    foreach ($ch in ($Line + ' ').ToCharArray()) {
-        if ($inStr) {
-            if ($esc) { $esc = $false }
-            elseif ($ch -eq '\') { $esc = $true }
-            elseif ($ch -eq '"') { $inStr = $false }
-            continue
-        }
-        if ([char]::IsLetter($ch)) { $word += $ch; continue }
-        if ($word) {
-            if (@('true', 'false', 'null', 'e', 'E') -cnotcontains $word) { return $false }
-            $word = ''
-        }
-        if ($ch -eq '"') { $inStr = $true }
-        elseif ($ch -eq '/' -or $ch -eq "'" -or $ch -eq '#') { return $false }
-    }
-    return (-not $inStr)
+    if ($null -eq $script:Scan) { Initialize-CensusScan }
+    return ${script:Scan}::JsonLineSyntax($Line)
 }
 
 function ConvertFrom-CensusLines {
@@ -1178,11 +1427,13 @@ function ConvertFrom-CensusLines {
     # shape, and a line that yields any count but 2 is malformed, as is one
     # Test-JsonLineSyntax rejects. Returns @{ Values; Bad }.
     param([string[]]$Lines)
+    if ($null -eq $script:Scan) { Initialize-CensusScan }
+    $scan = $script:Scan
     $values = New-Object System.Collections.Generic.List[object]
     $bad = 0
     foreach ($b in $Lines) {
         $one = $null
-        if (Test-JsonLineSyntax $b) {
+        if ($scan::JsonLineSyntax($b)) {
             # Assigned first, then wrapped: under Windows PowerShell 5.1 the
             # cmdlet writes the array as ONE object, which @(<command>) would
             # wrap into a one-element array.
@@ -1228,7 +1479,19 @@ function Get-HostAddressSet {
 }
 
 function Add-Consumer {
-    param([hashtable]$Port, [string]$Class, [string]$Remote, $Client, [double]$Ts, [string]$Via, [hashtable]$Peers)
+    # One observation (-Ts) or, for connection-table rows, a set of them
+    # (-Samples: every timestamp one (port, remote, client) was seen at;
+    # first_seen / last_seen come from its least and greatest member).
+    param([hashtable]$Port, [string]$Class, [string]$Remote, $Client, [double]$Ts, [string]$Via, [hashtable]$Peers,
+        [System.Collections.Generic.HashSet[double]]$Samples)
+    $first = $Ts; $last = $Ts
+    if ($null -ne $Samples) {
+        $first = [double]::PositiveInfinity; $last = [double]::NegativeInfinity
+        foreach ($t in $Samples) {
+            if ($t -lt $first) { $first = $t }
+            if ($t -gt $last) { $last = $t }
+        }
+    }
     if (-not $Port.consumers.Contains($Class)) { $Port.consumers[$Class] = [ordered]@{} }
     if ($Class -like 'loopback-*' -and ($null -eq $Client -or "$Client".Trim() -eq '')) { $Client = 'UNKNOWN' }
     $key = if ($Class -like 'loopback-*') { "$Remote|$Client" } else { $Remote }
@@ -1241,16 +1504,73 @@ function Add-Consumer {
             if ($Peers.ContainsKey($Remote)) { $fm = $Peers[$Remote] }
             $c['fleet_machine'] = $fm
         }
-        $c['first_seen'] = $Ts; $c['last_seen'] = $Ts
+        $c['first_seen'] = $first; $c['last_seen'] = $last
         $c['samples'] = New-Object 'System.Collections.Generic.HashSet[double]'
         $c['via'] = New-Object 'System.Collections.Generic.SortedSet[string]'
         $bucket[$key] = $c
     }
     $e = $bucket[$key]
-    if ($Ts -lt $e.first_seen) { $e.first_seen = $Ts }
-    if ($Ts -gt $e.last_seen) { $e.last_seen = $Ts }
-    if ($Via -eq 'connection_table') { [void]$e.samples.Add($Ts) }
+    if ($first -lt $e.first_seen) { $e.first_seen = $first }
+    if ($last -gt $e.last_seen) { $e.last_seen = $last }
+    if ($Via -eq 'connection_table') {
+        if ($null -ne $Samples) { $e.samples.UnionWith($Samples) } else { [void]$e.samples.Add($Ts) }
+    }
     [void]$e.via.Add($Via)
+}
+
+function Add-ConnSampleAggregate {
+    # Folds the connection-table aggregate into the port rows once every file
+    # is read. $Aggregate (QontinuiCensus.ConnAggregate) is keyed by the
+    # string "<port>|<remote>|<client>" and lists its keys in the order each
+    # was first read; each holds the key's parts and the set of timestamps it
+    # was seen at. Each key is classified once, with every WSL subnet any run
+    # recorded, and folded in that order, so the per-class buckets and their
+    # consumers keep the order the rows were read in: several keys can fold
+    # into one consumer (the client is ignored off loopback, and consumer
+    # keys compare case-insensitively), and its first appearance is the
+    # earliest of them.
+    param($Aggregate, [hashtable]$Ports, [string[]]$Wsl, [hashtable]$Peers)
+    $classOf = @{}
+    foreach ($a in $Aggregate.Entries) {
+        if (-not $classOf.ContainsKey($a.Remote)) { $classOf[$a.Remote] = Get-AddressClass $a.Remote $Wsl }
+        Add-Consumer -Port $Ports[$a.Port] -Class $classOf[$a.Remote] -Remote $a.Remote `
+            -Client $a.Client -Samples $a.Samples -Via 'connection_table' -Peers $Peers
+    }
+}
+
+function Add-HeartbeatInterval {
+    # Coalesces one ok heartbeat's [S, E] into each listed port's open
+    # interval ($Open[port], a double[2] of curS, curE). An [S, E] that
+    # overlaps or touches it (S <= curE and E >= curS) widens it to the hull;
+    # otherwise the open interval is pushed to $Intervals[port] and [S, E]
+    # opens. A hull of touching intervals lies inside one component of their
+    # union, so Get-UnionSeconds over the pushed intervals sums the same
+    # components in the same order: the same total, to the bit. Records are
+    # not time-ordered across files or overlapping runs, so an [S, E] may
+    # start before curS (then curS moves back) or lie wholly before it. A
+    # NaN endpoint compares false both ways, so it is pushed on its own and
+    # Get-UnionSeconds still reads it.
+    param([hashtable]$Open, [hashtable]$Intervals, [int[]]$PortNumbers, [double]$S, [double]$E)
+    foreach ($pn in $PortNumbers) {
+        $cur = $Open[$pn]
+        if ($null -eq $cur) { $Open[$pn] = [double[]]@($S, $E) }
+        elseif ($S -le $cur[1] -and $E -ge $cur[0]) {
+            if ($S -lt $cur[0]) { $cur[0] = $S }
+            if ($E -gt $cur[1]) { $cur[1] = $E }
+        }
+        else {
+            $Intervals[$pn].Add($cur)
+            $Open[$pn] = [double[]]@($S, $E)
+        }
+    }
+}
+
+function Close-OpenIntervals {
+    # Pushes every port's open interval into $Intervals, so that
+    # $Intervals[port].Count -eq 0 still means no ok heartbeat listed it.
+    param([hashtable]$Open, [hashtable]$Intervals)
+    foreach ($pn in @($Open.Keys)) { $Intervals[$pn].Add($Open[$pn]) }
+    $Open.Clear()
 }
 
 function Write-VerdictFile {
@@ -1335,7 +1655,15 @@ function Invoke-SummarizeCore {
         $logTarget = [System.IO.Path]::GetFullPath($fwPath)
     }
     $recordedHosts = New-Object 'System.Collections.Generic.HashSet[string]'
-    $connRows = New-Object System.Collections.Generic.List[object]
+    # Connection-table rows are not held: each in-window row adds its ts to
+    # the set of its "<port>|<remote>|<client>" key (Add-ConnSampleAggregate
+    # classifies and folds them once every file is read). Ok heartbeat
+    # intervals are coalesced per port as they are read (Add-HeartbeatInterval).
+    # Memory is bounded by distinct keys, timestamps and interval components,
+    # not by the line count.
+    if ($null -eq $script:Scan) { Initialize-CensusScan }
+    $connAgg = New-Object QontinuiCensus.ConnAggregate
+    $openIntervals = @{}
 
     $files = @(Get-ChildItem -LiteralPath $OutDir -Filter 'census-*.jsonl' -File | Sort-Object Name)
     foreach ($file in $files) {
@@ -1370,95 +1698,129 @@ function Invoke-SummarizeCore {
                     $batch.Clear()
                     $batchChars = 0
                     foreach ($r in $records) {
-                        if ($null -ne (Get-CensusRecordProblem $r -DayStart $fileDay)) { $malformed++; continue } # skip: counted
-                        $ev = "$(Get-Prop $r 'event')"
-                        $ts = [double](Get-Prop $r 'ts')
-                        switch ($ev) {
-                            'start' {
-                                foreach ($s in @(Get-Prop $r 'wsl_subnets')) { if ($s) { [void]$wsl.Add("$s") } }
-                                if ($ts -ge $fromTs -and $ts -le $toTs) {
-                                    foreach ($ha in @(Get-Prop $r 'host_addresses')) { if ($ha) { [void]$recordedHosts.Add((Get-NormalAddress "$ha")) } }
-                                }
+                        # Fast path for a plain in-window conn row (most census
+                        # lines): QontinuiCensus.ConnAggregate checks it exactly as
+                        # Get-CensusRecordProblem would (Scan.IsPlainConnRecord),
+                        # adds it to the aggregate and returns its port. Every
+                        # other record, out-of-window rows included, is 0 and is
+                        # read below as before.
+                        $fastPort = $connAgg.AddPlainConnRecord($r, $fileDay, $fromTs, $toTs)
+                        if ($fastPort -gt 0) {
+                            if (-not $ports.Contains($fastPort)) {
+                                $ports[$fastPort] = @{ port = $fastPort; consumers = [ordered]@{}; meta = $r; meta_ts = -1 }
+                                $intervals[$fastPort] = New-Object 'System.Collections.Generic.List[double[]]'
                             }
-                            'overlap' {
-                                if ($ts -ge $fromTs -and $ts -le $toTs) {
-                                    $overlaps.Add([ordered]@{ ts = (ConvertTo-IsoUtc $ts); run = "$(Get-Prop $r 'run')"; holder_pid = (Get-Prop $r 'holder_pid') })
+                        }
+                        else {
+                            if ($null -ne (Get-CensusRecordProblem $r -DayStart $fileDay)) { $malformed++; continue } # skip: counted
+                            $ev = "$(Get-Prop $r 'event')"
+                            $ts = [double](Get-Prop $r 'ts')
+                            switch ($ev) {
+                                'start' {
+                                    foreach ($s in @(Get-Prop $r 'wsl_subnets')) { if ($s) { [void]$wsl.Add("$s") } }
+                                    if ($ts -ge $fromTs -and $ts -le $toTs) {
+                                        foreach ($ha in @(Get-Prop $r 'host_addresses')) { if ($ha) { [void]$recordedHosts.Add((Get-NormalAddress "$ha")) } }
+                                    }
                                 }
-                            }
-                            'heartbeat' {
-                                $iv = [double](Get-Prop $r 'interval')
-                                if (-not ($iv -gt 0)) { $iv = 5 }
-                                foreach ($p in @(Get-Prop $r 'ports')) {
-                                    $pn = [int](Get-Prop $p 'port')
-                                    if (-not $everSeen.Contains($pn) -or $ts -ge $everSeen[$pn].meta_ts) { $everSeen[$pn] = @{ meta = $p; meta_ts = $ts } }
+                                'overlap' {
+                                    if ($ts -ge $fromTs -and $ts -le $toTs) {
+                                        $overlaps.Add([ordered]@{ ts = (ConvertTo-IsoUtc $ts); run = "$(Get-Prop $r 'run')"; holder_pid = (Get-Prop $r 'holder_pid') })
+                                    }
                                 }
-                                $s = [Math]::Max($ts, $fromTs); $e = [Math]::Min($ts + $iv, $toTs)
-                                if (-not ($e -gt $s)) { continue } # skip: outside-window
-                                [void]$runs.Add("$(Get-Prop $r 'run')")
-                                # ok is read strictly: only a JSON true counts.
-                                $okRaw = Get-Prop $r 'ok'
-                                $okHb = ($okRaw -is [bool] -and $okRaw)
-                                # LogAllowed: confirmed only by a reading of
-                                # every profile, all True.
-                                # Each profile on its own: a value that is not
-                                # exactly a JSON true leaves it unconfirmed.
-                                $la = Get-Prop $r 'log_allowed'
-                                $laOk = ($null -ne $la)
-                                foreach ($pn0 in $script:FirewallProfiles) {
-                                    $v0 = Get-Prop $la $pn0
-                                    if (-not ($v0 -is [bool] -and $v0)) { $laOk = $false }
-                                }
-                                # Every profile must log to -FirewallLog itself
-                                # (full path, case-insensitive).
-                                $lfOk = $true
-                                if ($logTarget) {
-                                    $lfs = Get-Prop $r 'log_files'
-                                    $lfOk = ($null -ne $lfs)
-                                    if ($lfOk) {
-                                        foreach ($pn0 in $script:FirewallProfiles) {
-                                            $v = Get-Prop $lfs $pn0
-                                            $full = $null
-                                            if ($v) { try { $full = [System.IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables("$v")) } catch { $full = $null } }
-                                            if ($null -eq $full -or -not [string]::Equals($full, $logTarget, [StringComparison]::OrdinalIgnoreCase)) { $lfOk = $false }
+                                'heartbeat' {
+                                    $iv = [double](Get-Prop $r 'interval')
+                                    if (-not ($iv -gt 0)) { $iv = 5 }
+                                    $hbPorts = [object[]]@(Get-Prop $r 'ports')
+                                    $hbPortNumbers = ${script:Scan}::PlainPortNumbers($hbPorts)
+                                    if ($null -eq $hbPortNumbers) {
+                                        $hbPortNumbers = New-Object 'int[]' $hbPorts.Count
+                                        for ($k = 0; $k -lt $hbPorts.Count; $k++) { $hbPortNumbers[$k] = [int](Get-Prop $hbPorts[$k] 'port') }
+                                    }
+                                    for ($k = 0; $k -lt $hbPorts.Count; $k++) {
+                                        $pn = $hbPortNumbers[$k]
+                                        $seen = $everSeen[$pn]
+                                        if ($null -eq $seen) { $everSeen[$pn] = @{ meta = $hbPorts[$k]; meta_ts = $ts } }
+                                        elseif ($ts -ge $seen.meta_ts) { $seen.meta = $hbPorts[$k]; $seen.meta_ts = $ts }
+                                    }
+                                    $s = [Math]::Max($ts, $fromTs); $e = [Math]::Min($ts + $iv, $toTs)
+                                    if (-not ($e -gt $s)) { continue } # skip: outside-window
+                                    [void]$runs.Add("$(Get-Prop $r 'run')")
+                                    # ok is read strictly: only a JSON true counts.
+                                    $okRaw = Get-Prop $r 'ok'
+                                    $okHb = ($okRaw -is [bool] -and $okRaw)
+                                    # LogAllowed: confirmed only by a reading of
+                                    # every profile, all True.
+                                    # Each profile on its own: a value that is not
+                                    # exactly a JSON true leaves it unconfirmed.
+                                    $la = Get-Prop $r 'log_allowed'
+                                    $laOk = ($null -ne $la)
+                                    foreach ($pn0 in $script:FirewallProfiles) {
+                                        $v0 = Get-Prop $la $pn0
+                                        if (-not ($v0 -is [bool] -and $v0)) { $laOk = $false }
+                                    }
+                                    # Every profile must log to -FirewallLog itself
+                                    # (full path, case-insensitive).
+                                    $lfOk = $true
+                                    if ($logTarget) {
+                                        $lfs = Get-Prop $r 'log_files'
+                                        $lfOk = ($null -ne $lfs)
+                                        if ($lfOk) {
+                                            foreach ($pn0 in $script:FirewallProfiles) {
+                                                $v = Get-Prop $lfs $pn0
+                                                $full = $null
+                                                if ($v) { try { $full = [System.IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables("$v")) } catch { $full = $null } }
+                                                if ($null -eq $full -or -not [string]::Equals($full, $logTarget, [StringComparison]::OrdinalIgnoreCase)) { $lfOk = $false }
+                                            }
                                         }
                                     }
+                                    # Every profile's firewall on (JSON true).
+                                    $enR = Get-Prop $r 'enabled'
+                                    $enOk = ($null -ne $enR)
+                                    foreach ($pn0 in $script:FirewallProfiles) {
+                                        $v1 = Get-Prop $enR $pn0
+                                        if (-not ($v1 -is [bool] -and $v1)) { $enOk = $false }
+                                    }
+                                    if (-not $enOk) { $enabledBad++ }
+                                    if (-not $lfOk) { $logFileBad++ }
+                                    if ($laOk -and $lfOk -and $enOk) { $logAllowedOk++ } else { $logAllowedBad++ }
+                                    foreach ($ha in @(Get-Prop $r 'host_addresses')) { if ($ha) { [void]$recordedHosts.Add((Get-NormalAddress "$ha")) } }
+                                    for ($k = 0; $k -lt $hbPorts.Count; $k++) {
+                                        $pn = $hbPortNumbers[$k]
+                                        $portRow = $ports[$pn]
+                                        if ($null -eq $portRow) {
+                                            $ports[$pn] = @{ port = $pn; consumers = [ordered]@{}; meta = $hbPorts[$k]; meta_ts = $ts }
+                                            $intervals[$pn] = New-Object 'System.Collections.Generic.List[double[]]'
+                                        }
+                                        elseif ($ts -ge $portRow.meta_ts) { $portRow.meta = $hbPorts[$k]; $portRow.meta_ts = $ts }
+                                    }
+                                    if ($okHb) { Add-HeartbeatInterval -Open $openIntervals -Intervals $intervals -PortNumbers $hbPortNumbers -S $s -E $e }
                                 }
-                                # Every profile's firewall on (JSON true).
-                                $enR = Get-Prop $r 'enabled'
-                                $enOk = ($null -ne $enR)
-                                foreach ($pn0 in $script:FirewallProfiles) {
-                                    $v1 = Get-Prop $enR $pn0
-                                    if (-not ($v1 -is [bool] -and $v1)) { $enOk = $false }
-                                }
-                                if (-not $enOk) { $enabledBad++ }
-                                if (-not $lfOk) { $logFileBad++ }
-                                if ($laOk -and $lfOk -and $enOk) { $logAllowedOk++ } else { $logAllowedBad++ }
-                                foreach ($ha in @(Get-Prop $r 'host_addresses')) { if ($ha) { [void]$recordedHosts.Add((Get-NormalAddress "$ha")) } }
-                                foreach ($p in @(Get-Prop $r 'ports')) {
-                                    $pn = [int](Get-Prop $p 'port')
+                                'conn' {
+                                    if ($ts -lt $fromTs -or $ts -gt $toTs) { continue } # skip: outside-window
+                                    $pn = [int](Get-Prop $r 'port')
                                     if (-not $ports.Contains($pn)) {
-                                        $ports[$pn] = @{ port = $pn; consumers = [ordered]@{}; meta = $p; meta_ts = $ts }
+                                        $ports[$pn] = @{ port = $pn; consumers = [ordered]@{}; meta = $r; meta_ts = -1 }
                                         $intervals[$pn] = New-Object 'System.Collections.Generic.List[double[]]'
                                     }
-                                    elseif ($ts -ge $ports[$pn].meta_ts) { $ports[$pn].meta = $p; $ports[$pn].meta_ts = $ts }
-                                    if ($okHb) { $intervals[$pn].Add([double[]]@($s, $e)) }
+                                    # Classified after every file is read, with the
+                                    # effective -LanCidrs / -TailnetCidrs and every
+                                    # WSL subnet any run recorded: the class the
+                                    # sampler wrote is not trusted.
+                                    if (-not $connAgg.TryAddPlain($r, $pn, $ts)) {
+                                        $client = Get-Prop $r 'client'
+                                        $connAgg.Add($pn, "$(Get-Prop $r 'remote')", $client, "$client", $ts)
+                                    }
                                 }
-                            }
-                            'conn' {
-                                if ($ts -lt $fromTs -or $ts -gt $toTs) { continue } # skip: outside-window
-                                $pn = [int](Get-Prop $r 'port')
-                                if (-not $ports.Contains($pn)) {
-                                    $ports[$pn] = @{ port = $pn; consumers = [ordered]@{}; meta = $r; meta_ts = -1 }
-                                    $intervals[$pn] = New-Object 'System.Collections.Generic.List[double[]]'
-                                }
-                                # Classified after every file is read, with the
-                                # effective -LanCidrs / -TailnetCidrs and every
-                                # WSL subnet any run recorded: the class the
-                                # sampler wrote is not trusted.
-                                $connRows.Add($r)
                             }
                         }
                     }
+                    # The batch's parsed records are garbage now. Collected here,
+                    # once a batch (about 1 MB of lines), the peak working set
+                    # stays near the live set (the aggregate, the intervals)
+                    # instead of tracking how much garbage the runtime lets
+                    # build up between collections.
+                    $records = $null; $conv = $null
+                    [GC]::Collect()
                 }
                 if ($null -eq $line) { break }
             }
@@ -1466,13 +1828,9 @@ function Invoke-SummarizeCore {
         finally { $reader.Close() }
     }
 
-    foreach ($r in $connRows) {
-        $pn = [int](Get-Prop $r 'port')
-        $remote = "$(Get-Prop $r 'remote')"
-        $class = Get-AddressClass $remote @($wsl)
-        Add-Consumer -Port $ports[$pn] -Class $class -Remote $remote `
-            -Client (Get-Prop $r 'client') -Ts ([double](Get-Prop $r 'ts')) -Via 'connection_table' -Peers $peers.ByAddress
-    }
+    Add-ConnSampleAggregate -Aggregate $connAgg -Ports $ports -Wsl @($wsl) -Peers $peers.ByAddress
+    $connAgg.Clear()
+    Close-OpenIntervals -Open $openIntervals -Intervals $intervals
 
     foreach ($pn in @($everSeen.Keys)) {
         if ($ports.Contains($pn)) { continue } # skip: port-has-row
@@ -1654,6 +2012,9 @@ function Invoke-SummarizeCore {
     }
     foreach ($o in $overlaps) { Write-Output ("overlap {0} run {1} (holder pid {2}); counted once" -f $o.ts, $o.run, $o.holder_pid) }
     foreach ($r in $rows) { Write-Output ("{0,-6} {1,-8} coverage {2,-7} {3}" -f $r.port, $r.source, $r.coverage, $r.verdict) }
+    # The process's peak working set, on stdout only (verdict.json is a
+    # contract other plans read): what a 168 h summary costs in memory.
+    Write-Output ('peak_working_set_bytes ' + [Diagnostics.Process]::GetCurrentProcess().PeakWorkingSet64.ToString([Globalization.CultureInfo]::InvariantCulture))
     Write-Output "wrote $out"
     if ($censusState -ne 'ok') {
         # No heartbeat in the window, or no port: nothing was measured. The
