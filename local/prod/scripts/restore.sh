@@ -30,11 +30,21 @@ replace=0; strict=0
 for a in "$@"; do case "$a" in --replace) replace=1 ;; --strict-counts) strict=1 ;; *) echo "restore: unknown $a" >&2; exit 2 ;; esac; done
 dir=/data/prod/transfer/$run
 [ "$(id -u)" = 0 ] || { echo "restore: run as root" >&2; exit 2; }
+# An unanswered dockerd would read every container as absent, and when it came
+# back it would restart an unless-stopped coord mid-restore.
+docker info >/dev/null 2>&1 || { echo "restore: dockerd does not answer; cannot prove coord and web are stopped" >&2; exit 2; }
+# Status, not Running: a crash-looping container reads Running=false between
+# restarts (Status=restarting) and would come back during pg_restore.
 for c in qontinui-prod-coord qontinui-prod-web; do
-  if [ "$(docker inspect -f '{{.State.Running}}' "$c" 2>/dev/null || echo false)" = true ]; then
-    echo "restore: $c is running; stop coord and web first (docker compose stop coord web)" >&2; exit 2
-  fi
+  st="$(docker inspect -f '{{.State.Status}}' "$c" 2>/dev/null || echo absent)"
+  case "$st" in
+    exited|created|absent) ;;
+    *) echo "restore: $c is $st; stop coord and web first (docker compose stop coord web)" >&2; exit 2 ;;
+  esac
 done
+if systemctl is-enabled --quiet qontinui-prod.service 2>/dev/null && [ ! -e /data/prod/SERVING ]; then
+  echo "restore: qontinui-prod.service is enabled before the cutover; a reboot would start coord on this copy (systemctl disable qontinui-prod.service)" >&2; exit 2
+fi
 if [ "$replace" = 1 ] && [ -e /data/prod/SERVING ]; then
   echo "restore: /data/prod/SERVING exists: qontinui_db is production; --replace refused" >&2; exit 2
 fi

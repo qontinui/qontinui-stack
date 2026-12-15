@@ -128,6 +128,13 @@ install_all() {
   say "directories under $VOL_MNT"
   run install -d -m 0700 "$VOL_MNT/secrets" "$VOL_MNT/transfer"
   run install -d "$VOL_MNT/logs" "$VOL_MNT/nats" "$VOL_MNT/s3/data" "$VOL_MNT/redis" "$VOL_MNT/coord/mirrors" "$VOL_MNT/backups"
+  # Before the cutover the stack must not start by itself: its env carries
+  # production's live credentials. Undo an earlier --enable unless SERVING says
+  # this host is production.
+  if [ "$ENABLE" = 0 ] && [ ! -e "$VOL_MNT/SERVING" ] && systemctl is-enabled --quiet qontinui-prod.service 2>/dev/null; then
+    say "disabling qontinui-prod.service: not production yet ($VOL_MNT/SERVING absent)"
+    run systemctl disable --now qontinui-prod.service
+  fi
   if [ "$ENABLE" = 1 ]; then
     [ -s "$VOL_MNT/secrets/compose.env" ] || die "no $VOL_MNT/secrets/compose.env yet: run pull-images.sh and env-from-ecs.sh from the driver first"
     run systemctl enable --now qontinui-prod.service qontinui-prod-logical-dump.timer
@@ -161,8 +168,10 @@ check() {
   done
   verdict "prod.slice CPUWeight 1000" "prod.slice not loaded with CPUWeight 1000" \
     eq "$(systemctl show prod.slice -p CPUWeight --value 2>/dev/null)" 1000
-  verdict "Postgres runs in prod.slice" "Postgres is not in prod.slice" \
-    eq "$(systemctl show postgresql@16-qontinui.service -p Slice --value 2>/dev/null)" prod.slice
+  # ControlGroup is where the running process is; Slice is only the unit file's
+  # wish, which a drop-in changes without moving a running cluster.
+  pg_in_slice() { case "$(systemctl show postgresql@16-qontinui.service -p ControlGroup --value 2>/dev/null)" in /prod.slice/*) return 0 ;; *) return 1 ;; esac; }
+  verdict "Postgres runs in prod.slice" "Postgres is not running in prod.slice (restart it in a quiet moment to apply the drop-in)" pg_in_slice
   verdict "docker network $NET $SUBNET" "docker network $NET missing or wrong subnet" \
     eq "$(docker network inspect -f '{{range .IPAM.Config}}{{.Subnet}}{{end}}' "$NET" 2>/dev/null)" "$SUBNET"
   verdict "$VOL_MNT/secrets is 0700" "$VOL_MNT/secrets missing or not 0700" \

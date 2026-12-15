@@ -127,7 +127,9 @@ services:
     # group sets them: allkeys-lru, and Ex keyspace events (claims_expiry_watcher).
     # The password goes into a config file written by the shell's printf builtin,
     # never onto a process's command line (host `ps` shows container processes,
-    # and this host runs CI and agent jobs).
+    # and this host runs CI and agent jobs). Overriding the entrypoint skips the
+    # image's drop to the redis user, so `user:` does it.
+    user: redis
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
@@ -144,8 +146,9 @@ services:
 
   # Single node with JetStream, as ECS runs it (aws/modules/nats: `nats-server -m
   # 8222 -js -sd /data --user qontinui_client --pass $NATS_PASSWORD`), but with
-  # the password in a config file: nats-server resolves `$NATS_PASSWORD` from its
-  # environment, so it is never on the command line. The store copied from EFS
+  # the password in a config file written by the shell's printf builtin, as a
+  # quoted string (so the config parser never reads a hex password as a number),
+  # never on the command line. The store copied from EFS
   # at cutover lands in /data/prod/nats. ECS runs the floating `nats:2-alpine`,
   # whose running digest matched no current 2.x tag on 2026-12-15 (an older 2.x);
   # a newer server reads an older store.
@@ -164,12 +167,8 @@ services:
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
-        cat > /tmp/nats.conf <<'CONF'
-        port: 4222
-        http_port: 8222
-        jetstream { store_dir: "/data" }
-        authorization { user: qontinui_client, password: $$NATS_PASSWORD }
-        CONF
+        umask 077
+        printf 'port: 4222\nhttp_port: 8222\njetstream { store_dir: "/data" }\nauthorization { user: qontinui_client, password: "%s" }\n' "$$NATS_PASSWORD" > /tmp/nats.conf
         exec nats-server -c /tmp/nats.conf
     environment:
       NATS_PASSWORD: ${NATS_PASSWORD:?set NATS_PASSWORD in /data/prod/secrets/compose.env}
