@@ -41,6 +41,7 @@ export -f fetch_one
 export run dir urls
 
 n="$(jq length "$urls")"
+[ "$n" -gt 0 ] || { echo "fetch: run $run lists no objects (wrong RUN?)"; echo "DONE fail"; exit 1; }
 start=$(date +%s)
 echo "fetch: run $run: $n objects, $(jq '[.[].size] | add' "$urls") bytes"
 # shellcheck disable=SC2016  # $1 is expanded by the worker shell, not here
