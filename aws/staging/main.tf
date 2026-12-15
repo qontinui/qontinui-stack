@@ -438,6 +438,25 @@ module "operator_pager" {
   postgres_instance_identifier = module.postgres.identifier
 }
 
+# ─── Production on Nilan (off AWS) ──────────────────────────────────────
+# IAM users for coord and web once they run on Nilan instead of ECS: only the
+# Cognito, SES and SNS actions their task roles held, since those services stay
+# in AWS. No access keys here (they would land in state): see
+# local/prod/scripts/iam-keys.sh. Also a temporary upload grant for the NATS
+# task role so the JetStream export task can stage the store under prodmove/.
+# Plan 2026-12-15-production-moves-off-aws-onto-nilan-by-dump-and-restore (D9).
+
+module "nilan_service_users" {
+  source = "../modules/nilan-service-users"
+
+  environment             = var.environment
+  cognito_user_pool_arn   = var.cognito_user_pool_arn
+  ses_sender_identity_arn = var.ses_sender_identity_arn
+  pager_topic_arn         = module.operator_pager.pager_topic_arn
+  nats_task_role_name     = one(module.nats[*].task_role_name)
+  blob_bucket_arn         = module.blob.bucket_arn
+}
+
 # ─── Replication tunnel (off-AWS logical replica) ───────────────────────
 # Tailscale subnet router + reverse forwarder between RDS and the local
 # subscriber (plan 2026-10-15-coord-and-web-data-move-off-aws-by-logical-

@@ -1,0 +1,44 @@
+# Edge for qontinui-prod: the routing the AWS ALB `qontinui-staging` did,
+# read from its HTTPS listener on 2026-12-15:
+#   90  host api.qontinui.io          -> web
+#   100 host web.staging.qontinui.io  -> web
+#   110 path /metrics, /metrics/* with header X-Metrics-Token -> coord
+#   111 path /metrics, /metrics/*     -> fixed 403
+#   default                           -> coord
+# TLS ends at Cloudflare; cloudflared reaches this edge over plain HTTP on the
+# docker network, so Caddy serves :80 only and never manages certificates
+# (production certificate keys stay off machines where agents hold root).
+{
+	auto_https off
+	admin off
+	servers {
+		# cloudflared and loopback probes are the only clients; trust their
+		# X-Forwarded-For so coord and web see the real client address, as the
+		# ALB's X-Forwarded-For gave it.
+		trusted_proxies static private_ranges
+		client_ip_headers CF-Connecting-IP X-Forwarded-For
+	}
+}
+
+:80 {
+	@web host api.qontinui.io web.staging.qontinui.io
+	handle @web {
+		reverse_proxy web:8000
+	}
+
+	@metrics path /metrics /metrics/*
+	@metrics_authorized {
+		path /metrics /metrics/*
+		header X-Metrics-Token {$METRICS_TOKEN}
+	}
+	handle @metrics_authorized {
+		reverse_proxy coord:9870
+	}
+	handle @metrics {
+		respond 403
+	}
+
+	handle {
+		reverse_proxy coord:9870
+	}
+}
