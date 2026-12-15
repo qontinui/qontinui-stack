@@ -1,0 +1,22 @@
+[Unit]
+Description=Qontinui production stack (coord, web, redis, nats, object store, edge, tunnel)
+Documentation=file:///opt/qontinui-prod/local/prod/README.md
+# /data/prod is the LUKS volume (crypttab keyfile unlock); nothing starts without it.
+Requires=docker.service data-prod.mount
+Wants=postgresql@16-qontinui.service network-online.target
+After=docker.service data-prod.mount postgresql@16-qontinui.service network-online.target
+ConditionPathExists=/data/prod/secrets/compose.env
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Slice=prod.slice
+WorkingDirectory=/opt/qontinui-prod/local/prod
+# COMPOSE_PROFILES in compose.env adds `tunnel` once a tunnel token is set.
+ExecStart=/usr/bin/docker compose --env-file /data/prod/secrets/compose.env up -d --remove-orphans
+ExecStop=/usr/bin/docker compose --env-file /data/prod/secrets/compose.env stop --timeout 60
+TimeoutStartSec=900
+TimeoutStopSec=300
+
+[Install]
+WantedBy=multi-user.target

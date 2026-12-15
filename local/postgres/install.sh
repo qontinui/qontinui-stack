@@ -168,8 +168,13 @@ do_check() {
   fi
   local ver
   ver="$(dpkg-query -W -f='${Version}' "postgresql-$PG_VERSION-pgvector" 2>/dev/null || true)"
-  case "$ver" in 0.8.*|0.9.*|0.1[0-9].*) echo "OK   pgvector $ver (>= RDS 0.8.1)" ;;
-    *) echo "FAIL pgvector package version '$ver' (need 0.8.x or newer)"; rc=1 ;; esac
+  # dpkg's own ordering, not a glob: PGDG ships pgvector 1.0.0 (2026-12), which a
+  # 0.x-only pattern failed as "too old".
+  if [ -n "$ver" ] && dpkg --compare-versions "$ver" ge 0.8; then echo "OK   pgvector $ver (>= RDS 0.8.1)"
+  else echo "FAIL pgvector package version '$ver' (need 0.8.x or newer)"; rc=1; fi
+  local key; key="$(conf_get cluster ssl_key_file '')"
+  if [ -n "$key" ] && runuser -u postgres -- test -r "$key"; then echo "OK   ssl_key_file $key is readable by postgres"
+  else echo "FAIL ssl_key_file '$key' is not readable by postgres (the server refuses to start)"; rc=1; fi
   if runuser -u postgres -- python3 /opt/qontinui-pg/qontinui-pg -c "$INSTALLED_CONFIG" host check-hba-live; then :; else rc=1; fi
   if runuser -u postgres -- psql -X -qtAc "SELECT 1 FROM pg_namespace WHERE nspname = 'follower'" \
        -d "$(conf_get cluster database qontinui_db)" -p "$PORT" 2>/dev/null | grep -q 1; then
@@ -233,7 +238,10 @@ render_files() {
   qpg host render --root "${ROOT:-/}" "${PH[@]}" >/dev/null
   if [ -z "$ROOT" ]; then
     chown root:postgres "/etc/postgresql/$PG_VERSION/$CLUSTER/pg_hba.conf"
-    [ -e /etc/pgbackrest/pgbackrest.conf ] && chown root:postgres /etc/pgbackrest/pgbackrest.conf
+    # An if, not `[ -e ] && chown`: with [pgbackrest] off the file is absent, the
+    # `&&` form returns 1 as the function's last status, and set -e then ends the
+    # installer silently right after "managed files" (met on nilan 2026-12-15).
+    if [ -e /etc/pgbackrest/pgbackrest.conf ]; then chown root:postgres /etc/pgbackrest/pgbackrest.conf; fi
   fi
 }
 
@@ -307,6 +315,13 @@ pgbackrest_cipher() {
 systemd_apply() {
   if [ -n "$ROOT" ]; then echo "SKIP systemd (--root)"; return; fi
   run systemctl daemon-reload
+  if [ "$DRY" = 0 ]; then
+    # Refuse before starting: postgres cannot read a key left root-only (0600 root),
+    # and the start then fails with a unit error that names nothing (nilan, 2026-12-15).
+    local key; key="$(conf_get cluster ssl_key_file '')"
+    runuser -u postgres -- test -r "$key" \
+      || die "ssl_key_file '$key' is not readable by postgres: chown postgres and chmod 0600 it (or 0640 root:ssl-cert), then re-run"
+  fi
   run systemctl enable --now "postgresql@$PG_VERSION-$CLUSTER.service"
   # pg_hba/conf.d changes: a reload picks up pg_hba; listen_addresses, ssl
   # and wal_level need a restart, done only when the running values differ.

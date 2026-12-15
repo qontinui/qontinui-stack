@@ -471,3 +471,4 @@ output "namespace_id" { value = aws_service_discovery_private_dns_namespace.main
 output "namespace_arn" { value = aws_service_discovery_private_dns_namespace.main.arn }
 output "namespace_name" { value = aws_service_discovery_private_dns_namespace.main.name }
 output "discovery_service_arn" { value = aws_service_discovery_service.nats.arn }
+output "task_role_name" { value = aws_iam_role.task.name }

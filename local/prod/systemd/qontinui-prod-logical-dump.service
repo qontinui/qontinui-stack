@@ -1,0 +1,11 @@
+[Unit]
+Description=Qontinui production: nightly pg_dump of the non-coord schemas
+Requires=postgresql@16-qontinui.service data-prod.mount
+After=postgresql@16-qontinui.service data-prod.mount
+
+[Service]
+Type=oneshot
+Slice=prod.slice
+Nice=10
+IOSchedulingClass=idle
+ExecStart=/opt/qontinui-prod/local/prod/scripts/logical-dump.sh
