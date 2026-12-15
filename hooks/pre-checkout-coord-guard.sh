@@ -791,12 +791,14 @@ if [[ "$trimmed" == "null" || -z "$trimmed" ]]; then
 device credential (coord will refuse anonymous claim writes; plan
 2026-10-15-main-merge-claims-are-takeable-by-any-caller), staged in a 0600
 header file and never on argv:
-    hdr=\$(mktemp) && chmod 600 \"\$hdr\" && printf 'Authorization: Bearer %s\\n' \"\$COORD_DEVICE_JWT\" > \"\$hdr\"
+    hdr=\$(mktemp) && printf 'Authorization: Bearer %s\\n' \"\${COORD_DEVICE_JWT:?set COORD_DEVICE_JWT to a fresh device JWT}\" > \"\$hdr\" &&
     curl -X POST $coord_url/claims/acquire \\
          -H @\"\$hdr\" -H 'Content-Type: application/json' \\
          -d '{\"kind\":\"worktree\",\"resource_key\":\"$canonical_path\",\"machine_id\":\"$machine_id\"}'; rm -f \"\$hdr\"
-  Agent sessions on a qontinui fleet box: use qontinui-claude-config's
-  scripts/coord-claim-heartbeat.sh, which stages that credential itself." \
+    (mktemp creates the file 0600. A device JWT lives about 4 h; on a qontinui
+    fleet box qontinui-claude-config's scripts/lib/coord-tenant-credential.sh
+    stages a fresh one, and scripts/coord-claim-heartbeat.sh add keeps the
+    claim alive after you acquire it.)" \
     "none"
 fi
 
