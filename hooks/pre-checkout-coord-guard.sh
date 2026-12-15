@@ -787,10 +787,16 @@ trimmed="$(printf '%s' "$response_body" | tr -d '[:space:]')"
 
 if [[ "$trimmed" == "null" || -z "$trimmed" ]]; then
   decide_conflict "no Worktree claim held" \
-"Acquire one before changing branches in this tree:
+"Acquire one before changing branches in this tree. The claim doors take a
+device credential (coord will refuse anonymous claim writes; plan
+2026-10-15-main-merge-claims-are-takeable-by-any-caller), staged in a 0600
+header file and never on argv:
+    hdr=\$(mktemp) && chmod 600 \"\$hdr\" && printf 'Authorization: Bearer %s\\n' \"\$COORD_DEVICE_JWT\" > \"\$hdr\"
     curl -X POST $coord_url/claims/acquire \\
-         -H 'Content-Type: application/json' \\
-         -d '{\"kind\":\"worktree\",\"resource_key\":\"$canonical_path\",\"machine_id\":\"$machine_id\"}'" \
+         -H @\"\$hdr\" -H 'Content-Type: application/json' \\
+         -d '{\"kind\":\"worktree\",\"resource_key\":\"$canonical_path\",\"machine_id\":\"$machine_id\"}'; rm -f \"\$hdr\"
+  Agent sessions on a qontinui fleet box: use qontinui-claude-config's
+  scripts/coord-claim-heartbeat.sh, which stages that credential itself." \
     "none"
 fi
 
