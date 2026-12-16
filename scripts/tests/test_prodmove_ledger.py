@@ -66,24 +66,31 @@ class Compaction(unittest.TestCase):
         self.assertEqual(len(re.findall(r"(?m)^LEDGER_COMPACT_SQL_EXPR = ", self.SRC)), 1)
         self.assertIn("# >>> LEDGER_COMPACT_SQL_EXPR", self.SRC)
         self.assertIn("# <<< LEDGER_COMPACT_SQL_EXPR", self.SRC)
-        self.assertIn("PROVISIONAL", self.SRC)
+        self.assertNotIn("PROVISIONAL", self.SRC)
 
     def test_both_halves_select_it_as_applied_result(self) -> None:
         for sql in (H.LEDGER_CHUNK_SQL, H.LEDGER_DELTA_SQL):
             self.assertIn(f"({H.LEDGER_COMPACT_SQL_EXPR}) AS applied_result", sql)
             self.assertNotIn(", applied_result, ", sql, "the raw column must not be selected beside it")
 
-    def test_provisional_expression_is_null_safe(self) -> None:
+    def test_expression_matches_coord_5253_shape(self) -> None:
         e = H.LEDGER_COMPACT_SQL_EXPR
-        self.assertIn("jsonb_typeof(applied_result) = 'array'", e)
-        self.assertIn("ELSE applied_result END", e)
-        self.assertIn('!exists(@.porcelain_flag) || @.porcelain_flag != "="', e)
+        self.assertIn("WHEN applied_result IS NULL THEN NULL", e)
+        self.assertIn("WHEN status = 'refused' OR jsonb_typeof(applied_result) <> 'array' THEN applied_result", e)
+        self.assertIn("'refs', COALESCE(", e)
+        self.assertIn("WITH ORDINALITY", e)
+        self.assertIn("IS DISTINCT FROM '='", e)
+        self.assertIn("'unchanged_count'", e)
+        self.assertIn("status", H.LEDGER_COLUMNS, "the expression reads status")
 
     def test_select_list_keeps_the_table_order(self) -> None:
-        cols = [c.strip() for c in H.ledger_select_list().split(", ")]
-        self.assertEqual(cols[0], "id")
+        sel = H.ledger_select_list()
         self.assertEqual(len(H.LEDGER_COLUMNS), 14)
         self.assertEqual(H.LEDGER_COLUMNS.index("applied_result"), 9)
+        before = ", ".join(H.LEDGER_COLUMNS[:9]) + ", "
+        after = ", " + ", ".join(H.LEDGER_COLUMNS[10:])
+        self.assertTrue(sel.startswith(before + "(" + H.LEDGER_COMPACT_SQL_EXPR + ") AS applied_result"))
+        self.assertTrue(sel.endswith(after))
 
 
 class ReadOnly(unittest.TestCase):

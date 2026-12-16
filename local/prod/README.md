@@ -145,8 +145,8 @@ local/prod/scripts/dump.sh prestage-ledger 20261218T090000Z   # read-only; then 
 
 It copies every row up to a watermark W (the newest id created over an hour
 earlier) with `applied_result` compacted by `LEDGER_COMPACT_SQL_EXPR` in
-`scripts/aws_helpers.py` (provisional until coord's new shape is settled; swap
-it there and prestage again), and records W, its start time and the row count in
+`scripts/aws_helpers.py` (the same `{refs, unchanged_count}` shape
+qontinui-coord#5253 writes; a change to it means prestaging again), and records W, its start time and the row count in
 `transfer/<run>/ledger-prestage/`. In the window, `dump.sh rds RUN
 --ledger-prestaged <prestage run>` (or `latest`) leaves the table's data out of
 pg_dump (DDL, indexes and the sequence value stay) and adds `ledger-delta/`: the

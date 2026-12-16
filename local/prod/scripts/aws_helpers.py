@@ -179,25 +179,26 @@ LEDGER_COLUMNS = ("id", "op", "repo", "initiator", "refspecs", "predicted_effect
 # for the move. Both the prestage and the window delta select it AS applied_result,
 # so the two halves always carry the same shape.
 #
-# PROVISIONAL. qontinui-coord is changing to stop writing '=' entries (a parallel
-# PR); its final shape and the old->new expression are not settled. Swap the final
-# expression in HERE, then re-run the prestage. This version keeps the array and
-# drops each element whose porcelain_flag is exactly '='. It is null-safe: a NULL
-# or non-array applied_result passes unchanged, and an element with no
-# porcelain_flag (the refused rows' [{ref, pr_number}]), a null one, or a
-# non-object element is kept. Measured 2026-12-16 on Nilan's restored rehearsal
-# copy (read-only): over ids 11,000,000-11,020,000 it returned the same bytes as the
-# jsonb_array_elements/jsonb_agg form in 1.7 s against 4.8 s, and the two agreed on
-# every refused row plus ~3,000 others (0 differing). The run is recorded in the
-# commit message that added this constant.
+# FINAL: the same transformation qontinui-coord#5253 applies when it writes a row
+# (`ledger_applied_result` in crates/coord/src/outbound_git.rs): applied/failed rows
+# become {"refs": [entries whose porcelain_flag is not '=', in push order],
+# "unchanged_count": N}; NULL, refused rows ([{ref, pr_number}]) and values already
+# in the new (object) shape pass unchanged. The expression is the one the coord PR
+# tested SELECT-only against literal samples (mixed, all '=', empty, rejected,
+# NULL, refused, already-new), so prestaged and newly written rows are identical.
+# It reads the `status` column, which every ledger select includes.
 #
 # A prestage records this expression and LEDGER_COLUMNS; the window dump refuses a
 # prestage taken with a different one, so changing it means prestaging again.
 LEDGER_COMPACT_SQL_EXPR = (
-    "CASE WHEN jsonb_typeof(applied_result) = 'array' THEN "
-    "jsonb_path_query_array(applied_result, "
-    "'$[*] ? (!exists(@.porcelain_flag) || @.porcelain_flag != \"=\")') "
-    "ELSE applied_result END"
+    "CASE WHEN applied_result IS NULL THEN NULL "
+    "WHEN status = 'refused' OR jsonb_typeof(applied_result) <> 'array' THEN applied_result "
+    "ELSE jsonb_build_object("
+    "'refs', COALESCE((SELECT jsonb_agg(e ORDER BY o) "
+    "FROM jsonb_array_elements(applied_result) WITH ORDINALITY AS t(e, o) "
+    "WHERE e->>'porcelain_flag' IS DISTINCT FROM '='), '[]'::jsonb), "
+    "'unchanged_count', (SELECT count(*) FROM jsonb_array_elements(applied_result) AS t(e) "
+    "WHERE e->>'porcelain_flag' = '=')) END"
 )
 # <<< LEDGER_COMPACT_SQL_EXPR
 
