@@ -121,11 +121,11 @@ class CompactionBehaviour(unittest.TestCase):
         if not cmd:
             self.skipTest("PRODMOVE_TEST_PSQL unset")
         rows = ", ".join(
-            "({}, {})".format("'" + s + "'", "NULL::jsonb" if v is None else "'" + v + "'::jsonb")
-            for s, v, _ in self.CASES)
+            "({}, {}, {})".format(n, "'" + s + "'", "NULL::jsonb" if v is None else "'" + v + "'::jsonb")
+            for n, (s, v, _) in enumerate(self.CASES))
         sql = ("BEGIN TRANSACTION READ ONLY;\n"
                f"SELECT coalesce(({H.LEDGER_COMPACT_SQL_EXPR})::text, 'NULL') "
-               f"FROM (VALUES {rows}) AS v(status, applied_result);\nROLLBACK;\n")
+               f"FROM (VALUES {rows}) AS v(n, status, applied_result) ORDER BY n;\nROLLBACK;\n")
         out = subprocess.run(shlex.split(cmd) + ["-X", "-At", "-v", "ON_ERROR_STOP=1"], input=sql,
                              capture_output=True, text=True, check=True).stdout.split("\n")
         got = [line for line in out if line and line not in ("BEGIN", "ROLLBACK")]

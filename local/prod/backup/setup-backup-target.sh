@@ -36,6 +36,7 @@
 # Idempotent: re-running replaces the key and the drop-in, keeps the data.
 set -euo pipefail
 export PATH="/usr/sbin:/sbin:$PATH"
+umask 022
 port=2222
 check=0
 shared=0
@@ -51,7 +52,7 @@ while [ $# -gt 0 ]; do
     --force) force=1; shift ;;
     --jail) jail="${2:?--jail needs a directory}"; shift 2 ;;
     --from) from="${2:?--from needs addresses}"; shift 2 ;;
-    --key-file) key="$(head -n1 "${2:?--key-file needs a path}" | tr -d '\r')"; shift 2 ;;
+    --key-file) key="$(head -n1 "${2:?--key-file needs a path}" | tr -d '\r' | sed '1s/^\xEF\xBB\xBF//')"; shift 2 ;;
     ssh-ed25519\ *|ssh-rsa\ *|ecdsa-*) key="$1"; shift ;;
     *) echo "usage: setup-backup-target.sh (--key-file FILE | \"<key>\") [--shared-sshd] [--jail DIR] [--from CIDRS] [--port N] [--force] | --check" >&2; exit 2 ;;
   esac
@@ -111,14 +112,18 @@ case "$key" in ssh-ed25519\ *|ssh-rsa\ *|ecdsa-*) ;; *) echo "setup-backup-targe
 
 # Validate everything BEFORE installing a package or touching sshd, so a refusal
 # leaves the box exactly as it was.
-jail_path_ok "$jail" || { echo "setup-backup-target: $jail (or its nearest existing parent) is not root-owned or is group/other-writable; sshd would refuse the chroot" >&2; exit 2; }
+jail_path_ok "$(dirname "$jail")" || { echo "setup-backup-target: a parent of $jail is not root-owned or is group/other-writable; sshd would refuse the chroot" >&2; exit 2; }
 if [ "$shared" = 0 ]; then
   [ "$port" != 22 ] || { echo "setup-backup-target: dedicated mode never takes port 22 (tailscaled owns it); use --shared-sshd on a box whose sshd serves 22" >&2; exit 2; }
   # A box whose own OpenSSH already serves logins (nawa) needs --shared-sshd:
   # dedicated mode would write a global AllowUsers and drop port 22, locking every
   # other user out. Our own earlier run leaves sshd on $port only, which is fine.
-  if [ "$force" = 0 ] && { ss -ltnpH 'sport = :22' 2>/dev/null | grep -q sshd || systemctl is-active --quiet ssh.socket; }; then
-    echo "setup-backup-target: an sshd already serves port 22 here; use --shared-sshd (or --force to replace it)" >&2; exit 2
+  # A box an earlier dedicated run of this script set up (its drop-in carries the
+  # dedicated header) is repaired, not refused: a pre-fix run could leave
+  # ssh.socket on 22, and re-running dedicated mode is exactly the repair.
+  ours=0; head -n1 "$dropin" 2>/dev/null | grep -q '^# setup-backup-target.sh: dedicated' && ours=1
+  if [ "$force" = 0 ] && [ "$ours" = 0 ] && { ss -ltnpH 'sport = :22' 2>/dev/null | grep -q sshd || systemctl is-active --quiet ssh.socket; }; then
+    echo "setup-backup-target: an sshd already serves port 22 here. If its logins matter, use --shared-sshd; if only a stray ssh.socket holds 22 (shadowing tailscaled), re-run with --force" >&2; exit 2
   fi
 fi
 if ! command -v sshd >/dev/null; then
@@ -134,6 +139,7 @@ getent passwd "$user" >/dev/null || useradd --system --home-dir "$jail" --no-cre
 
 # The writable repo lives one level below the root-owned chroot.
 install -d -o root -g root -m 755 "$jail"
+jail_path_ok "$jail" || { echo "setup-backup-target: $jail is not root-owned 755 after install -d" >&2; exit 1; }
 install -d -o "$user" -g "$user" -m 700 "$jail/repo"
 
 install -d -o root -g root -m 755 "$keys"
@@ -175,6 +181,8 @@ if [ "$shared" = 1 ]; then
   exec bash "$0" --check --shared-sshd --jail "$jail"
 fi
 
+cp -p /etc/ssh/sshd_config /etc/ssh/sshd_config.bak-setup-backup-target
+had_old=0; if [ -f "$dropin" ]; then cp -p "$dropin" "$dropin.bak"; had_old=1; fi
 printf '# setup-backup-target.sh: dedicated SFTP-only pgBackRest sshd. Port 22 belongs to tailscaled.\nPort %s\nPermitRootLogin no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nAllowUsers %s\n%s\n' \
   "$port" "$user" "$match_block" > "$dropin.new"
 mv "$dropin.new" "$dropin"
@@ -186,6 +194,12 @@ sed -i -E 's/^[[:space:]]*Port[[:space:]]+22[[:space:]]*$/# &  (setup-backup-tar
 # every Tailscale-SSH user). Run ssh.service directly instead, so only $port is
 # bound. Note: Tailscale SSH presents the box's /etc/ssh host keys once they
 # exist, so installing openssh-server changes the host key Tailscale-SSH users see.
+if ! sshd -t; then
+  mv -f /etc/ssh/sshd_config.bak-setup-backup-target /etc/ssh/sshd_config
+  if [ "$had_old" = 1 ]; then mv -f "$dropin.bak" "$dropin"; else rm -f "$dropin"; fi
+  echo "setup-backup-target: sshd -t failed; sshd_config and the drop-in restored, ssh.socket untouched" >&2; exit 1
+fi
+rm -f /etc/ssh/sshd_config.bak-setup-backup-target "$dropin.bak"
 systemctl disable --now --quiet ssh.socket 2>/dev/null || true
 systemctl mask --quiet ssh.socket
 rm -f /etc/systemd/system/ssh.service.requires/ssh.socket

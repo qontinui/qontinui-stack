@@ -521,7 +521,8 @@ def dump_jetstream(run: str, live: bool) -> None:
              # does not need that block, so one failed pass is retried once
              # into a fresh directory and a second failure still stops the run.
              "command": ["set -eu; " + ("mkdir /work/js && { cp -a /js/. /work/js/ || "
-                                        "{ rm -rf /work/js && mkdir /work/js && cp -a /js/. /work/js/; }; } "
+                                        "{ rm -rf /work/js && mkdir /work/js && cp -a /js/. /work/js/; } || "
+                                        "{ echo 'jetstream copy failed twice' >&2; exit 1; }; } "
                                         "&& src=/work/js; " if live
                                         else "src=/js; ")
                          + "tar -C \"$src\" -cf /work/jetstream.tar . && ls -l /work/jetstream.tar"
