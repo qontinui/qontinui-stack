@@ -26,6 +26,11 @@ BLOB_BUCKET="qontinui-staging-blob-3eb4c9bd"
 PRODMOVE_PREFIX="prodmove"
 export AWS_DEFAULT_REGION="$PROD_REGION"
 
+# The Windows aws.exe ends every text line with CRLF and $(...) strips only the
+# LF, so a captured ARN, tag or digest would carry a CR -- and so would the ECR
+# password piped to docker login. pipefail keeps aws's own exit status.
+aws() { command aws "$@" | tr -d '\r'; }
+
 say() { printf '==> %s\n' "$*" >&2; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 2; }
 
