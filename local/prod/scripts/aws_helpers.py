@@ -179,7 +179,8 @@ LEDGER_COLUMNS = ("id", "op", "repo", "initiator", "refspecs", "predicted_effect
 # for the move. Both the prestage and the window delta select it AS applied_result,
 # so the two halves always carry the same shape.
 #
-# FINAL: the same transformation qontinui-coord#5253 applies when it writes a row
+# Matched against qontinui-coord#5253 at head 005cc572f (re-check before the window
+# if that PR changes): the same transformation it applies when it writes a row
 # (`ledger_applied_result` in crates/coord/src/outbound_git.rs): applied/failed rows
 # become {"refs": [entries whose porcelain_flag is not '=', in push order],
 # "unchanged_count": N}; NULL, refused rows ([{ref, pr_number}]) and values already
@@ -472,7 +473,8 @@ def dump_rds(run: str, prestaged: str | None = None) -> None:
     spec = _pg_task_spec(td, script, dest, env)
     net = {"awsvpcConfiguration": svc["networkConfiguration"]["awsvpcConfiguration"]}
     # Rehearsal 20261216: coord.git_write_ledger (57 GB, mostly TOAST) is copied by
-    # ONE pg_dump worker and alone took ~6 h with RDS CPU-bound, so 6 h would have
+    # ONE pg_dump worker; the whole dump took 5 h 40 m with RDS CPU-bound (runbook
+# "Phase 2 rehearsal log", qontinui-dev-notes 3ef8135), so 6 h would have
     # stopped a nearly finished dump.
     _run_once(s, "qontinui-prodmove-dump", spec, net, timeout_s=12 * 3600)
     print(f"aws_helpers: database dump of run {run} is at {dest}", file=sys.stderr)
@@ -514,8 +516,13 @@ def dump_jetstream(run: str, live: bool) -> None:
              "entryPoint": ["/bin/sh", "-c"],
              # Live (rehearsal): NATS keeps writing, and busybox tar fails with
              # "short read" when a file shrinks under it. cp reads each file to
-             # its end, so copy first and tar the copy.
-             "command": ["set -eu; " + ("mkdir /work/js && cp -a /js/. /work/js/ && src=/work/js; " if live
+             # its end, so copy first and tar the copy. A block NATS deletes
+             # (retention) between readdir and open fails cp; a rehearsal copy
+             # does not need that block, so one failed pass is retried once
+             # into a fresh directory and a second failure still stops the run.
+             "command": ["set -eu; " + ("mkdir /work/js && { cp -a /js/. /work/js/ || "
+                                        "{ rm -rf /work/js && mkdir /work/js && cp -a /js/. /work/js/; }; } "
+                                        "&& src=/work/js; " if live
                                         else "src=/js; ")
                          + "tar -C \"$src\" -cf /work/jetstream.tar . && ls -l /work/jetstream.tar"
                          + ("; rm -rf /work/js" if live else "")],

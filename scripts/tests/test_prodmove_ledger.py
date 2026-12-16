@@ -93,6 +93,47 @@ class Compaction(unittest.TestCase):
         self.assertTrue(sel.endswith(after))
 
 
+class CompactionBehaviour(unittest.TestCase):
+    """Runs LEDGER_COMPACT_SQL_EXPR on literal samples in a real Postgres.
+
+    Set PRODMOVE_TEST_PSQL to a psql command line (for example
+    "docker exec -i qontinui-canonical-postgres psql -U qontinui_user -d qontinui_db");
+    skipped when it is unset. Read-only: a VALUES list, no table.
+    """
+
+    CASES = [
+        ("applied", '[{"ref":"a","porcelain_flag":"="},{"ref":"b","porcelain_flag":"*"},{"ref":"c","porcelain_flag":"!"}]',
+         {"refs": [{"ref": "b", "porcelain_flag": "*"}, {"ref": "c", "porcelain_flag": "!"}], "unchanged_count": 1}),
+        ("applied", '[{"ref":"a","porcelain_flag":"="}]', {"refs": [], "unchanged_count": 1}),
+        ("failed", "[]", {"refs": [], "unchanged_count": 0}),
+        ("applied", '[{"ref":"a"},{"ref":"b","porcelain_flag":null}]',
+         {"refs": [{"ref": "a"}, {"ref": "b", "porcelain_flag": None}], "unchanged_count": 0}),
+        ("refused", '[{"ref":"a","pr_number":1}]', [{"ref": "a", "pr_number": 1}]),
+        ("applied", '{"refs":[],"unchanged_count":3}', {"refs": [], "unchanged_count": 3}),
+        ("pending", None, None),
+    ]
+
+    def test_samples(self) -> None:
+        import json
+        import shlex
+        import subprocess
+        cmd = os.environ.get("PRODMOVE_TEST_PSQL")
+        if not cmd:
+            self.skipTest("PRODMOVE_TEST_PSQL unset")
+        rows = ", ".join(
+            "({}, {})".format("'" + s + "'", "NULL::jsonb" if v is None else "'" + v + "'::jsonb")
+            for s, v, _ in self.CASES)
+        sql = ("BEGIN TRANSACTION READ ONLY;\n"
+               f"SELECT coalesce(({H.LEDGER_COMPACT_SQL_EXPR})::text, 'NULL') "
+               f"FROM (VALUES {rows}) AS v(status, applied_result);\nROLLBACK;\n")
+        out = subprocess.run(shlex.split(cmd) + ["-X", "-At", "-v", "ON_ERROR_STOP=1"], input=sql,
+                             capture_output=True, text=True, check=True).stdout.split("\n")
+        got = [line for line in out if line and line not in ("BEGIN", "ROLLBACK")]
+        self.assertEqual(len(got), len(self.CASES))
+        for line, (_, _, want) in zip(got, self.CASES):
+            self.assertEqual(None if line == "NULL" else json.loads(line), want)
+
+
 class ReadOnly(unittest.TestCase):
     def test_every_ledger_read_is_a_read_only_transaction(self) -> None:
         for sql in (H.LEDGER_WATERMARK_SQL, H.LEDGER_CHUNK_SQL, H.LEDGER_DELTA_SQL, H.LEDGER_IDS_SQL):

@@ -28,6 +28,8 @@
 #   --from CIDRS  restrict the key to these source addresses (authorized_keys
 #                 from="..."), e.g. 10.25.0.42 for Nilan over the rack link
 #   --port N      dedicated mode only (default 2222)
+#   --force       dedicated mode only: proceed although an sshd already serves
+#                 port 22 here (it would lock every other OpenSSH user out)
 #   --key-file    from Windows PowerShell 5.1, `wsl ... bash -c '... "<key>"'`
 #                 loses the inner quotes and splits the key; a file avoids that
 #
@@ -37,6 +39,7 @@ export PATH="/usr/sbin:/sbin:$PATH"
 port=2222
 check=0
 shared=0
+force=0
 key=""
 from=""
 jail=/srv/sftp-pgbackrest
@@ -45,11 +48,12 @@ while [ $# -gt 0 ]; do
     --port) port="${2:?--port needs a number}"; shift 2 ;;
     --check) check=1; shift ;;
     --shared-sshd) shared=1; shift ;;
+    --force) force=1; shift ;;
     --jail) jail="${2:?--jail needs a directory}"; shift 2 ;;
     --from) from="${2:?--from needs addresses}"; shift 2 ;;
-    --key-file) key="$(head -n1 "${2:?--key-file needs a path}")"; shift 2 ;;
+    --key-file) key="$(head -n1 "${2:?--key-file needs a path}" | tr -d '\r')"; shift 2 ;;
     ssh-ed25519\ *|ssh-rsa\ *|ecdsa-*) key="$1"; shift ;;
-    *) echo "usage: setup-backup-target.sh (--key-file FILE | \"<key>\") [--shared-sshd] [--jail DIR] [--from CIDRS] [--port N] | --check" >&2; exit 2 ;;
+    *) echo "usage: setup-backup-target.sh (--key-file FILE | \"<key>\") [--shared-sshd] [--jail DIR] [--from CIDRS] [--port N] [--force] | --check" >&2; exit 2 ;;
   esac
 done
 [[ "$port" =~ ^[0-9]+$ ]] || { echo "setup-backup-target: --port must be a number" >&2; exit 2; }
@@ -65,6 +69,7 @@ dropin=/etc/ssh/sshd_config.d/50-pgbackrest-sftp.conf
 # by group or other, or sshd refuses the login.
 jail_path_ok() {
   local p="$1"
+  while [ ! -e "$p" ]; do p="$(dirname "$p")"; done
   while :; do
     [ "$(stat -c %U "$p")" = root ] || return 1
     [ $(( 8#$(stat -c %a "$p") & 8#022 )) -eq 0 ] || return 1
@@ -104,8 +109,24 @@ fi
 case "$key" in *$'\n'*) echo "setup-backup-target: one key, one line" >&2; exit 2 ;; esac
 case "$key" in ssh-ed25519\ *|ssh-rsa\ *|ecdsa-*) ;; *) echo "setup-backup-target: not an ssh public key" >&2; exit 2 ;; esac
 
+# Validate everything BEFORE installing a package or touching sshd, so a refusal
+# leaves the box exactly as it was.
+jail_path_ok "$jail" || { echo "setup-backup-target: $jail (or its nearest existing parent) is not root-owned or is group/other-writable; sshd would refuse the chroot" >&2; exit 2; }
+if [ "$shared" = 0 ]; then
+  [ "$port" != 22 ] || { echo "setup-backup-target: dedicated mode never takes port 22 (tailscaled owns it); use --shared-sshd on a box whose sshd serves 22" >&2; exit 2; }
+  # A box whose own OpenSSH already serves logins (nawa) needs --shared-sshd:
+  # dedicated mode would write a global AllowUsers and drop port 22, locking every
+  # other user out. Our own earlier run leaves sshd on $port only, which is fine.
+  if [ "$force" = 0 ] && { ss -ltnpH 'sport = :22' 2>/dev/null | grep -q sshd || systemctl is-active --quiet ssh.socket; }; then
+    echo "setup-backup-target: an sshd already serves port 22 here; use --shared-sshd (or --force to replace it)" >&2; exit 2
+  fi
+fi
 if ! command -v sshd >/dev/null; then
   [ "$shared" = 0 ] || { echo "setup-backup-target: --shared-sshd but no sshd is installed" >&2; exit 2; }
+  # Ubuntu's postinst starts ssh.socket on :22, which shadows tailscaled's port 22
+  # and locks out every Tailscale-SSH user. Mask it first so it can never start,
+  # whatever happens later in this script.
+  systemctl mask --quiet ssh.socket
   DEBIAN_FRONTEND=noninteractive apt-get update -qq
   DEBIAN_FRONTEND=noninteractive apt-get install -y -qq openssh-server
 fi
@@ -113,7 +134,6 @@ getent passwd "$user" >/dev/null || useradd --system --home-dir "$jail" --no-cre
 
 # The writable repo lives one level below the root-owned chroot.
 install -d -o root -g root -m 755 "$jail"
-jail_path_ok "$jail" || { echo "setup-backup-target: $jail or a parent is not root-owned or is group/other-writable; sshd would refuse the chroot" >&2; exit 2; }
 install -d -o "$user" -g "$user" -m 700 "$jail/repo"
 
 install -d -o root -g root -m 755 "$keys"
@@ -137,19 +157,22 @@ match_block="Match User $user
 
 if [ "$shared" = 1 ]; then
   before="$(probe_other)"
+  had_old=0; if [ -f "$dropin" ]; then cp -p "$dropin" "$dropin.bak"; had_old=1; fi
+  rollback() { if [ "$had_old" = 1 ]; then mv -f "$dropin.bak" "$dropin"; else rm -f "$dropin"; fi; }
   printf '# setup-backup-target.sh (--shared-sshd): SFTP-only pgBackRest user; nothing global.\n%s\n' "$match_block" > "$dropin.new"
   mv "$dropin.new" "$dropin"
-  if ! sshd -t; then rm -f "$dropin"; echo "setup-backup-target: sshd -t failed; drop-in removed" >&2; exit 1; fi
+  if ! sshd -t; then rollback; echo "setup-backup-target: sshd -t failed; previous drop-in restored" >&2; exit 1; fi
   after="$(probe_other)"
   if [ "$before" != "$after" ]; then
-    rm -f "$dropin"
-    echo "setup-backup-target: the drop-in changed sshd's config for other users; removed it:" >&2
+    rollback
+    echo "setup-backup-target: the drop-in changed sshd's config for other users; previous drop-in restored:" >&2
     diff <(printf '%s\n' "$before") <(printf '%s\n' "$after") >&2 || true
     exit 1
   fi
+  rm -f "$dropin.bak"
   systemctl reload ssh
   echo "setup-backup-target: $user can SFTP into $jail (repo at /repo) via the existing sshd"
-  exec "$0" --check --shared-sshd --jail "$jail"
+  exec bash "$0" --check --shared-sshd --jail "$jail"
 fi
 
 printf '# setup-backup-target.sh: dedicated SFTP-only pgBackRest sshd. Port 22 belongs to tailscaled.\nPort %s\nPermitRootLogin no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nAllowUsers %s\n%s\n' \
@@ -164,10 +187,11 @@ sed -i -E 's/^[[:space:]]*Port[[:space:]]+22[[:space:]]*$/# &  (setup-backup-tar
 # bound. Note: Tailscale SSH presents the box's /etc/ssh host keys once they
 # exist, so installing openssh-server changes the host key Tailscale-SSH users see.
 systemctl disable --now --quiet ssh.socket 2>/dev/null || true
+systemctl mask --quiet ssh.socket
 rm -f /etc/systemd/system/ssh.service.requires/ssh.socket
 systemctl daemon-reload
 sshd -t
 systemctl enable --quiet ssh.service
 systemctl restart ssh.service
 echo "setup-backup-target: $user can SFTP into $jail (repo at /repo) on port $port"
-exec "$0" --check --jail "$jail" --port "$port"
+exec bash "$0" --check --jail "$jail" --port "$port"
