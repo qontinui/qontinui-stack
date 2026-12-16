@@ -17,7 +17,11 @@ here="$(cd "$(dirname "$0")" && pwd)"
 require_prod_account
 registry="$PROD_ACCOUNT.dkr.ecr.$PROD_REGION.amazonaws.com"
 image_of() { aws ecs describe-task-definition --task-definition "$1" --query 'taskDefinition.containerDefinitions[0].image' --output text; }
-migrator_td="$(aws ecs list-task-definitions --family-prefix qontinui-staging-migrator --sort DESC --max-items 1 --query 'taskDefinitionArns[0]' --output text)"
+# One call (--no-paginate --max-results 1): --max-items adds a "None" token line to
+# text output, and auto-pagination applies [0] once per page.
+migrator_td="$(aws ecs list-task-definitions --family-prefix qontinui-staging-migrator --sort DESC --no-paginate --max-results 1 --query 'taskDefinitionArns[0]' --output text)"
+[[ "$migrator_td" =~ ^arn:aws:ecs:[a-z0-9-]+:[0-9]+:task-definition/qontinui-staging-migrator:[0-9]+$ ]] \
+  || die "newest migrator task definition is not one ARN: '$migrator_td'"
 
 declare -A uri
 uri[coord]="$(image_of "$(service_task_def coord)")"
