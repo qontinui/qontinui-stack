@@ -36,7 +36,9 @@ docker info >/dev/null 2>&1 || { echo "restore: dockerd does not answer; cannot 
 # Status, not Running: a crash-looping container reads Running=false between
 # restarts (Status=restarting) and would come back during pg_restore.
 for c in qontinui-prod-coord qontinui-prod-web; do
-  st="$(docker inspect -f '{{.State.Status}}' "$c" 2>/dev/null || echo absent)"
+  # A missing container makes docker inspect print an empty line AND fail, so
+  # `|| echo absent` inside the substitution would yield "\nabsent".
+  st="$(docker inspect -f '{{.State.Status}}' "$c" 2>/dev/null)" || st=absent
   case "$st" in
     exited|created|absent) ;;
     *) echo "restore: $c is $st; stop coord and web first (docker compose stop coord web)" >&2; exit 2 ;;
@@ -66,6 +68,12 @@ fi
 psql_pg -d postgres -c "CREATE DATABASE qontinui_db OWNER qontinui_user ENCODING 'UTF8' TEMPLATE template0"
 
 echo "restore: pg_restore -j 32 (log: $dir/restore.err)"
+# fetch.sh leaves transfer/ and transfer/RUN/ root-only (700), and pg_restore runs
+# as postgres, which must reach $dir/db (a directory dump cannot be piped in). Let
+# the postgres group traverse both, without listing them (710); the dump files
+# themselves are 644. postgres owns every row of this data anyway.
+chgrp postgres "$(dirname "$dir")" "$dir"
+chmod 710 "$(dirname "$dir")" "$dir"
 t1=$(date +%s)
 set +e
 runuser -u postgres -- pg_restore -d qontinui_db -j 32 --no-tablespaces "$dir/db" 2> "$dir/restore.err"

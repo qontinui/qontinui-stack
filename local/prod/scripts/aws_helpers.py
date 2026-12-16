@@ -220,7 +220,10 @@ def dump_rds(run: str) -> None:
         ],
     }
     net = {"awsvpcConfiguration": svc["networkConfiguration"]["awsvpcConfiguration"]}
-    _run_once(s, "qontinui-prodmove-dump", spec, net, timeout_s=6 * 3600)
+    # Rehearsal 20261216: coord.git_write_ledger (57 GB, mostly TOAST) is copied by
+    # ONE pg_dump worker and alone took ~6 h with RDS CPU-bound, so 6 h would have
+    # stopped a nearly finished dump.
+    _run_once(s, "qontinui-prodmove-dump", spec, net, timeout_s=12 * 3600)
     print(f"aws_helpers: database dump of run {run} is at {dest}", file=sys.stderr)
 
 
@@ -241,7 +244,13 @@ def dump_jetstream(run: str, live: bool) -> None:
         "containerDefinitions": [
             {"name": "tar", "image": ALPINE_IMAGE, "essential": False,
              "entryPoint": ["/bin/sh", "-c"],
-             "command": ["set -eu; tar -C /js -cf /work/jetstream.tar . && ls -l /work/jetstream.tar"],
+             # Live (rehearsal): NATS keeps writing, and busybox tar fails with
+             # "short read" when a file shrinks under it. cp reads each file to
+             # its end, so copy first and tar the copy.
+             "command": ["set -eu; " + ("mkdir /work/js && cp -a /js/. /work/js/ && src=/work/js; " if live
+                                        else "src=/js; ")
+                         + "tar -C \"$src\" -cf /work/jetstream.tar . && ls -l /work/jetstream.tar"
+                         + ("; rm -rf /work/js" if live else "")],
              "mountPoints": [{"sourceVolume": "jetstream", "containerPath": "/js", "readOnly": True},
                              {"sourceVolume": "work", "containerPath": "/work"}],
              "logConfiguration": _log_config(td)},
