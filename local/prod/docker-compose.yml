@@ -1,0 +1,363 @@
+# qontinui-prod — production coord + web on Nilan, off AWS.
+#
+# Plan: qontinui-dev-notes plans/2026-12-15-production-moves-off-aws-onto-nilan-by-dump-and-restore.md
+# Runbook: qontinui-dev-notes runbooks/2026-12-15-production-off-aws-onto-nilan.md
+#
+# What runs where:
+#   * Postgres 16 is NATIVE (local/postgres/install.sh), not in this file. Its
+#     data is on the LUKS volume at /data/prod/pg and it listens on the tailnet
+#     address and on 172.30.0.1, the gateway of the external `qontinui-prod`
+#     network created by local/prod/install.sh (subnet 172.30.0.0/24). Every
+#     container here reaches it as 172.30.0.1:5432.
+#   * Everything below runs in the `qontinui-prod` compose project, in
+#     prod.slice (cgroup_parent), which outranks the CI and agent slices on
+#     CPU and I/O and reserves 64G of memory (local/prod/systemd/prod.slice).
+#   * State lives under /data/prod (LUKS): nats, s3, coord mirrors. Redis keeps
+#     no state on purpose: coord's claims are TTL keys whose history is in
+#     coord.claims_audit, and pub/sub stores nothing.
+#   * Secrets live in /data/prod/secrets (0700 root), rendered by
+#     scripts/env-from-ecs.sh from the live ECS task definitions plus
+#     env/*.overrides.env. Nothing secret is committed and no default here is a
+#     credential: a missing compose.env fails `docker compose config` loudly
+#     (${VAR:?}) rather than starting with a guessable value.
+#
+# Exposure: nothing publishes on the tailnet or any public interface. The
+# public path is Cloudflare Tunnel -> edge (Caddy) -> coord / web; cloudflared
+# dials OUT, so no inbound port is opened. The edge also publishes on loopback
+# only, for probes on Nilan and for `ssh -L` from spaceship during the
+# rehearsal. scripts/tests/test_prod_stack.py pins all of this.
+#
+# Images: coord, web and migrator are first-party images tagged locally as
+# qontinui-prod-<name>:<tag> (pulled from ECR and retagged before cutover, built
+# on Nilan by scripts/deploy.sh after it). Third-party images are pinned by
+# digest with their push dates (scripts/tests/test_image_pins.py).
+
+name: qontinui-prod
+
+# Every long-running service carries the same five settings, spelled out in
+# each (no YAML merge key: scripts/tests/test_published_ports.py refuses `<<:`
+# under a service, since a merged block could carry ports it cannot read):
+# restart unless-stopped, pids_limit 4096, cgroup_parent prod.slice (the slice's
+# CPU/IO weight and memory floor), the qontinui-prod network, json-file logs
+# capped at 10 x 100 MB. scripts/tests/test_prod_stack.py checks each service.
+
+services:
+  coord:
+    restart: unless-stopped
+    pids_limit: 4096
+    cgroup_parent: prod.slice
+    networks: [qontinui-prod]
+    logging:
+      driver: json-file
+      options:
+        max-size: "100m"
+        max-file: "10"
+    image: qontinui-prod-coord:${COORD_TAG:?}
+    container_name: qontinui-prod-coord
+    env_file: [/data/prod/secrets/coord.env]
+    depends_on:
+      redis:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+      object-store-init:
+        condition: service_completed_successfully
+    volumes:
+      # create_host_path false: if the LUKS volume is not mounted, refuse to start
+      # rather than create /data/prod/coord/mirrors on the unencrypted disk underneath it.
+      - type: bind
+        source: /data/prod/coord/mirrors
+        target: /var/lib/qontinui-coord/mirrors
+        bind:
+          create_host_path: false
+    stop_grace_period: 60s
+
+  web:
+    restart: unless-stopped
+    pids_limit: 4096
+    cgroup_parent: prod.slice
+    networks: [qontinui-prod]
+    logging:
+      driver: json-file
+      options:
+        max-size: "100m"
+        max-file: "10"
+    image: qontinui-prod-web:${WEB_TAG:?}
+    container_name: qontinui-prod-web
+    env_file: [/data/prod/secrets/web.env]
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/api/v1/health/live', timeout=5)\" || exit 1"]
+      interval: 15s
+      timeout: 6s
+      retries: 5
+      start_period: 60s
+    stop_grace_period: 30s
+
+  # One-shot `alembic upgrade head` against the native Postgres, the same image
+  # ECS's qontinui-migrator task runs. Profile-gated: scripts/deploy.sh and the
+  # cutover run it explicitly; `up` never migrates by surprise.
+  migrator:
+    pids_limit: 4096
+    cgroup_parent: prod.slice
+    networks: [qontinui-prod]
+    logging:
+      driver: json-file
+      options:
+        max-size: "100m"
+        max-file: "10"
+    image: qontinui-prod-migrator:${MIGRATOR_TAG:?}
+    container_name: qontinui-prod-migrator
+    env_file: [/data/prod/secrets/migrator.env]
+    restart: "no"
+    profiles: [migrate]
+
+  redis:
+    restart: unless-stopped
+    pids_limit: 4096
+    cgroup_parent: prod.slice
+    networks: [qontinui-prod]
+    logging:
+      driver: json-file
+      options:
+        max-size: "100m"
+        max-file: "10"
+    image: redis:7.4.11-alpine@sha256:d9436322172a5b482c187bf1f363d3c4fea086fcca6b9c8a94de8f0f39ed3193 # released: 2026-10-26 pinned: 2026-12-15
+    container_name: qontinui-prod-redis
+    # The two parameters coord depends on, as ElastiCache's qontinui-staging-redis7
+    # group sets them: allkeys-lru, and Ex keyspace events (claims_expiry_watcher).
+    # The password goes into a config file written by the shell's printf builtin,
+    # never onto a process's command line (host `ps` shows container processes,
+    # and this host runs CI and agent jobs). Overriding the entrypoint skips the
+    # image's drop to the redis user, so `user:` does it.
+    user: redis
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        umask 077
+        printf 'requirepass "%s"\n' "$$REDIS_PASSWORD" > /tmp/redis.conf
+        exec redis-server /tmp/redis.conf --appendonly no --save "" --maxmemory 4gb --maxmemory-policy allkeys-lru --notify-keyspace-events Ex
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD in /data/prod/secrets/compose.env}
+
+  # Single node with JetStream, as ECS runs it (aws/modules/nats: `nats-server -m
+  # 8222 -js -sd /data --user qontinui_client --pass $NATS_PASSWORD`), but with
+  # the password in a config file written by the shell's printf builtin, as a
+  # quoted string (so the config parser never reads a hex password as a number),
+  # never on the command line. The store copied from EFS
+  # at cutover lands in /data/prod/nats. ECS runs the floating `nats:2-alpine`,
+  # whose running digest matched no current 2.x tag on 2026-12-15 (an older 2.x);
+  # a newer server reads an older store.
+  nats:
+    restart: unless-stopped
+    pids_limit: 4096
+    cgroup_parent: prod.slice
+    networks: [qontinui-prod]
+    logging:
+      driver: json-file
+      options:
+        max-size: "100m"
+        max-file: "10"
+    image: nats:2.15.3-alpine@sha256:558394a23dd3c36f2d3a64b51865fd09908010e80a542cea5e75c2af543ed62a # released: 2026-11-12 pinned: 2026-12-15
+    container_name: qontinui-prod-nats
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        umask 077
+        printf 'port: 4222\nhttp_port: 8222\njetstream { store_dir: "/data" }\nauthorization { user: qontinui_client, password: "%s" }\n' "$$NATS_PASSWORD" > /tmp/nats.conf
+        exec nats-server -c /tmp/nats.conf
+    environment:
+      NATS_PASSWORD: ${NATS_PASSWORD:?set NATS_PASSWORD in /data/prod/secrets/compose.env}
+    volumes:
+      # create_host_path false: if the LUKS volume is not mounted, refuse to start
+      # rather than create /data/prod/nats on the unencrypted disk underneath it.
+      - type: bind
+        source: /data/prod/nats
+        target: /data
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O-", "http://localhost:8222/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  # S3 for coord's three bucket variables. Its root key pair IS the
+  # qontinui-prod-coord IAM key pair, so coord's single default credential chain
+  # signs both real AWS (SNS, Cognito) and this store (S3, via
+  # AWS_ENDPOINT_URL_S3). coord's S3 clients use virtual-host addressing
+  # (no force_path_style), so each bucket name is a network alias of this
+  # service and versitygw runs with a virtual domain.
+  object-store:
+    restart: unless-stopped
+    pids_limit: 4096
+    cgroup_parent: prod.slice
+    # networks: below, with the bucket aliases
+    logging:
+      driver: json-file
+      options:
+        max-size: "100m"
+        max-file: "10"
+    build:
+      context: ../../object-store
+      dockerfile: Dockerfile
+    image: qontinui-prod-object-store:local
+    container_name: qontinui-prod-object-store
+    environment:
+      ROOT_ACCESS_KEY: ${S3_ACCESS_KEY:?set S3_ACCESS_KEY in /data/prod/secrets/compose.env}
+      ROOT_SECRET_KEY: ${S3_SECRET_KEY:?set S3_SECRET_KEY in /data/prod/secrets/compose.env}
+      VGW_REGION: us-east-1
+      VGW_VIRTUAL_DOMAIN: object-store
+    # ext4 on the LUKS volume supports user xattrs, so no metadata sidecar.
+    volumes:
+      # create_host_path false: if the LUKS volume is not mounted, refuse to start
+      # rather than create /data/prod/s3/data on the unencrypted disk underneath it.
+      - type: bind
+        source: /data/prod/s3/data
+        target: /data
+        bind:
+          create_host_path: false
+    networks:
+      qontinui-prod:
+        aliases:
+          - qontinui-staging-blob-3eb4c9bd.object-store
+          - qontinui-staging-session-output-cold-ad2c0776.object-store
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O-", "http://127.0.0.1:9000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    ports:
+      - "127.0.0.1:9100:9000"  # bind: loopback; auth: sigv4 (bucket sync from spaceship over ssh -L only)
+
+  object-store-init:
+    pids_limit: 4096
+    cgroup_parent: prod.slice
+    networks: [qontinui-prod]
+    logging:
+      driver: json-file
+      options:
+        max-size: "100m"
+        max-file: "10"
+    image: amazon/aws-cli:2.39.6@sha256:eccdb3ec77e159d43ca6a750a70738c546883138be7f094498294a1477ec7e42 # released: 2026-11-06 pinned: 2026-12-15
+    container_name: qontinui-prod-object-store-init
+    restart: "no"
+    depends_on:
+      object-store:
+        condition: service_healthy
+    environment:
+      AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY:?}
+      AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY:?}
+      AWS_DEFAULT_REGION: us-east-1
+      AWS_ENDPOINT_URL: http://object-store:9000
+      AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+      AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        for b in qontinui-staging-blob-3eb4c9bd qontinui-staging-session-output-cold-ad2c0776; do
+          aws s3api head-bucket --bucket "$$b" >/dev/null 2>&1 || aws s3api create-bucket --bucket "$$b" >/dev/null
+          aws s3api head-bucket --bucket "$$b"
+        done
+        echo "prod buckets ready"
+
+  # Host routing and the /metrics gate the ALB did (listener rules 90/100/110/111).
+  edge:
+    restart: unless-stopped
+    pids_limit: 4096
+    cgroup_parent: prod.slice
+    networks: [qontinui-prod]
+    logging:
+      driver: json-file
+      options:
+        max-size: "100m"
+        max-file: "10"
+    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0 # released: 2026-11-13 pinned: 2026-12-15
+    container_name: qontinui-prod-edge
+    depends_on: [coord, web]
+    environment:
+      METRICS_TOKEN: ${METRICS_TOKEN:?set METRICS_TOKEN in /data/prod/secrets/compose.env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+    ports:
+      - "127.0.0.1:8080:80"  # bind: loopback; auth: per route (coord jwt, web session); probes and ssh -L only
+
+  # Remote-managed tunnel: its public hostnames (coord.qontinui.io,
+  # api.qontinui.io, coord.staging.qontinui.io, web.staging.qontinui.io) all
+  # point at http://edge:80 in the Cloudflare configuration. Profile-gated so
+  # the stack runs before the zone exists; the cutover starts it.
+  cloudflared:
+    restart: unless-stopped
+    pids_limit: 4096
+    cgroup_parent: prod.slice
+    networks: [qontinui-prod]
+    logging:
+      driver: json-file
+      options:
+        max-size: "100m"
+        max-file: "10"
+    image: cloudflare/cloudflared:2026.11.2@sha256:55c7e3e8d89d5e8d20b75a82f3602cbf98e06db406e73e282073cfdc5a9a3af6 # released: 2026-11-23 pinned: 2026-12-15
+    container_name: qontinui-prod-cloudflared
+    profiles: [tunnel]
+    depends_on: [edge]
+    command: ["tunnel", "--no-autoupdate", "--metrics", "0.0.0.0:2000", "run"]
+    environment:
+      # Not `:?`: compose interpolates every service, so a required token would
+      # stop `up` before a tunnel exists. The tunnel profile is switched on
+      # only together with the token (set-compose-env.sh --tunnel-token).
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:-}
+
+  # Print the sha256 of each named variable as a container receives it from its
+  # env file, never the value. scripts/env-from-ecs.sh compares these with the
+  # digests it computed from the source, which is how a multi-line PEM mangled
+  # by env-file quoting is caught before coord starts. One service per env
+  # file, because coord.env and web.env share names (DATABASE_URL, ...).
+  envcheck-coord:
+    image: amazon/aws-cli:2.39.6@sha256:eccdb3ec77e159d43ca6a750a70738c546883138be7f094498294a1477ec7e42 # released: 2026-11-06 pinned: 2026-12-15
+    profiles: [envcheck]
+    restart: "no"
+    network_mode: none
+    env_file: [/data/prod/secrets/coord.env]
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        # printenv appends one newline; head -c -1 takes exactly that one off, so
+        # a value that itself ends in a newline (a PEM) keeps it, as $$( ) would not.
+        for n in $$ENVCHECK_NAMES; do
+          printenv "$$n" >/dev/null || { echo "$$n MISSING"; continue; }
+          printf '%s %s\n' "$$n" "$$(printenv "$$n" | head -c -1 | sha256sum | cut -c1-64)"
+        done
+    environment:
+      ENVCHECK_NAMES: ${ENVCHECK_NAMES:-}
+
+  envcheck-web:
+    image: amazon/aws-cli:2.39.6@sha256:eccdb3ec77e159d43ca6a750a70738c546883138be7f094498294a1477ec7e42 # released: 2026-11-06 pinned: 2026-12-15
+    profiles: [envcheck]
+    restart: "no"
+    network_mode: none
+    env_file: [/data/prod/secrets/web.env]
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        # printenv appends one newline; head -c -1 takes exactly that one off, so
+        # a value that itself ends in a newline (a PEM) keeps it, as $$( ) would not.
+        for n in $$ENVCHECK_NAMES; do
+          printenv "$$n" >/dev/null || { echo "$$n MISSING"; continue; }
+          printf '%s %s\n' "$$n" "$$(printenv "$$n" | head -c -1 | sha256sum | cut -c1-64)"
+        done
+    environment:
+      ENVCHECK_NAMES: ${ENVCHECK_NAMES:-}
+
+networks:
+  qontinui-prod:
+    external: true

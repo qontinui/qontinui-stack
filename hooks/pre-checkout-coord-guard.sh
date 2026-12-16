@@ -787,10 +787,19 @@ trimmed="$(printf '%s' "$response_body" | tr -d '[:space:]')"
 
 if [[ "$trimmed" == "null" || -z "$trimmed" ]]; then
   decide_conflict "no Worktree claim held" \
-"Acquire one before changing branches in this tree:
+"Acquire one before changing branches in this tree. The claim doors take a
+device credential (coord will refuse anonymous claim writes; plan
+2026-10-15-main-merge-claims-are-takeable-by-any-caller), staged in a 0600
+header file and never on argv:
+    : \"\${COORD_DEVICE_JWT:?set COORD_DEVICE_JWT to a fresh device JWT}\" && hdr=\$(mktemp) &&
+    printf 'Authorization: Bearer %s\\n' \"\$COORD_DEVICE_JWT\" > \"\$hdr\" &&
     curl -X POST $coord_url/claims/acquire \\
-         -H 'Content-Type: application/json' \\
-         -d '{\"kind\":\"worktree\",\"resource_key\":\"$canonical_path\",\"machine_id\":\"$machine_id\"}'" \
+         -H @\"\$hdr\" -H 'Content-Type: application/json' \\
+         -d '{\"kind\":\"worktree\",\"resource_key\":\"$canonical_path\",\"machine_id\":\"$machine_id\"}'; rm -f \"\$hdr\"
+    (mktemp creates the file 0600. A device JWT lives about 4 h. On a qontinui
+    fleet box, qontinui-claude-config's scripts/lib/coord-tenant-credential.sh
+    stages a fresh credential and scripts/coord-claim-heartbeat.sh keeps a claim
+    alive; each file's header is its usage contract.)" \
     "none"
 fi
 

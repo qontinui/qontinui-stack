@@ -1,0 +1,206 @@
+#!/usr/bin/env bash
+# local/prod/install.sh — install the qontinui-prod stack on Nilan (root).
+#
+# Plan: qontinui-dev-notes plans/2026-12-15-production-moves-off-aws-onto-nilan-by-dump-and-restore.md
+#
+#   install.sh [--dry-run]            copy local/prod and object-store to
+#                                     /opt/qontinui-prod, install prod.slice, the
+#                                     stack unit and the logical-dump timer, create
+#                                     the qontinui-prod docker network and the
+#                                     /data/prod directories. Does NOT start the
+#                                     stack (the env files must exist first).
+#   install.sh --enable               install, then enable and start the stack
+#                                     and the timer
+#   install.sh --prepare-volume [GB]  create the LUKS2 file container
+#                                     /data/prod.luks (default 1500 GB), its boot
+#                                     keyfile, an offline passphrase keyslot (written
+#                                     root-only to /root, never printed), crypttab
+#                                     and fstab entries, and mount it at /data/prod.
+#                                     Idempotent; refuses if /data is not mounted.
+#   install.sh --check                read-only verdict; exit 1 on any FAIL
+#   install.sh --uninstall [--dry-run] remove the units and /opt/qontinui-prod;
+#                                     never touches /data/prod, the volume or data
+#
+# Exit codes: 0 ok; 1 --check found a failure; 2 usage/precondition refused.
+set -euo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+REPO="$(cd "$HERE/../.." && pwd)"
+OPT=/opt/qontinui-prod
+# Paths under systemd/ and /etc/systemd/system/. The drop-ins put Postgres in
+# prod.slice and after docker (it listens on the docker bridge gateway), and
+# start docker after the volume is mounted. A daemon-reload applies them; docker
+# itself is never restarted here (CI runs on it), so its ordering takes effect
+# at the next boot.
+UNITS=(prod.slice qontinui-prod.service qontinui-prod-logical-dump.service qontinui-prod-logical-dump.timer
+  postgresql@16-qontinui.service.d/40-after-mount.conf postgresql@16-qontinui.service.d/50-prod-slice.conf
+  docker.service.d/40-after-prod-volume.conf)
+NET=qontinui-prod
+SUBNET=172.30.0.0/24
+GATEWAY=172.30.0.1
+VOL_IMG=/data/prod.luks
+VOL_KEY=/etc/qontinui-prod/luks.key
+VOL_MAP=qontinui-prod
+VOL_MNT=/data/prod
+PASS_FILE=/root/qontinui-prod-luks-offline-passphrase.txt
+
+MODE=install DRY=0 ENABLE=0 VOL_GB=1500
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dry-run) DRY=1 ;;
+    --enable) ENABLE=1 ;;
+    --check) MODE=check ;;
+    --uninstall) MODE=uninstall ;;
+    --prepare-volume) MODE=volume; if [ "${2:-}" ] && [ "${2#-}" = "$2" ]; then VOL_GB="$2"; shift; fi ;;
+    -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
+    *) echo "install.sh: unknown argument $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+die() { echo "install.sh: $*" >&2; exit 2; }
+say() { echo "==> $*"; }
+run() { if [ "$DRY" = 1 ]; then echo "+ (dry-run) $*"; else "$@"; fi; }
+on_crypt() { local src; src="$(findmnt -no SOURCE -T "$1" 2>/dev/null | head -1)"; [ -n "$src" ] && lsblk -nso TYPE "$src" 2>/dev/null | grep -qx crypt; }
+
+if [ "$DRY" = 0 ] && [ "$(id -u)" != 0 ] && [ "$MODE" != check ]; then die "$MODE needs root (or --dry-run)"; fi
+
+prepare_volume() {
+  mountpoint -q /data || die "/data is not mounted"
+  command -v cryptsetup >/dev/null || run env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq cryptsetup
+  run install -d -m 0700 "$(dirname "$VOL_KEY")"
+  if [ ! -f "$VOL_KEY" ]; then
+    say "boot keyfile $VOL_KEY"
+    [ "$DRY" = 1 ] || { head -c 64 /dev/urandom > "$VOL_KEY"; chmod 0400 "$VOL_KEY"; }
+  fi
+  if [ ! -f "$VOL_IMG" ]; then run fallocate -l "${VOL_GB}G" "$VOL_IMG"; run chmod 0600 "$VOL_IMG"; fi
+  if [ "$DRY" = 1 ] || ! cryptsetup isLuks "$VOL_IMG"; then
+    run cryptsetup luksFormat --type luks2 --batch-mode --key-file "$VOL_KEY" "$VOL_IMG"
+    if [ "$DRY" = 0 ]; then
+      # No trailing newline: luksAddKey takes every byte of a key file, while a
+      # passphrase typed at the prompt arrives without the newline.
+      ( umask 077; head -c 24 /dev/urandom | base64 | tr -d '\n' > "$PASS_FILE" )
+      cryptsetup luksAddKey --key-file "$VOL_KEY" "$VOL_IMG" "$PASS_FILE"
+      say "offline passphrase written to $PASS_FILE (0600 root): copy it offline, then delete it here"
+    fi
+  fi
+  [ -e "/dev/mapper/$VOL_MAP" ] || run cryptsetup open --key-file "$VOL_KEY" "$VOL_IMG" "$VOL_MAP"
+  if [ "$DRY" = 1 ] || ! blkid "/dev/mapper/$VOL_MAP" >/dev/null 2>&1; then run mkfs.ext4 -q -L qontinui-prod "/dev/mapper/$VOL_MAP"; fi
+  # crypttab: systemd-cryptsetup handles a file-backed container (loop device) itself.
+  local ct="$VOL_MAP $VOL_IMG $VOL_KEY luks,nofail,x-systemd.requires=data.mount"
+  # fstab: no x-systemd.requires= — the device dependency is implicit, and the
+  # option takes the ESCAPED unit name (qontinui\x2dprod), which a plain one
+  # silently misses, stopping the mount at boot (met on Nilan 2026-12-15).
+  local ft="/dev/mapper/$VOL_MAP $VOL_MNT ext4 defaults,nofail 0 2"
+  grep -qxF "$ct" /etc/crypttab 2>/dev/null || { grep -q "^$VOL_MAP " /etc/crypttab 2>/dev/null && die "/etc/crypttab has a different $VOL_MAP line"; [ "$DRY" = 1 ] && echo "+ (dry-run) append to /etc/crypttab: $ct" || echo "$ct" >> /etc/crypttab; }
+  grep -qxF "$ft" /etc/fstab || { grep -q " $VOL_MNT " /etc/fstab && die "/etc/fstab has a different $VOL_MNT line"; [ "$DRY" = 1 ] && echo "+ (dry-run) append to /etc/fstab: $ft" || echo "$ft" >> /etc/fstab; }
+  run systemctl daemon-reload
+  run install -d "$VOL_MNT"
+  mountpoint -q "$VOL_MNT" || run mount "$VOL_MNT"
+  say "volume ready at $VOL_MNT"
+}
+
+install_all() {
+  if ! { mountpoint -q "$VOL_MNT" && on_crypt "$VOL_MNT"; }; then
+    die "$VOL_MNT is not a mounted dm-crypt volume: run --prepare-volume first"
+  fi
+  if grep -rlI $'\r' "$HERE" "$REPO/object-store" >/dev/null 2>&1; then
+    die "CRLF line endings in the source tree (a Windows checkout or archive?): clone on this host instead"
+  fi
+  say "copying the stack to $OPT"
+  run rm -rf "$OPT.new"
+  run install -d "$OPT.new/local"
+  run cp -a "$HERE" "$OPT.new/local/prod"
+  run cp -a "$REPO/object-store" "$OPT.new/object-store"
+  run rm -rf "$OPT.old"
+  if [ -d "$OPT" ]; then run mv "$OPT" "$OPT.old"; fi
+  run mv "$OPT.new" "$OPT"
+  run rm -rf "$OPT.old"
+  say "units"
+  for u in "${UNITS[@]}"; do run install -D -m 0644 "$HERE/systemd/$u" "/etc/systemd/system/$u"; done
+  run systemctl daemon-reload
+  say "docker network $NET ($SUBNET)"
+  if docker network inspect "$NET" >/dev/null 2>&1; then
+    [ "$(docker network inspect -f '{{range .IPAM.Config}}{{.Subnet}}{{end}}' "$NET")" = "$SUBNET" ] || die "network $NET exists with another subnet"
+  else
+    run docker network create --subnet "$SUBNET" --gateway "$GATEWAY" "$NET"
+  fi
+  say "directories under $VOL_MNT"
+  run install -d -m 0700 "$VOL_MNT/secrets" "$VOL_MNT/transfer"
+  run install -d "$VOL_MNT/logs" "$VOL_MNT/nats" "$VOL_MNT/s3/data" "$VOL_MNT/redis" "$VOL_MNT/coord/mirrors" "$VOL_MNT/backups"
+  # Before the cutover the stack must not start by itself: its env carries
+  # production's live credentials. Undo an earlier --enable unless SERVING says
+  # this host is production.
+  if [ "$ENABLE" = 0 ] && [ ! -e "$VOL_MNT/SERVING" ] && systemctl is-enabled --quiet qontinui-prod.service 2>/dev/null; then
+    say "disabling qontinui-prod.service: not production yet ($VOL_MNT/SERVING absent)"
+    run systemctl disable --now qontinui-prod.service
+  fi
+  if [ "$ENABLE" = 1 ]; then
+    [ -s "$VOL_MNT/secrets/compose.env" ] || die "no $VOL_MNT/secrets/compose.env yet: run pull-images.sh and env-from-ecs.sh from the driver first"
+    run systemctl enable --now qontinui-prod.service qontinui-prod-logical-dump.timer
+  fi
+  say "installed"
+}
+
+check() {
+  local rc=0 u f
+  ok() { echo "OK   $*"; }
+  bad() { echo "FAIL $*"; rc=1; }
+  # verdict "<ok text>" "<fail text>" COMMAND...: OK when COMMAND succeeds.
+  verdict() { local yes="$1" no="$2"; shift 2; if "$@"; then ok "$yes"; else bad "$no"; fi; }
+  eq() { [ "$1" = "$2" ]; }
+  volume_ok() { mountpoint -q "$VOL_MNT" && on_crypt "$VOL_MNT"; }
+
+  verdict "$VOL_MNT is a mounted dm-crypt volume" "$VOL_MNT is not a mounted dm-crypt volume" volume_ok
+  verdict "crypttab unlocks $VOL_MAP at boot" "crypttab has no $VOL_MAP line" \
+    grep -q "^$VOL_MAP $VOL_IMG $VOL_KEY " /etc/crypttab
+  if ! grep -q " $VOL_MNT " /etc/fstab; then
+    bad "fstab has no $VOL_MNT line"
+  elif grep " $VOL_MNT " /etc/fstab | grep -q 'x-systemd.requires=systemd-cryptsetup@qontinui-prod'; then
+    bad "fstab names the unescaped unit systemd-cryptsetup@qontinui-prod (the mount fails at boot)"
+  else
+    ok "fstab mounts $VOL_MNT"
+  fi
+  if [ -e "$PASS_FILE" ]; then echo "WARN $PASS_FILE still on Nilan: copy it offline, then delete it"
+  else ok "offline passphrase file removed from Nilan"; fi
+  for u in "${UNITS[@]}"; do
+    verdict "unit $u matches this checkout" "unit $u missing or differs" cmp -s "$HERE/systemd/$u" "/etc/systemd/system/$u"
+  done
+  verdict "prod.slice CPUWeight 1000" "prod.slice not loaded with CPUWeight 1000" \
+    eq "$(systemctl show prod.slice -p CPUWeight --value 2>/dev/null)" 1000
+  # ControlGroup is where the running process is; Slice is only the unit file's
+  # wish, which a drop-in changes without moving a running cluster.
+  pg_in_slice() { case "$(systemctl show postgresql@16-qontinui.service -p ControlGroup --value 2>/dev/null)" in /prod.slice/*) return 0 ;; *) return 1 ;; esac; }
+  verdict "Postgres runs in prod.slice" "Postgres is not running in prod.slice (restart it in a quiet moment to apply the drop-in)" pg_in_slice
+  verdict "docker network $NET $SUBNET" "docker network $NET missing or wrong subnet" \
+    eq "$(docker network inspect -f '{{range .IPAM.Config}}{{.Subnet}}{{end}}' "$NET" 2>/dev/null)" "$SUBNET"
+  verdict "$VOL_MNT/secrets is 0700" "$VOL_MNT/secrets missing or not 0700" \
+    eq "$(stat -c %a "$VOL_MNT/secrets" 2>/dev/null)" 700
+  verdict "$OPT matches this checkout" "$OPT differs from this checkout (re-run install.sh)" \
+    diff -rq "$HERE" "$OPT/local/prod"
+  if [ -s "$VOL_MNT/secrets/compose.env" ]; then
+    verdict "compose config resolves with compose.env" "compose config does not resolve" \
+      docker compose -f "$OPT/local/prod/docker-compose.yml" --env-file "$VOL_MNT/secrets/compose.env" config -q
+    for f in coord.env web.env migrator.env; do verdict "$f present" "$f missing" test -s "$VOL_MNT/secrets/$f"; done
+  else
+    echo "INFO no compose.env yet (pull-images.sh, then env-from-ecs.sh)"
+  fi
+  if systemctl is-enabled --quiet qontinui-prod.service 2>/dev/null; then ok "qontinui-prod.service enabled"
+  else echo "INFO qontinui-prod.service not enabled"; fi
+  return "$rc"
+}
+
+uninstall() {
+  for u in qontinui-prod-logical-dump.timer qontinui-prod.service; do run systemctl disable --now "$u" 2>/dev/null || true; done
+  for u in "${UNITS[@]}"; do run rm -f "/etc/systemd/system/$u"; done
+  run systemctl daemon-reload
+  run rm -rf "$OPT"
+  say "uninstalled; $VOL_MNT, the volume, the docker network and all data are untouched"
+}
+
+case "$MODE" in
+  volume) prepare_volume ;;
+  install) install_all ;;
+  check) check ;;
+  uninstall) uninstall ;;
+esac

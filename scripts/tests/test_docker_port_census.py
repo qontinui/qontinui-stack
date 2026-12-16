@@ -1055,7 +1055,8 @@ def test_every_continue_in_the_readers_names_an_allowed_skip():
         $tokens = $null; $errs = $null
         $ast = [System.Management.Automation.Language.Parser]::ParseFile($CENSUS_PATH, [ref]$tokens, [ref]$errs)
         $text = Get-Content -LiteralPath $CENSUS_PATH
-        , @(foreach ($fn in 'Read-FirewallLog', 'Get-FirewallLineClass', 'Get-CensusRecordProblem', 'ConvertFrom-CensusLines', 'Invoke-SummarizeMode', 'Invoke-SummarizeCore') {
+        , @(foreach ($fn in 'Read-FirewallLog', 'Get-FirewallLineClass', 'Get-CensusRecordProblem', 'ConvertFrom-CensusLines', 'Invoke-SummarizeMode', 'Invoke-SummarizeCore',
+                'Test-JsonLineSyntax', 'Add-HeartbeatInterval', 'Close-OpenIntervals', 'Add-ConnSampleAggregate', 'Add-Consumer') {
             $def = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fn }, $true)
             foreach ($c in $def.FindAll({ param($n) $n -is [System.Management.Automation.Language.ContinueStatementAst] }, $true)) {
                 @{ fn = $fn; line = $text[$c.Extent.StartLineNumber - 1] }
@@ -1073,6 +1074,9 @@ def test_every_continue_in_the_readers_names_an_allowed_skip():
             assert "++" in c["line"], c["line"]
     # Get-FirewallLineClass has no continue at all: it returns a class.
     assert not [c for c in got if c["fn"] == "Get-FirewallLineClass"]
+    # The compiled per-line checks (QontinuiCensus, C#) are outside the
+    # syntax tree read above, so they hold no continue at all.
+    assert not re.search(r"\bcontinue\b", _ps_census_q("$script:ScanSource"))
 
 
 @pytest.mark.parametrize("line", [
@@ -1633,3 +1637,135 @@ def test_coverage_just_below_the_floor_is_unknown_even_when_it_rounds_to_it(tmp_
     assert row["coverage"] == 0.95
     assert row["verdict"] == "UNKNOWN"
     assert "below" in row["reason"]
+
+
+# --- bounded-memory summary (plan 2026-12-15-docker-port-census-summarize-holds-the-whole-window-in-memory)
+
+# Golden verdicts. Each file under fixtures/docker-port-census/golden/ is the
+# verdict.json the summary wrote BEFORE it was changed to stream (the script
+# at qontinui-stack 6633d48), generated under pwsh 7 on Linux (WSL Ubuntu)
+# through this module's summarize(), with exactly these arguments (plus the fixed -To and
+# -TailscaleStatusJson summarize() always passes; -HostAddresses rides with
+# every -FirewallLog so no live host read enters the file). The new summary
+# must write the same bytes: union seconds, consumer order, first/last_seen
+# and sample counts are all in them. verdict.json carries no generated_at and
+# no path, so nothing is excluded. Line endings alone are normalised, because
+# a Windows checkout (core.autocrlf) holds the golden with CRLF and pwsh on
+# Windows writes CRLF; on Linux both are LF already.
+GOLDEN = FIXTURES / "golden"
+_HOST = ("-HostAddresses", "192.168.8.200")
+GOLDEN_CASES = {
+    "full-loopback": ("full-loopback", ()),
+    "full-loopback--quiet-log": ("full-loopback", QUIET_LOG),
+    "full-loopback--empty-log": ("full-loopback", ("-FirewallLog", str(FIXTURES / "empty-pfirewall.txt"), *_HOST)),
+    "full-loopback--drop-only-log": ("full-loopback", ("-FirewallLog", str(FIXTURES / "drop-only-pfirewall.txt"), *_HOST)),
+    "full-loopback--events-lost-log": ("full-loopback", ("-FirewallLog", str(FIXTURES / "events-lost-pfirewall.txt"), *_HOST)),
+    "lan": ("lan", ()),
+    "lan--lan-cidrs": ("lan", ("-LanCidrs", "10.0.0.0/8")),
+    "tailnet": ("tailnet", ()),
+    "gap": ("gap", ()),
+    "overlap": ("overlap", ()),
+    "loopback-v6--quiet-log": ("loopback-v6", QUIET_LOG),
+    "owners--quiet-log": ("owners", QUIET_LOG),
+    "stale-port--quiet-log": ("stale-port", QUIET_LOG),
+    "firewall-log--own-log": ("firewall-log", ("-FirewallLog", str(FIXTURES / "firewall-log" / "pfirewall.txt"), *_HOST)),
+    "firewall-log--own-log-no-host-match": ("firewall-log", ("-FirewallLog", str(FIXTURES / "firewall-log" / "pfirewall.txt"), "-HostAddresses", "10.255.255.1")),
+    "firewall-rotated--own-log": ("firewall-rotated", ("-FirewallLog", str(FIXTURES / "firewall-rotated" / "pfirewall.txt"), *_HOST)),
+    "out-of-order": ("out-of-order", ()),
+    "out-of-order--quiet-log": ("out-of-order", QUIET_LOG),
+}
+
+
+def golden_path(case: str) -> Path:
+    return GOLDEN / f"{case}.expected-verdict.json"
+
+
+@pytest.mark.parametrize("case", sorted(GOLDEN_CASES))
+def test_verdict_bytes_equal_the_golden(tmp_path, case):
+    scenario, extra = GOLDEN_CASES[case]
+    summarize(tmp_path, scenario, *extra)
+    got = (tmp_path / scenario / "verdict.json").read_bytes().replace(b"\r\n", b"\n")
+    want = golden_path(case).read_bytes().replace(b"\r\n", b"\n")
+    assert got == want, f"{case}: verdict.json differs from {golden_path(case).name}"
+
+
+def test_every_fixture_directory_has_a_golden():
+    scenarios = {s for s, _ in GOLDEN_CASES.values()}
+    dirs = {d.name for d in FIXTURES.iterdir() if d.is_dir() and list(d.glob("census-*.jsonl"))}
+    assert dirs == scenarios
+    for case in GOLDEN_CASES:
+        assert golden_path(case).is_file(), case
+
+
+def test_out_of_order_runs_across_files_keep_the_union_and_first_seen(tmp_path):
+    # census-20261207.jsonl (read first) holds the later run; inside it a
+    # heartbeat at 10:29:30 starts before the open interval [10:30, 11:00)
+    # and overlaps it. census-20261208.jsonl then reaches back to 10:00.
+    # Union for 5433: [10:00,10:10:30) + [10:15,10:21) + [10:25:00.25,10:25:05.5)
+    # + [10:29:30,11:00) = 630 + 360 + 5.25 + 1830 = 2825.25 s.
+    v, _ = summarize(tmp_path, "out-of-order")
+    row = port_row(v, 5433)
+    assert row["coverage"] == round(2825.25 / 3600, 4)
+    lan = {c["remote"]: c for c in row["consumers"]["lan"]}
+    # First seen in the file read SECOND; the client of a LAN row is ignored,
+    # so two clients fold into one consumer.
+    assert lan["192.168.8.21"]["first_seen"] == "2026-12-08T10:02:00Z"
+    assert lan["192.168.8.21"]["samples"] == 3
+    # The same tick in both runs is one sample.
+    assert lan["192.168.8.22"]["samples"] == 5
+    # Classified with a WSL subnet only the later-read file recorded.
+    assert [c["remote"] for c in row["consumers"]["wsl"]] == ["172.20.3.4"]
+    v6 = {c["client"]: c for c in row["consumers"]["loopback-v6"]}
+    # A null and an empty client are both UNKNOWN: one consumer.
+    assert v6["UNKNOWN"]["samples"] == 3
+    assert v6["UNKNOWN"]["first_seen"] == "2026-12-08T10:02:00Z"
+    assert list(row["consumers"]) == ["lan", "loopback-v6", "wsl"]
+
+
+def _census_with_conns(out: Path, n: int) -> None:
+    # One window, full coverage, n conn lines with distinct timestamps.
+    t0 = 1796724000
+    la = {"Domain": True, "Private": True, "Public": True}
+    ports = [{"port": 5433, "source": "compose", "project": "qontinui-stack", "service": "postgres"}]
+    out.mkdir(parents=True)
+    with open(out / "census-20261208.jsonl", "w", encoding="utf-8", newline="\n") as f:
+        f.write(json.dumps({"event": "start", "ts": t0, "run": "r", "pid": 1, "wsl_subnets": ["172.20.0.0/20"], "align_end": t0 + 3590}) + "\n")
+        for k in range(60):
+            f.write(json.dumps({"event": "heartbeat", "ts": t0 + 60 * k, "run": "r", "interval": 60, "ok": True,
+                                "ports": ports, "log_allowed": la, "enabled": la}) + "\n")
+        step = 3599.0 / n
+        for i in range(n):
+            f.write(json.dumps({"event": "conn", "ts": t0 + i * step, "run": "r", "port": 5433, "source": "compose",
+                                "owner": "com.docker.backend", "remote": f"192.168.8.{20 + i % 8}", "remote_port": 50000 + i % 1000,
+                                "family": "v4", "class": "lan", "client": None}) + "\n")
+
+
+def _peak_working_set(out: Path) -> int:
+    exe = pwsh_or_fail()
+    proc = subprocess.run(
+        [exe, "-NoProfile", "-NonInteractive", "-File", str(CENSUS), "-Summarize", "-OutDir", str(out),
+         "-WindowHours", "1", "-To", "2026-12-08T11:00:00Z", "-TailscaleStatusJson", str(TAILSCALE)],
+        capture_output=True, text=True, timeout=300,
+        env={**os.environ, "NO_COLOR": "1", "TZ": "UTC", "QCENSUS_TEST_ROOT": "C:\\fw"},
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    peaks = [int(l.split()[1]) for l in proc.stdout.splitlines() if l.startswith("peak_working_set_bytes ")]
+    assert len(peaks) == 1, proc.stdout
+    assert peaks[0] > 0
+    return peaks[0]
+
+
+def test_peak_working_set_does_not_grow_with_conn_lines(tmp_path):
+    # Today's data: 2.4 M lines, most of them conn lines. Holding each parsed
+    # record until every file is read made the peak grow with the line count
+    # (measured 2026-12-15 on these rows: +497 MB from 20 k to 80 k under 5.1,
+    # +481 MB under pwsh 7). Aggregated as they are read, 4x the
+    # lines must cost well under 64 MB more.
+    small = tmp_path / "small"
+    large = tmp_path / "large"
+    _census_with_conns(small, 20_000)
+    _census_with_conns(large, 80_000)
+    p_small = _peak_working_set(small)
+    p_large = _peak_working_set(large)
+    growth = p_large - p_small
+    assert growth < 64 * 1024 * 1024, f"peak {p_small} -> {p_large}: grew {growth} bytes"
