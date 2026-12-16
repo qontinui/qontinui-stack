@@ -196,10 +196,35 @@ class Sudoers(unittest.TestCase):
         # deploy.sh then refuses it with exit 2 (test_preconditions_exit_2...).
         self.assertTrue(sudo_admits(c, self.D, [f"coord {SHA}"]))
 
+    @staticmethod
+    def regex_capable_visudo() -> tuple[str | None, list[str]]:
+        """A classic visudo >= 1.9.10, and what every candidate reported.
+
+        Ubuntu 26.04 (GitHub's ubuntu-latest from late 2026) points `visudo`
+        at sudo-rs (`visudo-rs 0.2.13`), which has no regex arguments and
+        rejects this file; classic sudo stays installed as `visudo.ws`. The
+        installer refuses a host whose `sudo -V` is not classic >= 1.9.10, so
+        the only visudo whose verdict means anything here is a classic one.
+        """
+        seen: list[str] = []
+        for name in ("visudo.ws", "visudo"):
+            path = shutil.which(name) or next(
+                (p for p in (f"/usr/sbin/{name}", f"/sbin/{name}") if os.path.exists(p)), None)
+            if path is None:
+                continue
+            out = subprocess.run([path, "-V"], capture_output=True, text=True)
+            first = (out.stdout + out.stderr).strip().splitlines()[:1]
+            seen.append(f"{path}: {first[0] if first else '<no output>'}")
+            m = re.match(r"^visudo(?:\.ws)? version (\d+)\.(\d+)\.(\d+)", first[0] if first else "")
+            if m and tuple(int(g) for g in m.groups()) >= (1, 9, 10):
+                return path, seen
+        return None, seen
+
     def test_visudo_parses_it(self) -> None:
-        visudo = shutil.which("visudo") or next((p for p in ("/usr/sbin/visudo", "/sbin/visudo") if os.path.exists(p)), None)
+        visudo, seen = self.regex_capable_visudo()
         if visudo is None:
-            self.skipTest("visudo not installed")
+            self.skipTest("no classic visudo >= 1.9.10 (regex arguments) installed; found: "
+                          + ("; ".join(seen) or "none"))
         r = subprocess.run([visudo, "-cf", str(DR / "sudoers")], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
