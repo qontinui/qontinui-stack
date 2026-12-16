@@ -474,7 +474,7 @@ def dump_rds(run: str, prestaged: str | None = None) -> None:
     net = {"awsvpcConfiguration": svc["networkConfiguration"]["awsvpcConfiguration"]}
     # Rehearsal 20261216: coord.git_write_ledger (57 GB, mostly TOAST) is copied by
     # ONE pg_dump worker; the whole dump took 5 h 40 m with RDS CPU-bound (runbook
-# "Phase 2 rehearsal log", qontinui-dev-notes 3ef8135), so 6 h would have
+    # "Phase 2 rehearsal log", qontinui-dev-notes 3ef8135), so 6 h would have
     # stopped a nearly finished dump.
     _run_once(s, "qontinui-prodmove-dump", spec, net, timeout_s=12 * 3600)
     print(f"aws_helpers: database dump of run {run} is at {dest}", file=sys.stderr)
