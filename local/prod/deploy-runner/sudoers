@@ -1,0 +1,11 @@
+# /etc/sudoers.d/qontinui-prod-deploy -- installed by
+# local/prod/deploy-runner/install-deploy-runner.sh (qontinui-stack). Re-run it
+# rather than editing this file; --check compares the two.
+#
+# Each production-deploy runner user may run exactly one command as root:
+# deploy.sh for its own service with a 40-hex git sha as the tag. The argument
+# list is a sudo regular expression (sudo >= 1.9.10), matched against the whole
+# argument string, so no other argument, flag, path or second word gets
+# through. A `*` glob would also match spaces and therefore extra arguments.
+qontinui-deploy-coord ALL=(root) NOPASSWD: /opt/qontinui-prod/local/prod/scripts/deploy.sh ^coord [0-9a-f]{40}$
+qontinui-deploy-web ALL=(root) NOPASSWD: /opt/qontinui-prod/local/prod/scripts/deploy.sh ^web [0-9a-f]{40}$

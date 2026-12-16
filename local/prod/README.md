@@ -58,6 +58,43 @@ one credential chain for both.
 | `scripts/sync-buckets.sh` | driver | copies coord's two buckets into the local store; re-runs copy only the delta |
 | `scripts/deploy.sh` | Nilan | rolls coord or web to an image on the host (web migrates first), with health check and rollback |
 | `scripts/logical-dump.sh` | Nilan (timer) | nightly `pg_dump` of the non-coord schemas, 14 kept |
+| `deploy-runner/install-deploy-runner.sh` | Nilan | the two production-deploy GitHub Actions runners; `--check`, `--uninstall` |
+
+## Deploys from GitHub Actions (`deploy-runner/`)
+
+`deploy-coord.yml` (job `deploy-nilan`) and `deploy-web.yml` (job
+`deploy-nilan`) run on `[self-hosted, qontinui-prod-deploy]`: one repo-scoped
+runner per repo on Nilan, each under its own system user
+(`qontinui-deploy-coord`, `qontinui-deploy-web`; nologin, in `docker` only).
+They build `qontinui-prod-<svc>:<sha>` on the rootful daemon and run
+`sudo -n /opt/qontinui-prod/local/prod/scripts/deploy.sh <svc> <40-hex sha>`.
+
+- **The boundary is the job-started hook** (`deploy-runner/job-started.sh`,
+  rendered root-owned to `/usr/local/lib/qontinui-prod-deploy/`). A repo-scoped
+  runner takes jobs from any branch's workflows, and its user is
+  root-equivalent through docker, so the hook fails every job whose
+  `GITHUB_WORKFLOW_REF` is not exactly the deploy workflow at
+  `refs/heads/main`, before any step runs.
+- **sudo admits one command per user**: `deploy.sh coord <40 hex>` /
+  `deploy.sh web <40 hex>`, by sudo regex (`deploy-runner/sudoers`, sudo >=
+  1.9.10). Nilan has 1.9.16p2.
+- **deploy.sh's exit codes** are the contract with the workflows: 0 deployed
+  and healthy; 3 moved, put back on the previous tag, previous healthy; 1
+  failed with the state not known good; 2 refused before changing anything.
+  A cancelled job (INT/TERM, or its output pipe gone) still rolls back. After a
+  healthy deploy it keeps the running, previous and 5 newest image tags.
+
+Install, after `install.sh` (which makes `/opt/qontinui-prod` root-owned, so
+nobody but root can change the `deploy.sh` that sudo runs):
+
+```bash
+sudo /opt/qontinui-prod/local/prod/deploy-runner/install-deploy-runner.sh
+sudo /opt/qontinui-prod/local/prod/install.sh --check     # includes the runners
+```
+
+Run it with sudo from your own account: it mints each registration token with
+your `gh` login (admin on both repos), and hands it to the runner's `config.sh`
+only through its environment.
 
 ## Order
 

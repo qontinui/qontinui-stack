@@ -5,20 +5,82 @@
 #   deploy.sh web TAG [--migrator-tag MTAG]
 #
 # The image qontinui-prod-<service>:TAG must exist (the deploy workflow builds it
-# on Nilan's self-hosted runner; before cutover pull-images.sh puts it here). For
-# web, the migrator (qontinui-prod-migrator:MTAG, default TAG) runs
+# on Nilan's production-deploy runner; before cutover pull-images.sh puts it
+# here). For web, the migrator (qontinui-prod-migrator:MTAG, default TAG) runs
 # `alembic upgrade head` first, as ECS's deploy did. Then the service is
 # recreated with the new tag and probed through the edge until healthy; on
 # failure the previous tag is put back and the service recreated again.
 # Every deploy is appended to /data/prod/logs/deploys.log.
+#
+# The deploy workflows reach this through sudo (deploy-runner/sudoers admits
+# exactly `deploy.sh coord <40 hex>` and `deploy.sh web <40 hex>`).
+#
+# EXIT CODES -- a caller may rely on each:
+#   0  deployed: the service runs TAG and answered healthy through the edge.
+#   3  the service was moved to TAG, then put back on the previous tag, and the
+#      previous tag answered healthy (a failed `up`, an unhealthy TAG, or an
+#      INT/TERM/HUP/PIPE while TAG was being rolled). The service is serving.
+#   1  failed, and the state is NOT known to be good: the migration failed
+#      (the schema may be part-applied; web was not moved), there was no
+#      previous tag to put back, the previous tag did not answer healthy
+#      either, the run was interrupted during or right after the migration
+#      (web not moved, the schema possibly moved), or an unexpected error
+#      ended the script. Read /data/prod/logs/deploys.log.
+#   2  usage or precondition refused (not root, unknown service, image
+#      missing), or interrupted before anything changed. Nothing was changed.
+# Whenever the service was moved and has to be put back, the line
+# "rolling back to <previous tag>" is printed before the rollback starts
+# (deploy-coord.yml reads it), on exit 3 and on the exit-1 arms after a move.
+#
+# A CANCELLED JOB, as measured on Nilan on 2026-12-16 (sudo 1.9.16p2; no tty,
+# so sudo's use_pty makes no pty). The probe: a stand-in for this script, run
+# as `setsid bash --noprofile --norc -eo pipefail -c 'sudo -n FAKE 2>&1 | tee F'`
+# (the runner's step shell), then the runner's cancel sequence (actions/runner
+# ProcessInvoker: SIGINT to the step shell, 7.5 s, SIGTERM, 2.5 s, SIGKILL to
+# each process of its tree) sent as the runner user. FAKE logged no INT, TERM
+# or HUP, survived, and got SIGPIPE on its first write. In words: the runner
+# sends INT, then TERM, to the step's shell only;
+# neither reaches sudo or this script. It then SIGKILLs the step's process
+# tree, which kills sudo (its real uid is the runner user) and `tee`, but not
+# this root process: it keeps running, unsignalled, and its output pipe has no
+# reader. It learns of the cancel from SIGPIPE on its next write. So the health
+# wait writes one line per probe, and PIPE -- like INT, TERM and HUP, which a
+# root operator or a tty may still send -- runs the same rollback as a failed
+# health check once the tag has been switched. From then on every line goes to
+# /data/prod/logs/deploy-interrupted.log and every further signal is ignored
+# until the rollback has finished.
+#
+# ONE DEPLOY AT A TIME, host-wide: compose.env holds both services' tags, and a
+# cancelled job's deploy.sh can still be rolling back when the next one starts.
+# A second deploy waits up to 15 min for the lock, then exits 2. local/prod/
+# install.sh takes the same lock while it swaps /opt/qontinui-prod.
+#
+# OUTPUT. docker compose's own output (the migrator's alembic log included) goes
+# to /data/prod/logs/deploy-<service>.out, never to the caller's pipe: a compose
+# client meeting a dead reader first could fail a migration that is still
+# running. Only this script's own lines reach the caller, which keeps them the
+# cancel detector.
+#
+# RETENTION. After a healthy deploy, qontinui-prod-<service> keeps the tag it
+# now runs, the previous tag and the 5 newest tags by image creation time;
+# for web the same for qontinui-prod-migrator. Dangling images and build cache
+# older than 72 h are pruned. All of it is best-effort: it never changes the
+# exit code, and an image a container still uses is never removed.
 set -euo pipefail
+set -E   # the ERR trap below also covers functions
 here="$(cd "$(dirname "$0")" && pwd)"
 S=/data/prod/secrets
-svc="${1:?usage: deploy.sh coord|web TAG [--migrator-tag MTAG]}"; tag="${2:?TAG}"; shift 2
+LOGDIR=/data/prod/logs
+LOCK=/run/qontinui-prod-deploy.lock
+KEEP_NEWEST=5
+usage() { echo "usage: deploy.sh coord|web TAG [--migrator-tag MTAG]" >&2; exit 2; }
+[ $# -ge 2 ] || usage
+svc="$1"; tag="$2"; shift 2
+{ [ -n "$svc" ] && [ -n "$tag" ]; } || usage
 mtag="$tag"
 while [ $# -gt 0 ]; do
   case "$1" in
-    --migrator-tag) mtag="${2:?--migrator-tag needs a tag}"; shift 2 ;;
+    --migrator-tag) [ -n "${2:-}" ] || usage; mtag="$2"; shift 2 ;;
     *) echo "deploy: unknown argument $1" >&2; exit 2 ;;
   esac
 done
@@ -28,41 +90,158 @@ case "$svc" in
   web) key=WEB_TAG; host=api.qontinui.io; path=/api/v1/health/live ;;
   *) echo "deploy: unknown service $svc" >&2; exit 2 ;;
 esac
-docker image inspect "qontinui-prod-$svc:$tag" >/dev/null 2>&1 || { echo "deploy: image qontinui-prod-$svc:$tag not on this host" >&2; exit 2; }
-dc() { docker compose -f "$here/../docker-compose.yml" --env-file "$S/compose.env" "$@"; }
+
+# phase: pre (nothing changed) -> migrating (MIGRATOR_TAG set, migration
+# running) -> migrated (web only: schema moved, web not yet) -> rolling (the
+# service tag switched) -> deployed (healthy; only retention left) or rollback
+# (putting the previous tag back).
+phase=pre
+prev="" prev_m=""
+dc() { docker compose -f "$here/../docker-compose.yml" --env-file "$S/compose.env" "$@" >>"$LOGDIR/deploy-$svc.out" 2>&1; }
 set_tag() { printf '{"%s": "%s"}' "$1" "$2" | "$here/set-compose-env.sh" >/dev/null; }
 healthy() {
-  for _ in $(seq 1 36); do
+  local i
+  for i in $(seq 1 36); do
+    # Also the cancel detector: with the reader gone this write raises SIGPIPE
+    # (see the header); if PIPE was ignored when this started, it fails with
+    # EPIPE instead, and reader_gone acts on that.
+    echo "deploy: probing $host$path ($i/36)" >&2 || reader_gone
     curl -fsS -o /dev/null --max-time 5 -H "Host: $host" "http://127.0.0.1:8080$path" && return 0
     sleep 5
   done
   return 1
 }
+log() { printf '%s %s %s %s -> %s %s\n' "$(date -u +%FT%TZ)" "$svc" "$1" "${prev:-none}" "$tag" "${2:-}" >> "$LOGDIR/deploys.log"; }
+
+# rollback <reason>: put the previous tag back and exit 3 (healthy) or 1.
+# Runs with every signal ignored and errexit off: it must finish.
+rollback() {
+  trap '' INT TERM HUP PIPE
+  trap - ERR
+  set +e
+  phase=rollback
+  # A reader that is gone (sudo killed by a cancelled job) leaves the write
+  # failing with EPIPE (PIPE is ignored now): from then on, write to a file.
+  if ! echo "deploy: $svc:$tag $1; rolling back to ${prev:-none}" >&2 2>/dev/null; then
+    exec >>"$LOGDIR/deploy-interrupted.log" 2>&1
+    echo "$(date -u +%FT%TZ) deploy $svc $tag: $1; rolling back to ${prev:-none}"
+  fi
+  if [ -z "$prev" ]; then
+    log failed-no-previous "$1"; echo "deploy: no previous $key to put back; $svc is left on $tag" >&2; exit 1
+  fi
+  if ! set_tag "$key" "$prev"; then
+    log rollback-failed "$1: could not record $key=$prev"; echo "deploy: could not record $key=$prev" >&2; exit 1
+  fi
+  if dc up -d --no-deps "$svc" && healthy; then
+    log rolled-back "$1"; echo "deploy: $svc back on $prev and healthy" >&2; exit 3
+  fi
+  log rollback-unhealthy "$1"; echo "deploy: $svc on $prev is not healthy either" >&2; exit 1
+}
+
+# shellcheck disable=SC2317,SC2329  # invoked by the traps below
+on_signal() {
+  trap '' INT TERM HUP PIPE
+  trap - ERR
+  set +e
+  # Best effort to the caller, who may already be gone; then a file.
+  echo "deploy: interrupted by $1 during $phase" >&2 2>/dev/null
+  if [ "$phase" = rolling ]; then
+    echo "deploy: $svc:$tag interrupted by $1; rolling back to ${prev:-none}" >&2 2>/dev/null
+  fi
+  exec >>"$LOGDIR/deploy-interrupted.log" 2>&1
+  echo "$(date -u +%FT%TZ) deploy $svc $tag interrupted by $1 during $phase"
+  case "$phase" in
+    pre) log interrupted-unchanged "$1"; exit 2 ;;
+    deployed) exit 0 ;;   # deployed and healthy; only the retention tail was cut short
+    migrating)
+      # Whether the migration ran, failed or finished is unknown (a relayed
+      # signal waits for it to return): MIGRATOR_TAG stays on the requested tag
+      # (read only under the migrate profile; the next deploy rewrites it).
+      log interrupted-migrating "$1"; exit 1 ;;
+    migrated) log interrupted-migrated "$1"; exit 1 ;;   # schema moved, web not
+    *) rollback "interrupted by $1" ;;
+  esac
+}
+# Any other failure that ends the script (errexit) exits 1, never with the
+# failing command's own status: a 2 or 3 leaking from a helper would read as
+# "nothing changed" or "rolled back healthy".
+# shellcheck disable=SC2317,SC2329  # invoked by the ERR trap
+on_error() {
+  trap - ERR
+  echo "deploy: unexpected failure (exit $1) at line $2 during $phase" >&2 2>/dev/null
+  if [ "$phase" = migrating ] && [ -n "$prev_m" ]; then set_tag MIGRATOR_TAG "$prev_m" || true; fi
+  log "error-during-$phase" "exit $1 at line $2" 2>/dev/null || true
+  exit 1
+}
+trap 'on_error $? $LINENO' ERR
+# reader_gone: a write to the caller failed (EPIPE with PIPE ignored on entry,
+# or EIO): the same as SIGPIPE, except while rolling back, which goes on.
+# shellcheck disable=SC2317,SC2329  # invoked from || on the writes below
+reader_gone() { [ "$phase" = rollback ] || on_signal EPIPE; }
+for s in INT TERM HUP PIPE; do
+  # shellcheck disable=SC2064  # $s is meant to expand now, once per signal
+  trap "on_signal SIG$s" "$s"
+done
+
+exec 9>"$LOCK"
+if ! flock -w 900 9; then echo "deploy: another deploy has held $LOCK for 15 min; nothing changed" >&2; exit 2; fi
+# A job cancelled while it waited for the lock has no reader now: this write
+# raises SIGPIPE while nothing has changed (exit 2).
+echo "deploy: $svc $tag (lock held; compose output in $LOGDIR/deploy-$svc.out)" || reader_gone
+docker image inspect "qontinui-prod-$svc:$tag" >/dev/null 2>&1 || { echo "deploy: image qontinui-prod-$svc:$tag not on this host" >&2; exit 2; }
 prev="$(python3 "$here/envfile.py" get "$S/compose.env" "$key" || true)"
-log() { printf '%s %s %s %s -> %s %s\n' "$(date -u +%FT%TZ)" "$svc" "$1" "${prev:-none}" "$tag" "${2:-}" >> /data/prod/logs/deploys.log; }
 
 if [ "$svc" = web ]; then
   docker image inspect "qontinui-prod-migrator:$mtag" >/dev/null 2>&1 || { echo "deploy: migrator image :$mtag missing" >&2; exit 2; }
   prev_m="$(python3 "$here/envfile.py" get "$S/compose.env" MIGRATOR_TAG || true)"
+  echo "deploy: migrating (qontinui-prod-migrator:$mtag)" || reader_gone
+  phase=migrating
   set_tag MIGRATOR_TAG "$mtag"
-  echo "deploy: migrating (qontinui-prod-migrator:$mtag)"
   if ! dc --profile migrate run --rm migrator; then
     if [ -n "$prev_m" ]; then set_tag MIGRATOR_TAG "$prev_m"; fi
-    log migrate-failed; echo "deploy: migration failed; web not changed" >&2; exit 1
+    log migrate-failed; echo "deploy: migration failed; web not changed" >&2 || true; exit 1
   fi
+  phase=migrated
+  # A job cancelled during the migration is caught here, before web moves.
+  echo "deploy: migration done; switching $svc to $tag" || reader_gone
 fi
+
+# keep_newest <repo> <tag>...: remove every tag of <repo> that is neither named
+# nor among the KEEP_NEWEST newest by image creation time.
+keep_newest() {
+  local repo=$1 t created n=0; shift
+  docker image ls "$repo" --format '{{.Tag}}' | grep -vx '<none>' | while read -r t; do
+      created=$(docker image inspect -f '{{.Created}}' "$repo:$t" 2>/dev/null) || continue
+      printf '%s %s\n' "$created" "$t"
+    done | sort -r | while read -r created t; do
+      n=$((n + 1))
+      [ "$n" -le "$KEEP_NEWEST" ] && continue
+      case " $* " in *" $t "*) continue ;; esac
+      if docker image rm "$repo:$t" >/dev/null 2>&1; then echo "deploy: retention removed $repo:$t"; fi
+    done
+}
+retention() {
+  trap - ERR
+  set +e
+  # Under the lock: a deploy queued behind this one may have passed its image
+  # check for a tag this would remove.
+  keep_newest "qontinui-prod-$svc" "$tag" "$prev"
+  if [ "$svc" = web ]; then keep_newest qontinui-prod-migrator "$mtag" "$prev_m"; fi
+  exec 9>&-   # the host-wide prunes need not hold up the next deploy
+  docker image prune -f >/dev/null
+  docker builder prune -f --filter until=72h >/dev/null
+  return 0
+}
+
+phase=rolling
 set_tag "$key" "$tag"
 # `up` failing (a bad image, a port clash) goes the same rollback way as an
 # unhealthy service: under set -e it would otherwise exit with the new tag
 # recorded, and the next boot would start it.
 if dc up -d --no-deps "$svc" && healthy; then
-  log ok; echo "deploy: $svc now $tag (was ${prev:-none})"; exit 0
+  phase=deployed
+  log ok || true; echo "deploy: $svc now $tag (was ${prev:-none})" || true
+  retention || true   # in this shell: its `exec 9>&-` must release OUR lock fd
+  exit 0
 fi
-echo "deploy: $svc:$tag not healthy through the edge; rolling back to ${prev:-none}" >&2
-if [ -n "$prev" ]; then
-  set_tag "$key" "$prev"
-  if dc up -d --no-deps "$svc" && healthy; then log rolled-back; else log rollback-unhealthy; fi
-else
-  log failed-no-previous
-fi
-exit 1
+rollback "not healthy through the edge"
