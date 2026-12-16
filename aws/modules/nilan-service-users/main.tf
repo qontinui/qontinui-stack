@@ -57,7 +57,7 @@ locals {
 resource "aws_iam_user" "coord" {
   name = "${local.name}-coord"
   path = "/service/"
-  tags = { Purpose = "coord on Nilan: SNS pager + Cognito describe (plan 2026-12-15)" }
+  tags = { Purpose = "coord on Nilan: SNS pager + Cognito describe - plan 2026-12-15" }
 }
 
 data "aws_iam_policy_document" "coord" {
@@ -91,7 +91,7 @@ resource "aws_iam_user_policy" "coord" {
 resource "aws_iam_user" "web" {
   name = "${local.name}-web"
   path = "/service/"
-  tags = { Purpose = "web on Nilan: Cognito admin + SES send (plan 2026-12-15)" }
+  tags = { Purpose = "web on Nilan: Cognito admin + SES send - plan 2026-12-15" }
 }
 
 # The web module's task_cognito_linking and task_ses_send grants, verbatim.
