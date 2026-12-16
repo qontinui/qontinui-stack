@@ -7,6 +7,7 @@ judges that tree. Each tampering below must make --check fail.
 
 from __future__ import annotations
 
+import configparser
 import os
 import re
 import shutil
@@ -25,27 +26,29 @@ VALUES = {
     ("cluster", "ssl_key_file"): "/etc/qontinui-pg/tls/server.key",
     ("publisher", "dsn"): "host=publisher.invalid port=5432 dbname=qontinui_db user=qontinui_replication",
     ("pgbackrest", "enabled"): "true",
-    ("pgbackrest", "repo2_type"): "posix",
-    ("pgbackrest", "repo2_path"): "/srv/repo2",
+    # Two SFTP repositories, as on Nilan; repo3 (S3) stays disabled with its
+    # REPLACE_MEs, which must not break the render.
+    ("pgbackrest.repo1", "sftp-host"): "10.0.0.1",
+    ("pgbackrest.repo2", "sftp-host"): "100.64.0.20",
 }
 
 
 def make_config(path: str, overrides: dict | None = None) -> None:
+    """The example with VALUES and ``overrides`` applied; a None value removes the key."""
     values = dict(VALUES)
     values.update(overrides or {})
-    section = None
-    out = []
-    with open(EXAMPLE, encoding="utf-8") as fh:
-        for line in fh:
-            m = re.match(r"^\[(.+)\]\s*$", line)
-            if m:
-                section = m.group(1)
-            k = re.match(r"^([A-Za-z0-9_]+)\s*=", line)
-            if k and (section, k.group(1)) in values:
-                line = f"{k.group(1)} = {values[(section, k.group(1))]}\n"
-            out.append(line)
+    p = configparser.ConfigParser(interpolation=None)
+    p.optionxform = str
+    p.read(EXAMPLE, encoding="utf-8")
+    for (section, key), value in values.items():
+        if not p.has_section(section):
+            p.add_section(section)
+        if value is None:
+            p.remove_option(section, key)
+        else:
+            p.set(section, key, value)
     with open(path, "w", encoding="utf-8") as fh:
-        fh.writelines(out)
+        p.write(fh)
     os.chmod(path, 0o640)
 
 
@@ -92,8 +95,8 @@ class InstallerTest(unittest.TestCase):
         self.assertIn("hostssl all  all  100.64.0.0/10  scram-sha-256", hba)
         units = os.listdir(os.path.join(self.root, "etc/systemd/system"))
         self.assertIn("qontinui-pg-follower.service", units)
-        self.assertIn("qontinui-pg-backup-full.timer", units)
-        cipher = os.path.join(self.root, "etc/pgbackrest/conf.d/qontinui-cipher.conf")
+        self.assertIn("qontinui-pg-backup-full-repo1.timer", units)
+        cipher = os.path.join(self.root, "etc/pgbackrest/conf.d/qontinui-repo1-cipher.conf")
         self.assertEqual(os.stat(cipher).st_mode & 0o777, 0o640)
         self.assertTrue(os.path.islink(os.path.join(self.root, "usr/local/bin/qontinui-pg")))
 
@@ -147,7 +150,9 @@ class InstallerTest(unittest.TestCase):
         self.assertFalse(os.path.exists(self.hba))
         self.assertFalse(os.path.exists(os.path.join(self.root, "opt/qontinui-pg")))
         self.assertTrue(os.path.exists(os.path.join(self.root, "etc/qontinui-pg/qontinui-pg.conf")))
-        self.assertTrue(os.path.exists(os.path.join(self.root, "etc/pgbackrest/conf.d/qontinui-cipher.conf")))
+        for n in (1, 2):
+            self.assertTrue(os.path.exists(
+                os.path.join(self.root, f"etc/pgbackrest/conf.d/qontinui-repo{n}-cipher.conf")))
         self.assertIn("pg_dropcluster", res.stdout)
 
     def test_12_dry_run_changes_nothing(self):
@@ -160,6 +165,209 @@ class InstallerTest(unittest.TestCase):
         for path in ("/etc/qontinui-pg", "/opt/qontinui-pg", "/etc/postgresql/16/qontinui",
                      "/etc/systemd/system/qontinui-pg-follower.service", "/usr/local/bin/qontinui-pg"):
             self.assertFalse(os.path.exists(path), f"--dry-run created {path}")
+
+
+class PgBackRestReposTest(unittest.TestCase):
+    """D7 (2026-12-15 plan): any number of [pgbackrest.repoN] repositories, every
+    one encrypted with its own passphrase; disabled ones are not rendered."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="qpg-repos-")
+        self.root = os.path.join(self.tmp, "root")
+        self.conf = os.path.join(self.tmp, "qontinui-pg.conf")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def install(self, overrides: dict | None = None) -> subprocess.CompletedProcess:
+        make_config(self.conf, overrides)
+        return sh("--root", self.root, "--config", self.conf)
+
+    def read(self, rel: str) -> str:
+        with open(os.path.join(self.root, rel), encoding="utf-8") as fh:
+            return fh.read()
+
+    def conf_d(self, name: str) -> str:
+        return os.path.join(self.root, "etc/pgbackrest/conf.d", name)
+
+    def assert_refused(self, overrides: dict, needle: str):
+        res = self.install(overrides)
+        self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+        self.assertIn(needle, res.stderr)
+
+    def assert_check_fails(self, needle: str):
+        res = sh("--check", "--root", self.root)
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        fails = [ln for ln in res.stdout.splitlines() if ln.startswith("FAIL")]
+        self.assertTrue(any(needle in ln for ln in fails), f"no FAIL line mentions {needle!r}:\n{res.stdout}")
+
+    def test_01_two_sftp_repos_and_a_disabled_s3_one(self):
+        res = self.install()
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertNotIn("-cipher-pass=", res.stdout + res.stderr)
+        pgb = self.read("etc/pgbackrest/pgbackrest.conf").splitlines()
+        for n in (1, 2):
+            for line in (f"repo{n}-type=sftp", f"repo{n}-path=/repo", f"repo{n}-cipher-type=aes-256-cbc",
+                         f"repo{n}-retention-full-type=time", f"repo{n}-retention-full=35",
+                         f"repo{n}-bundle=y", f"repo{n}-block=y", f"repo{n}-sftp-host-key-check-type=strict",
+                         f"repo{n}-sftp-known-host=/var/lib/postgresql/.ssh/known_hosts"):
+                self.assertIn(line, pgb)
+        self.assertIn("repo1-sftp-host=10.0.0.1", pgb)
+        self.assertIn("repo2-sftp-host=100.64.0.20", pgb)
+        self.assertIn("repo2-sftp-host-port=2222", pgb)
+        self.assertIn("archive-async=y", pgb)
+        self.assertFalse([ln for ln in pgb if ln.startswith("repo3-")], "disabled repo3 was rendered")
+        self.assertFalse([ln for ln in pgb if "cipher-pass" in ln], "a passphrase is in pgbackrest.conf")
+        units = os.listdir(os.path.join(self.root, "etc/systemd/system"))
+        for n in (1, 2):
+            for unit in (f"qontinui-pg-backup-full-repo{n}.service", f"qontinui-pg-backup-full-repo{n}.timer",
+                         f"qontinui-pg-backup-diff-repo{n}.service", f"qontinui-pg-backup-diff-repo{n}.timer"):
+                self.assertIn(unit, units)
+        self.assertFalse([u for u in units if "repo3" in u])
+        full1 = self.read("etc/systemd/system/qontinui-pg-backup-full-repo1.service")
+        diff2 = self.read("etc/systemd/system/qontinui-pg-backup-diff-repo2.service")
+        self.assertIn("--repo=1 --process-max=8 --type=full backup", full1)
+        self.assertIn("--repo=2 --process-max=2 --type=diff backup", diff2)
+        self.assertIn("/usr/bin/flock /run/lock/qontinui-pg-backup.lock", full1)
+        passes = []
+        for n in (1, 2):
+            path = self.conf_d(f"qontinui-repo{n}-cipher.conf")
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o640)
+            m = re.search(rf"^repo{n}-cipher-pass=(\S{{40,}})$", self.read(path), re.M)
+            self.assertIsNotNone(m, f"repo{n} cipher file holds no passphrase")
+            passes.append(m.group(1))
+        self.assertNotEqual(passes[0], passes[1], "the repositories share one passphrase")
+        self.assertFalse(os.path.exists(self.conf_d("qontinui-repo3-cipher.conf")))
+        res = sh("--check", "--root", self.root)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        for n in (1, 2):
+            self.assertIn(f"OK   pgBackRest repo{n} (sftp) is encrypted (aes-256-cbc)", res.stdout)
+            self.assertIn(f"repo{n}-cipher-pass is set (value not shown)", res.stdout)
+        self.assertNotIn(passes[0], res.stdout + res.stderr)
+        # Re-running keeps each passphrase.
+        self.assertEqual(self.install().returncode, 0)
+        self.assertIn(passes[0], self.read("etc/pgbackrest/conf.d/qontinui-repo1-cipher.conf"))
+
+    def test_02_placeholder_in_an_enabled_repo_is_refused(self):
+        self.assert_refused({("pgbackrest.repo2", "sftp-host"): "REPLACE_ME"}, "[pgbackrest.repo2] sftp-host")
+
+    def test_03_placeholder_in_an_enabled_s3_repo_is_refused(self):
+        self.assert_refused({("pgbackrest.repo3", "enabled"): "true"}, "[pgbackrest.repo3] s3-endpoint")
+
+    def test_04_secrets_and_managed_keys_are_refused(self):
+        self.assert_refused({("pgbackrest.repo1", "sftp-private-key-passphrase"): "x"}, "is a secret")
+        self.assert_refused({("pgbackrest.repo1", "cipher-type"): "none"}, "may not be overridden")
+        self.assert_refused({("pgbackrest.repo1", "repo1-sftp-host"): "x"}, "without the repo")
+        self.assert_refused({("pgbackrest.repo1", "s3-bucket"): "x"}, "belongs to a s3 repository")
+
+    def test_05_host_key_checking_cannot_be_weakened(self):
+        self.assert_refused({("pgbackrest.repo2", "sftp-host-key-check-type"): "accept-new"},
+                            "sftp-host-key-check-type = accept-new")
+        self.assert_refused({("pgbackrest.repo2", "sftp-host-key-check-type"): "none"},
+                            "sftp-host-key-check-type = none")
+
+    def test_06_bad_sections_are_refused(self):
+        self.assert_refused({("pgbackrest.repo5", "type"): "posix"}, "[pgbackrest.repo5] is not a repository")
+        self.assert_refused({("pgbackrest.repo1", "enabled"): "false", ("pgbackrest.repo2", "enabled"): "false"},
+                            "at least one enabled")
+
+    def test_07_unencrypted_repo_fails_check(self):
+        self.assertEqual(self.install().returncode, 0)
+        path = os.path.join(self.root, "etc/pgbackrest/pgbackrest.conf")
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text.replace("repo2-cipher-type=aes-256-cbc\n", ""))
+        self.assert_check_fails("repo2 (sftp) is encrypted")
+
+    def test_08_missing_or_wide_cipher_file_fails_check(self):
+        self.assertEqual(self.install().returncode, 0)
+        os.chmod(self.conf_d("qontinui-repo1-cipher.conf"), 0o644)
+        self.assert_check_fails("qontinui-repo1-cipher.conf: mode")
+        os.remove(self.conf_d("qontinui-repo2-cipher.conf"))
+        self.assert_check_fails("qontinui-repo2-cipher.conf: exists")
+
+    def test_09_s3_repo_needs_its_credentials_file(self):
+        res = self.install({("pgbackrest.repo3", "enabled"): "true",
+                            ("pgbackrest.repo3", "s3-endpoint"): "s3.example.invalid",
+                            ("pgbackrest.repo3", "s3-bucket"): "bucket",
+                            ("pgbackrest.repo3", "s3-region"): "region-1"})
+        # Everything is written; the closing --check fails on the missing keys file.
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn("qontinui-repo3-s3.conf", res.stdout)
+        pgb = self.read("etc/pgbackrest/pgbackrest.conf").splitlines()
+        self.assertIn("repo3-type=s3", pgb)
+        self.assertIn("repo3-s3-uri-style=path", pgb)
+        self.assertIn("repo3-cipher-type=aes-256-cbc", pgb)
+        self.assert_check_fails("qontinui-repo3-s3.conf: exists")
+        s3 = self.conf_d("qontinui-repo3-s3.conf")
+        with open(s3, "w", encoding="utf-8") as fh:
+            fh.write("[global]\nrepo3-s3-key=REPLACE_ME\nrepo3-s3-key-secret=secret\n")
+        os.chmod(s3, 0o640)
+        self.assert_check_fails("repo3-s3-key is set")
+        with open(s3, "w", encoding="utf-8") as fh:
+            fh.write("[global]\nrepo3-s3-key=keyid\nrepo3-s3-key-secret=secret\n")
+        res = sh("--check", "--root", self.root)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertNotIn("secret", res.stdout.replace("key-secret", ""))
+
+    def test_10_a_disabled_repos_leftover_secret_fails_check(self):
+        # A retired repository's cipher file left in conf.d still defines
+        # repo2-* for pgBackRest, which would configure (or refuse) repo2.
+        self.assertEqual(self.install().returncode, 0)
+        res = self.install({("pgbackrest.repo2", "enabled"): "false"})
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)  # the closing --check
+        units = os.listdir(os.path.join(self.root, "etc/systemd/system"))
+        self.assertFalse([u for u in units if "repo2" in u], "the retired repo2's backup units were kept")
+        self.assertIn("qontinui-pg-backup-full-repo1.timer", units)
+        self.assert_check_fails("names a repository that is not enabled")
+
+    def test_11_the_old_layouts_repo2_passphrase_is_carried_over(self):
+        os.makedirs(os.path.dirname(self.conf_d("x")))
+        legacy = self.conf_d("qontinui-cipher.conf")
+        with open(legacy, "w", encoding="utf-8") as fh:
+            fh.write("[global]\nrepo2-cipher-pass=the-old-repo2-passphrase-0123456789abcdefghij\n")
+        os.chmod(legacy, 0o640)
+        res = self.install()
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertFalse(os.path.exists(legacy))
+        self.assertIn("the-old-repo2-passphrase", self.read("etc/pgbackrest/conf.d/qontinui-repo2-cipher.conf"))
+        # With repo2 disabled it cannot be carried over: refused, nothing generated.
+        shutil.rmtree(self.root)
+        os.makedirs(os.path.dirname(self.conf_d("x")))
+        with open(legacy, "w", encoding="utf-8") as fh:
+            fh.write("[global]\nrepo2-cipher-pass=old\n")
+        self.assert_refused({("pgbackrest.repo2", "enabled"): "false"}, "qontinui-cipher.conf")
+        self.assertTrue(os.path.exists(legacy))
+        # Refused before anything was rendered: the host is as it was.
+        self.assertFalse(os.path.exists(os.path.join(self.root, "etc/pgbackrest/pgbackrest.conf")))
+
+    def test_12_enabled_is_required_and_keys_are_lower_case(self):
+        self.assert_refused({("pgbackrest.repo3", "enabled"): None}, "[pgbackrest.repo3] enabled is required")
+        self.assert_refused({("pgbackrest.repo3", "enabled"): None, ("pgbackrest.repo3", "Enabled"): "false"},
+                            "keys are lower-case")
+        self.assert_refused({("pgbackrest.repo1", "S3-Key"): "x"}, "keys are lower-case")
+        self.assert_refused({("pgbackrest.repo1", "sftp-host"): "10.0.0.1\nrepo1-cipher-type=none"}, "one line")
+
+    def test_13_a_secrets_file_postgres_cannot_read_fails_check(self):
+        self.assertEqual(self.install().returncode, 0)
+        os.chmod(self.conf_d("qontinui-repo1-cipher.conf"), 0o600)
+        self.assert_check_fails("qontinui-repo1-cipher.conf: mode 0o600")
+
+    def test_14_uninstall_refuses_a_config_the_validator_refuses(self):
+        self.assertEqual(self.install().returncode, 0)
+        installed = os.path.join(self.root, "etc/qontinui-pg/qontinui-pg.conf")
+        with open(installed, "a", encoding="utf-8") as fh:
+            fh.write("\n[pgbackrest.repo5]\nenabled = true\ntype = posix\npath = /x\n")
+        res = sh("--check", "--root", self.root)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("pgbackrest.repo5", res.stdout + res.stderr)
+        # Uninstall cannot know its files from that config: it refuses, removing nothing.
+        res = sh("--uninstall", "--root", self.root)
+        self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+        self.assertIn("cannot list the managed files", res.stderr)
+        self.assertTrue(os.path.exists(os.path.join(self.root, "etc/systemd/system/qontinui-pg-backup-full-repo1.timer")))
+        self.assertTrue(os.path.exists(os.path.join(self.root, "opt/qontinui-pg")))
 
 
 if __name__ == "__main__":

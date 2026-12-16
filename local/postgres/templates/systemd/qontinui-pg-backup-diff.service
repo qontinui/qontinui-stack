@@ -1,6 +1,6 @@
 {marker}
 [Unit]
-Description=qontinui local/postgres pgBackRest diff backup (plan D15)
+Description=qontinui local/postgres pgBackRest diff backup to repo{repo} ({repo_type}) (plan D15/D7)
 Requires=postgresql@{version}-{cluster}.service
 After=postgresql@{version}-{cluster}.service
 
@@ -8,6 +8,9 @@ After=postgresql@{version}-{cluster}.service
 Type=oneshot
 User=postgres
 Group=postgres
-ExecStart=/usr/bin/pgbackrest --stanza={stanza} --type=diff backup
+# One repository per run (pgBackRest backs up to one repository per invocation).
+# flock serialises the backups of every repository: they share one stanza, and a
+# slow repository's run must queue the next one, not fail it.
+ExecStart=/usr/bin/flock {backup_lock} /usr/bin/pgbackrest --stanza={stanza} --repo={repo} --process-max={process_max} --type=diff backup
 NoNewPrivileges=yes
 PrivateTmp=yes

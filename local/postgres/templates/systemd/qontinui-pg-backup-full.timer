@@ -1,9 +1,9 @@
 {marker}
 [Unit]
-Description=qontinui local/postgres pgBackRest full backup (plan D15)
+Description=qontinui local/postgres pgBackRest full backup to repo{repo} (plan D15/D7)
 
 [Timer]
-OnCalendar={full_oncalendar}
+OnCalendar={oncalendar}
 Persistent=true
 
 [Install]

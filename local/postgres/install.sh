@@ -22,14 +22,20 @@
 #     login only from the tailnet (coord connects NoTls; WireGuard encrypts
 #     it), hostssl from the tailnet for every other client, reject for the
 #     rest, no trust anywhere.
-#   * pgBackRest (only with [pgbackrest] enabled = true, Phase 4): repo2
-#     off-site and encrypted, time retention 35 days, archive-async with
-#     archive-push-queue-max = 20GiB, NO repo1 on a one-disk host. The repo2
-#     cipher passphrase is generated here and shown once on the console (OD4).
+#   * pgBackRest (only with [pgbackrest] enabled = true): one repository per
+#     enabled [pgbackrest.repoN] section (N = 1..4), EVERY one encrypted
+#     (aes-256-cbc) with its own passphrase, time retention 35 days, bundle and
+#     block on; archive-async with archive-push-queue-max = 20GiB, so a slow or
+#     unreachable repository cannot stall WAL on this host (D4). Each repo's
+#     cipher passphrase is generated HERE into
+#     /etc/pgbackrest/conf.d/qontinui-repoN-cipher.conf (0640 root:postgres)
+#     and never printed; an S3 repository's keys go in qontinui-repoN-s3.conf,
+#     written by the operator. One full and one diff backup unit + timer per
+#     repository, serialised by one flock.
 #   * /opt/qontinui-pg (this directory's lib/, templates/ and qontinui-pg) and
 #     /usr/local/bin/qontinui-pg.
 #   * systemd units qontinui-pg-{follower,seqsync,watchdog,partitions}
-#     (+ backup-full/backup-diff with pgBackRest). INSTALLED, NOT ENABLED:
+#     (+ backup-{full,diff}-repoN per repository). INSTALLED, NOT ENABLED:
 #     enabling them is a Phase 3 step (--enable-services).
 #
 # WHAT IT NEVER DOES
@@ -130,7 +136,22 @@ DATA_DIR="$(conf_get cluster data_directory '')"
 PORT="$(conf_get cluster port 5432)"
 PGB_ENABLED="$(conf_get pgbackrest enabled false)"
 UNIT_NAMES=(follower.service seqsync.timer watchdog.timer partitions.timer)
-case "$PGB_ENABLED" in true|yes|on|1) UNIT_NAMES+=(backup-full.timer backup-diff.timer) ;; esac
+# The per-repository backup timers, as the renderer names them.
+backup_timers() {
+  qpg host list | sed -n 's#^/etc/systemd/system/qontinui-pg-\(backup-.*\.timer\)$#\1#p'
+}
+case "$PGB_ENABLED" in
+  true|yes|on|1)
+    # Only install needs them up front: --check reports a refused config as its
+    # own FAIL, and --uninstall must work whatever the config says.
+    if [ "$MODE" = install ]; then
+      mapfile -t BACKUP_TIMERS < <(backup_timers)
+      [ "${#BACKUP_TIMERS[@]}" -gt 0 ] || die "[pgbackrest] is enabled but no backup timer renders (see the configuration error above)"
+    else
+      mapfile -t BACKUP_TIMERS < <(backup_timers 2>/dev/null || true)
+    fi
+    UNIT_NAMES+=("${BACKUP_TIMERS[@]}") ;;
+esac
 
 need_root() {
   if [ -z "$ROOT" ] && [ "$DRY" = 0 ] && [ "$(id -u)" != 0 ]; then
@@ -236,6 +257,21 @@ render_files() {
     return
   fi
   qpg host render --root "${ROOT:-/}" "${PH[@]}" >/dev/null
+  # A backup unit this render no longer produces (a repository disabled, or the
+  # pre-repoN single-repository names) would keep backing up to a repository
+  # pgbackrest.conf no longer defines: disable its timer and remove it.
+  local listed f
+  listed="$(qpg host list)"
+  for f in "$ROOT"/etc/systemd/system/qontinui-pg-backup-*.timer "$ROOT"/etc/systemd/system/qontinui-pg-backup-*.service; do
+    [ -f "$f" ] || continue
+    if grep -qxF "${f#"$ROOT"}" <<<"$listed"; then continue; fi
+    head -1 "$f" | grep -qxF "$MARKER" || continue
+    if [ -z "$ROOT" ] && [ "${f%.timer}" != "$f" ]; then
+      systemctl disable --now "$(basename "$f")" 2>/dev/null || true
+    fi
+    rm -f "$f"
+    echo "removed stale backup unit $f"
+  done
   if [ -z "$ROOT" ]; then
     chown root:postgres "/etc/postgresql/$PG_VERSION/$CLUSTER/pg_hba.conf"
     # An if, not `[ -e ] && chown`: with [pgbackrest] off the file is absent, the
@@ -290,26 +326,61 @@ create_cluster() {
     --data-checksums --auth-local=peer --auth-host=scram-sha-256
 }
 
+# Runs BEFORE render_files, so a refusal leaves the host as it was.
+pgbackrest_legacy() {
+  case "$PGB_ENABLED" in true|yes|on|1) ;; *) return ;; esac
+  local repos
+  repos="$(qpg host repos)"
+  # The single-repository layout kept repo2's passphrase in qontinui-cipher.conf.
+  # It is the only key to that repo2: carry it over, never generate a second one.
+  local legacy="$ROOT/etc/pgbackrest/conf.d/qontinui-cipher.conf"
+  local repo2="$ROOT/etc/pgbackrest/conf.d/qontinui-repo2-cipher.conf"
+  if [ -e "$legacy" ]; then
+    if grep -q '^2 ' <<<"$repos" && [ ! -e "$repo2" ] && grep -q '^repo2-cipher-pass=.' "$legacy"; then
+      say "carrying the existing repo2 passphrase over: $legacy -> $repo2 (mode and owner kept)"
+      run mv "$legacy" "$repo2"
+    else
+      die "$legacy (the old layout's repo2 passphrase) is present and cannot be carried over to $repo2 (repo2 disabled, or that file exists). Resolve it by hand; never delete a passphrase whose repository holds backups."
+    fi
+  fi
+}
+
 pgbackrest_cipher() {
   case "$PGB_ENABLED" in true|yes|on|1) ;; *) return ;; esac
-  local f="$ROOT/etc/pgbackrest/conf.d/qontinui-cipher.conf"
-  if [ -e "$f" ]; then echo "pgBackRest cipher passphrase present (not shown)"; return; fi
   run mkdir -p "$ROOT/etc/pgbackrest/conf.d"
-  if [ "$DRY" = 1 ]; then echo "+ (dry-run) generate the repo2 cipher passphrase into $f (0640 root:postgres)"; return; fi
-  local pass
-  pass="$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')"
-  ( umask 027; printf '%s\n[global]\nrepo2-cipher-pass=%s\n' "$MARKER" "$pass" > "$f" )
-  [ -z "$ROOT" ] && chown root:postgres "$f"
-  chmod 0640 "$f"
-  # OD4: a repository whose passphrase exists in one place is lost with that
-  # place. Show it ONCE, on the controlling terminal only (never stdout, never
-  # a log), for the operator to record offline.
-  if [ -z "$ROOT" ] && { exec 3>/dev/tty; } 2>/dev/null; then
-    printf '\n*** pgBackRest repo2 cipher passphrase (record it OFFLINE now; it is not shown again):\n%s\n\n' "$pass" >&3
-    exec 3>&-
-  else
-    echo "No terminal: read the passphrase once as root from $f and record it offline (OD4)."
-  fi
+  local idx _type cipher s3 f repos
+  repos="$(qpg host repos)"
+  while read -r idx _type cipher s3; do
+    [ -n "$idx" ] || continue
+    if [ "$DRY" = 1 ] && [ "$idx" = 2 ] && [ -e "$ROOT/etc/pgbackrest/conf.d/qontinui-cipher.conf" ]; then
+      continue  # the real run carries the old layout's repo2 passphrase over (pgbackrest_legacy)
+    fi
+    f="$ROOT$cipher"
+    if [ -e "$f" ]; then
+      echo "pgBackRest repo$idx cipher passphrase present (not shown)"
+    elif [ "$DRY" = 1 ]; then
+      echo "+ (dry-run) generate the repo$idx cipher passphrase into $cipher (0640 root:postgres)"
+    else
+      # The passphrase is made and written inside one python process: it is
+      # never on a command line, in a shell variable, on stdout or in a log.
+      python3 - "$f" "$idx" "$MARKER" <<'PY'
+import os, secrets, sys
+path, idx, marker = sys.argv[1], sys.argv[2], sys.argv[3]
+fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640)
+with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    fh.write(f"{marker}\n# repo{idx}'s passphrase. Escrow it OFFLINE (D7); losing it loses repo{idx}.\n"
+             f"[global]\nrepo{idx}-cipher-pass={secrets.token_urlsafe(48)}\n")
+PY
+      [ -z "$ROOT" ] && chown root:postgres "$f"
+      chmod 0640 "$f"
+      echo "pgBackRest repo$idx cipher passphrase generated into $cipher (not shown)."
+      echo "    Escrow it offline now: as root, read it from that file and record it (D7)."
+    fi
+    if [ "$s3" != - ] && [ ! -e "$ROOT$s3" ]; then
+      echo "pgBackRest repo$idx is S3: write $s3 yourself (0640 root:postgres) holding"
+      echo "    [global] / repo$idx-s3-key=... / repo$idx-s3-key-secret=...  (install.sh --check fails until it exists)"
+    fi
+  done <<<"$repos"
 }
 
 systemd_apply() {
@@ -360,6 +431,7 @@ do_install() {
   say "cluster $PG_VERSION/$CLUSTER"
   create_cluster
   say "managed files"
+  pgbackrest_legacy
   render_files
   pgbackrest_cipher
   say "systemd"
@@ -372,14 +444,19 @@ do_install() {
 # ----------------------------------------------------------------- uninstall
 do_uninstall() {
   need_root
+  local f listed
+  # Refuse BEFORE touching anything rather than "succeed" having removed nothing:
+  # the managed files and units are known only from a config the renderer accepts.
+  listed="$(qpg host list)" || die "cannot list the managed files from $CONFIG (see the error above): fix the config, then re-run --uninstall"
   if [ -z "$ROOT" ]; then
-    for u in follower.service seqsync.timer watchdog.timer partitions.timer backup-full.timer backup-diff.timer; do
+    local timers=()
+    mapfile -t timers < <(sed -n 's#^/etc/systemd/system/qontinui-pg-\(backup-.*\.timer\)$#\1#p' <<<"$listed")
+    for u in follower.service seqsync.timer watchdog.timer partitions.timer "${timers[@]}"; do
       if systemctl list-unit-files "qontinui-pg-$u" >/dev/null 2>&1; then
         run systemctl disable --now "qontinui-pg-$u" 2>/dev/null || true
       fi
     done
   fi
-  local f
   while IFS= read -r f; do
     f="$ROOT$f"
     if [ -f "$f" ] && head -1 "$f" | grep -qxF "$MARKER"; then
@@ -387,9 +464,10 @@ do_uninstall() {
     elif [ -f "$f" ]; then
       echo "keeping $f: not written by this installer (no marker line)"
     fi
-  done < <(qpg host list)
-  f="$ROOT/etc/pgbackrest/conf.d/qontinui-cipher.conf"
-  [ -e "$f" ] && echo "keeping $f: the repo2 passphrase (deleting it makes repo2 unreadable)"
+  done <<<"$listed"
+  for f in "$ROOT"/etc/pgbackrest/conf.d/qontinui-repo*-*.conf "$ROOT"/etc/pgbackrest/conf.d/qontinui-cipher.conf; do
+    [ -e "$f" ] && echo "keeping $f: a repository secret (deleting a passphrase makes its repository unreadable)"
+  done
   run rm -rf "$ROOT/opt/qontinui-pg"
   run rm -f "$ROOT/usr/local/bin/qontinui-pg"
   [ -z "$ROOT" ] && run systemctl daemon-reload
