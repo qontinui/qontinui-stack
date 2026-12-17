@@ -20,7 +20,8 @@
 #   labels    self-hosted, qontinui-prod-deploy, qontinui-host-<hostname -s>
 #             (--no-default-labels; the host label is the fleet's routing-dead
 #             host declaration)
-#   user      qontinui-deploy-<svc>: system account, shell /usr/sbin/nologin,
+#   user      qontinui-deploy-<svc>: system account with a FIXED uid and gid
+#             (coord 69801, web 69802; see uid_of), shell /usr/sbin/nologin,
 #             home /var/lib/qontinui-prod-deploy/<svc> (0700), member of
 #             `docker` (the ROOTFUL daemon: deploy.sh, as root, must see the
 #             images the job builds) and of nothing else
@@ -105,6 +106,15 @@ repo_of() { echo "qontinui/qontinui-$1"; }
 workflow_of() { case "$1" in coord) echo deploy-coord.yml ;; web) echo deploy-web.yml ;; esac; }
 wfref_of() { echo "$(repo_of "$1")/.github/workflows/$(workflow_of "$1")@refs/heads/main"; }
 user_of() { echo "qontinui-deploy-$1"; }
+# uid_of <svc>: the runner user's FIXED uid, used as its gid too. Not left to
+# `useradd --system`, which hands out the top of 100..999 -- and 999 is the uid
+# the redis and postgres images run as. Containers share the host's uid space,
+# so on Nilan (2026-12-17) the first install made qontinui-deploy-coord uid 999,
+# and its uid-wide SIGKILL killed production redis and the CI test database.
+# 69801.. sits above login.defs' UID_MAX (60000), below every /etc/subuid range
+# (100000..), and clear of the uids images commonly use. uid_free refuses one
+# that is in use anyway, and no kill here selects by uid (see stop_runner).
+uid_of() { case "$1" in coord) echo 69801 ;; web) echo 69802 ;; esac; }
 dir_of() { echo "$ROOT/$1"; }
 hook_of() { echo "$LIB/job-started-$1.sh"; }
 unit_of() { echo "qontinui-prod-deploy-runner@$1.service"; }
@@ -175,6 +185,104 @@ busy() {
     [ "$(cat "/proc/$pid/comm" 2>/dev/null || true)" = Runner.Worker ] && return 0
   done < "/sys/fs/cgroup$cg/cgroup.procs"
   return 1
+}
+
+# procs_of_uid <uid>: pids whose real or effective uid is <uid>, in any
+# namespace: a container's process shows its host uid to ps.
+procs_of_uid() { ps -e -o pid=,ruid=,euid= | awk -v u="$1" '$2 == u || $3 == u {print $1}'; }
+
+# in_subid_range <id>: /etc/subuid or /etc/subgid maps a range holding <id>
+# (a rootless container's processes run as such ids).
+in_subid_range() {
+  cat /etc/subuid /etc/subgid 2>/dev/null | awk -F: -v i="$1" 'NF == 3 && i >= $2 && i < $2 + $3 {f = 1} END {exit !f}'
+}
+
+# uid_free <id>: no account, no group, no process and no subordinate range
+# holds <id>. Prints what does.
+uid_free() {
+  local e
+  if e=$(getent passwd "$1"); then echo "uid $1 is ${e%%:*}'s"; return 1; fi
+  if e=$(getent group "$1"); then echo "gid $1 is group ${e%%:*}'s"; return 1; fi
+  if [ -n "$(procs_of_uid "$1")" ]; then echo "processes run as uid $1: $(procs_of_uid "$1" | tr '\n' ' ')"; return 1; fi
+  if in_subid_range "$1"; then echo "uid $1 is inside an /etc/subuid or /etc/subgid range"; return 1; fi
+}
+
+# cg_empty <cgroup>: no process left in it (cgroupfs files report size 0, so
+# `test -s` cannot tell). A cgroup already removed is empty.
+cg_empty() { [ -z "$(cat "/sys/fs/cgroup$1/cgroup.procs" 2>/dev/null || true)" ]; }
+
+# foreign_procs <svc> [cgroup]: processes running as the runner user's uid that
+# are NOT in its unit's cgroup (the one given, else the unit's live one), one
+# "pid comm cgroup" line each. Never killed here: on a host running containers
+# they can be anybody's.
+foreign_procs() {
+  local uid cg pid pcg
+  uid=$(id -u "$(user_of "$1")" 2>/dev/null) || return 0
+  cg=${2:-$(systemctl show -p ControlGroup --value "$(unit_of "$1")" 2>/dev/null || true)}
+  for pid in $(procs_of_uid "$uid"); do
+    pcg=$(sed -n 's/^0:://p' "/proc/$pid/cgroup" 2>/dev/null) || continue
+    if [ -n "$cg" ] && { [ "$pcg" = "$cg" ] || [ "${pcg#"$cg"/}" != "$pcg" ]; }; then continue; fi
+    echo "$pid $(cat "/proc/$pid/comm" 2>/dev/null || true) ${pcg:-?}"
+  done
+}
+
+# stop_unit <svc>: stop the unit and kill what is left in ITS cgroup (with
+# KillMode=process a stop signals runsvc.sh only). Selects by cgroup, never by
+# uid: a uid-wide kill reaches every container process that happens to share
+# it. Prints the cgroup it emptied.
+stop_unit() {
+  local unit cg
+  unit=$(unit_of "$1")
+  cg=$(systemctl show -p ControlGroup --value "$unit" 2>/dev/null || true)
+  systemctl stop "$unit" 2>/dev/null || true
+  if [ -n "$cg" ] && [ -e "/sys/fs/cgroup$cg/cgroup.kill" ]; then echo 1 > "/sys/fs/cgroup$cg/cgroup.kill" 2>/dev/null || true; fi
+  for _ in $(seq 1 20); do
+    { [ -z "$cg" ] || cg_empty "$cg"; } && break
+    sleep 0.5
+  done
+  if [ -n "$cg" ] && ! cg_empty "$cg"; then echo "processes survive SIGKILL in $cg"; return 1; fi
+  echo "$cg"
+}
+
+# stop_runner <svc>: stop_unit, then refuse (never kill) while a process of the
+# user runs outside the unit's cgroup: nothing of the user may still run.
+stop_runner() {
+  local svc=$1 unit cg left
+  unit=$(unit_of "$svc")
+  cg=$(stop_unit "$svc") || { echo "$cg"; return 1; }
+  left=$(foreign_procs "$svc" "$cg")
+  if [ -n "$left" ]; then echo "processes of $(user_of "$svc") run outside $unit (not killed): $(echo "$left" | tr '\n' ';')"; return 1; fi
+}
+
+# ensure_user <svc>: the runner user exists with uid = gid = uid_of <svc>. An
+# account made with another uid (an earlier install's useradd pick) is
+# re-created at the fixed one and the files it owned in its own two trees are
+# handed over; usermod -u cannot be used, since it refuses while any process
+# holds the OLD uid -- which a container may. The unit must be stopped first.
+ensure_user() {
+  local svc=$1 u h d want have oldg why
+  u=$(user_of "$svc"); h="$HOMES/$svc"; d=$(dir_of "$svc"); want=$(uid_of "$svc")
+  if id "$u" >/dev/null 2>&1; then
+    have=$(id -u "$u"); oldg=$(id -g "$u")
+    [ "$have" = "$want" ] && [ "$oldg" = "$want" ] && return 0
+    say "$svc: moving $u from uid $have gid $oldg to $want (a fixed uid; see uid_of)"
+    # stop_unit, not stop_runner: other processes at the OLD uid are the very
+    # collision this move ends, and they are left alone.
+    why=$(stop_unit "$svc") || fail "$svc: $why"
+    userdel -f "$u" >/dev/null 2>&1 || fail "$svc: userdel $u failed"
+    if getent group "$u" >/dev/null; then groupdel "$u" || fail "$svc: groupdel $u failed"; fi
+  fi
+  why=$(uid_free "$want") || fail "$svc: cannot create $u at uid $want: $why"
+  groupadd --system --gid "$want" "$u"
+  useradd --system --uid "$want" --gid "$want" --no-create-home --home-dir "$h" --shell /usr/sbin/nologin "$u"
+  if [ -n "${have:-}" ]; then
+    local t
+    for t in "$d" "$h"; do
+      [ -d "$t" ] || continue
+      find "$t" -xdev -uid "$have" -exec chown -h "$want" {} +
+      find "$t" -xdev -gid "$oldg" -exec chgrp -h "$want" {} +
+    done
+  fi
 }
 
 # guard_ok <svc>: the hook, .env, .path and the runner dir are as this script
@@ -278,6 +386,11 @@ if [ "$MODE" = check ]; then
       if [ "$shell_" = /usr/sbin/nologin ] && [ "$groups_" = "$u docker" ]; then
         ok "$svc: user $u (nologin; groups exactly $u docker)"
       else bad "$svc: user $u shell '$shell_' groups '$groups_' (want /usr/sbin/nologin and exactly '$u docker')"; fi
+      if [ "$(id -u "$u")" = "$(uid_of "$svc")" ] && [ "$(id -g "$u")" = "$(uid_of "$svc")" ]; then ok "$svc: $u has the fixed uid/gid $(uid_of "$svc")"
+      else bad "$svc: $u is uid $(id -u "$u") gid $(id -g "$u"), not the fixed $(uid_of "$svc") (re-run the installer to move it)"; fi
+      fp=$(foreign_procs "$svc")
+      if [ -z "$fp" ]; then ok "$svc: no process runs as $u outside $(unit_of "$svc")"
+      else bad "$svc: processes run as $u's uid outside $(unit_of "$svc") (a shared uid?): $(echo "$fp" | tr '\n' ';')"; fi
     else bad "$svc: user $u missing"; fi
     # The command lines sudo lists for the user: exactly one, the deploy.sh rule.
     # `|| cmds=`: a missing user makes sudo -l fail, and under pipefail that would end --check
@@ -323,7 +436,11 @@ if [ "$MODE" = uninstall ]; then
     systemctl disable --now "$(unit_of "$svc")" >/dev/null 2>&1 || true
     deregister "$svc"
     u=$(user_of "$svc")
-    if id "$u" >/dev/null 2>&1; then pkill -KILL -u "$(id -u "$u")" 2>/dev/null || true; userdel "$u" 2>/dev/null || true; fi
+    if id "$u" >/dev/null 2>&1; then
+      why=$(stop_runner "$svc") || echo "WARNING: $why" >&2
+      userdel -f "$u" 2>/dev/null || true
+      if getent group "$u" >/dev/null; then groupdel "$u" 2>/dev/null || true; fi
+    fi
     rm -rf --one-file-system "$(dir_of "$svc")" "${HOMES:?}/$svc"
     rm -f "$(hook_of "$svc")"
   done
@@ -343,7 +460,7 @@ fi
 for f in "$0" "$HERE/job-started.sh" "$HERE/sudoers" "$HERE/qontinui-prod-deploy-runner@.service"; do
   root_safe "$f" || die "$f is not root-owned and unwritable: run the installed copy, /opt/qontinui-prod/local/prod/deploy-runner/install-deploy-runner.sh (local/prod/install.sh puts it there)"
 done
-for t in gh curl setpriv sha256sum tar visudo docker systemctl useradd usermod getent sort; do
+for t in gh curl setpriv sha256sum tar visudo docker systemctl useradd usermod userdel groupadd groupdel getent sort ps find; do
   command -v "$t" >/dev/null || die "missing $t"
 done
 getent group docker >/dev/null || die "no docker group (the rootful daemon's socket group)"
@@ -406,9 +523,7 @@ for svc in "${SERVICES[@]}"; do
   restart=$UNIT_CHANGED
   if busy "$svc"; then echo "PENDING: $unit is running a job; its user, package and registration are left alone this run (its hook, the unit template and the sudoers were updated above: the hook is read per job)"; PENDING+=("$svc"); continue; fi
   say "$svc: user $u"
-  if ! id "$u" >/dev/null 2>&1; then
-    useradd --system --user-group --home-dir "$h" --shell /usr/sbin/nologin "$u"
-  fi
+  ensure_user "$svc"
   { [ "$(id -u "$u")" != 0 ] && [ "$(id -u "$u")" != "$OP_UID" ]; } || fail "$u resolves to root or the operator"
   usermod -s /usr/sbin/nologin -G docker "$u"   # exactly docker as a supplementary group
   install -d -m 0700 -o "$u" -g "$u" "$h"
@@ -420,12 +535,8 @@ for svc in "${SERVICES[@]}"; do
   have=""; [ -f "$d/.qontinui-runner-version" ] && [ "$(stat -c %u "$d/.qontinui-runner-version")" = 0 ] && have=$(cat "$d/.qontinui-runner-version")
   if [ "$have" != "$VER" ]; then
     if busy "$svc"; then echo "PENDING: a job started on $unit; its package upgrade waits for the next run"; PENDING+=("$svc"); continue; fi
-    systemctl stop "$unit" 2>/dev/null || true
-    # KillMode=process stops runsvc.sh only: nothing of the user may still run
-    # from the tree about to be replaced.
-    pkill -KILL -u "$(id -u "$u")" 2>/dev/null || true
-    for _ in $(seq 1 20); do pgrep -u "$(id -u "$u")" >/dev/null || break; sleep 0.5; done
-    if pgrep -u "$(id -u "$u")" >/dev/null; then fail "processes of $u survive SIGKILL; not replacing its runner package"; fi
+    # Nothing of the user may still run from the tree about to be replaced.
+    why=$(stop_runner "$svc") || fail "$svc: $why; not replacing its runner package"
     for p in "${PKG_TOP[@]}"; do
       if [ -e "$d/$p" ] || [ -L "$d/$p" ]; then rm -rf --one-file-system "${d:?}/$p"; fi
     done
@@ -459,10 +570,9 @@ for svc in "${SERVICES[@]}"; do
   if [ ! -f "$d/.runner" ]; then
     say "$svc: registering $(name_of "$svc") on $(repo_of "$svc")"
     if busy "$svc"; then echo "PENDING: a job started on $unit; registration waits for the next run"; PENDING+=("$svc"); continue; fi
-    systemctl stop "$unit" 2>/dev/null || true
-    pkill -KILL -u "$(id -u "$u")" 2>/dev/null || true
-    for _ in $(seq 1 20); do pgrep -u "$(id -u "$u")" >/dev/null || break; sleep 0.5; done
-    if pgrep -u "$(id -u "$u")" >/dev/null; then echo "refusing to register: processes of $u survive SIGKILL" >&2; exit 1; fi
+    # config.sh reads the token from its environment: no other process of the
+    # user may be running to read it from /proc.
+    if ! why=$(stop_runner "$svc"); then echo "refusing to register $svc: $why" >&2; exit 1; fi
     TOKEN=$(op_gh api -X POST "repos/$(repo_of "$svc")/actions/runners/registration-token" --jq .token) || TOKEN=""
     [ -n "$TOKEN" ] || { echo "could not mint a registration token with $SUDO_USER's gh" >&2; exit 1; }
     # config.sh's env.sh rewrites .path (and appends to .env only names it
