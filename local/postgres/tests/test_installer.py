@@ -265,8 +265,19 @@ class PgBackRestReposTest(unittest.TestCase):
                             "sftp-host-key-check-type = accept-new")
         self.assert_refused({("pgbackrest.repo2", "sftp-host-key-check-type"): "none"},
                             "sftp-host-key-check-type = none")
-        self.assert_refused({("pgbackrest.repo2", "storage-verify-tls"): "n"},
-                            "storage-verify-tls = n")
+
+    def test_05b_tls_checking_cannot_be_weakened(self):
+        s3 = {("pgbackrest.repo3", "enabled"): "true",
+              ("pgbackrest.repo3", "s3-endpoint"): "s3.example.invalid",
+              ("pgbackrest.repo3", "s3-bucket"): "bucket",
+              ("pgbackrest.repo3", "s3-region"): "region-1"}
+        for key in ("storage-verify-tls", "s3-verify-tls", "s3-verify-ssl"):
+            self.assert_refused({**s3, ("pgbackrest.repo3", key): "n"}, f"{key} = n")
+
+    def test_05c_retention_days_must_be_a_positive_integer(self):
+        for bad in ("0", "abc"):
+            self.assert_refused({("pgbackrest.repo1", "retention_full_days"): bad},
+                                f"retention_full_days = {bad} is not a positive integer")
 
     def test_06_bad_sections_are_refused(self):
         self.assert_refused({("pgbackrest.repo5", "type"): "posix"}, "[pgbackrest.repo5] is not a repository")

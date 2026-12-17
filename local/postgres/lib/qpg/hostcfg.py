@@ -144,6 +144,9 @@ REQUIRED_BY_TYPE = {
     "sftp": ("sftp-host", "sftp-host-user", "sftp-private-key-file"),
     "s3": ("s3-endpoint", "s3-bucket", "s3-region"),
 }
+# TLS certificate checking for an object-store repository: every spelling
+# pgBackRest accepts (the current name and its deprecated aliases) must be `y`.
+VERIFY_TLS_KEYS = ("storage-verify-tls", "s3-verify-tls", "s3-verify-ssl", "azure-verify-tls")
 # Host-key checking an SFTP repository may use: never `none`, and never
 # `accept-new` (trust on first use) -- the operator seeds known_hosts.
 SFTP_CHECK_TYPES = ("strict", "fingerprint")
@@ -233,11 +236,12 @@ def pgbackrest_repos(cfg: Config, allow_placeholders: bool = False) -> list[Repo
         for key in REQUIRED_BY_TYPE.get(rtype, ()):
             if key not in keys:
                 raise ConfigError(f"[{section}] {key} is required for a {rtype} repository")
-        # TLS certificate checks for an object-store repository (s3, azure, gcs) stay on.
-        verify_tls = keys.get("storage-verify-tls", "y")
-        if verify_tls != "y":
-            raise ConfigError(f"[{section}] storage-verify-tls = {verify_tls}: only y (the store's "
-                              "TLS certificate is always verified)")
+        # TLS certificate checks for an object-store repository (s3, azure, gcs) stay on,
+        # under the current option name and every deprecated alias.
+        for key in VERIFY_TLS_KEYS:
+            if key in keys and keys[key] != "y":
+                raise ConfigError(f"[{section}] {key} = {keys[key]}: only y (the store's "
+                                  "TLS certificate is always verified)")
         if rtype == "sftp":
             check = keys.get("sftp-host-key-check-type", "strict")
             if check not in SFTP_CHECK_TYPES:
@@ -248,14 +252,17 @@ def pgbackrest_repos(cfg: Config, allow_placeholders: bool = False) -> list[Repo
         process_max = v("process_max", cfg.get("pgbackrest", "process_max", fallback="4") or "4")
         if not process_max.isdigit() or int(process_max) < 1:
             raise ConfigError(f"[{section}] process_max = {process_max} is not a positive integer")
+        retention = v("retention_full_days",
+                      cfg.get("pgbackrest", "retention_full_days", fallback="35") or "35")
+        if not retention.isdigit() or int(retention) < 1:
+            raise ConfigError(f"[{section}] retention_full_days = {retention} is not a positive integer")
         repos.append(Repo(
             index=index, type=rtype, path=v("path"), options=options, process_max=process_max,
             full_on_calendar=v("full_on_calendar", cfg.get("pgbackrest", "full_on_calendar",
                                                            fallback="Sun *-*-* 02:00:00")),
             diff_on_calendar=v("diff_on_calendar", cfg.get("pgbackrest", "diff_on_calendar",
                                                            fallback="Mon..Sat *-*-* 02:00:00")),
-            retention_full_days=v("retention_full_days",
-                                  cfg.get("pgbackrest", "retention_full_days", fallback="35") or "35"),
+            retention_full_days=retention,
         ))
     if not repos:
         raise ConfigError("[pgbackrest] enabled = true needs at least one enabled [pgbackrest.repoN] section")
