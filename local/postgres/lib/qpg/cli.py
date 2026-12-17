@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import argparse
 import configparser
-import ipaddress
 import json
 import os
 import sys
@@ -172,7 +171,7 @@ def cmd_host(args, cfg) -> int:
         rules = []
         for t, db, user, addr, mask, method in rows:
             if addr and mask and "/" not in addr:
-                addr = str(ipaddress.ip_network(f"{addr}/{mask}", strict=False))
+                addr = hostcfg.hba_cidr(addr, mask)
             rules.append(hostcfg.HbaRule(t, db, user, addr, method, f"{t} {db} {user} {addr} {method}"))
         results = [(not errors, f"pg_hba_file_rules has no errors {errors}")]
         results += hostcfg.check_hba_rules(rules, cfg)

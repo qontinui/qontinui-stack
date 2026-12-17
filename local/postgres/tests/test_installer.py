@@ -167,6 +167,43 @@ class InstallerTest(unittest.TestCase):
             self.assertFalse(os.path.exists(path), f"--dry-run created {path}")
 
 
+class HbaCidrTest(unittest.TestCase):
+    """pg_hba_file_rules reports every rule as address + netmask, and for IPv6
+    the netmask is dotted (fd7a:115c:a1e0:: + ffff:ffff:ffff::), which
+    ipaddress.ip_network refuses: --check's live hba check crashed on Nilan
+    (2026-12-17) for the tailnet's IPv6 rule."""
+
+    @classmethod
+    def setUpClass(cls):
+        import sys
+
+        sys.path.insert(0, os.path.join(SRC, "lib"))
+        from qpg import hostcfg
+
+        cls.h = hostcfg
+
+    def test_both_families(self):
+        self.assertEqual(self.h.hba_cidr("fd7a:115c:a1e0::", "ffff:ffff:ffff::"), "fd7a:115c:a1e0::/48")
+        self.assertEqual(self.h.hba_cidr("100.64.0.0", "255.192.0.0"), "100.64.0.0/10")
+        self.assertEqual(self.h.hba_cidr("::", "::"), "::/0")
+        self.assertEqual(self.h.hba_cidr("0.0.0.0", "0.0.0.0"), "0.0.0.0/0")
+
+    def test_bad_masks_raise(self):
+        for addr, mask in (("10.0.0.0", "255.0.255.0"), ("10.0.0.0", "ffff::"), ("fd00::", "255.0.0.0")):
+            with self.assertRaises(ValueError, msg=f"{addr} {mask}"):
+                self.h.hba_cidr(addr, mask)
+
+    def test_parse_hba_reads_the_ipv6_netmask_form(self):
+        rules = self.h.parse_hba(
+            "host all all fd7a:115c:a1e0:: ffff:ffff:ffff:: scram-sha-256\n"
+            "host all all 100.64.0.0 255.192.0.0 md5\n"
+            "hostssl all all 100.64.0.0/10 scram-sha-256\n"
+        )
+        self.assertEqual([(r.address, r.method) for r in rules],
+                         [("fd7a:115c:a1e0::/48", "scram-sha-256"), ("100.64.0.0/10", "md5"),
+                          ("100.64.0.0/10", "scram-sha-256")])
+
+
 class PgBackRestReposTest(unittest.TestCase):
     """D7 (2026-12-15 plan): any number of [pgbackrest.repoN] repositories, every
     one encrypted with its own passphrase; disabled ones are not rendered."""
