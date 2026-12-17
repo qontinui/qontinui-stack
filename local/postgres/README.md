@@ -16,7 +16,7 @@ the lead.
 
 | Piece | Plan | What it does |
 |---|---|---|
-| `install.sh` | D4, D15, D16 | Installs PGDG `postgresql-16`, `postgresql-16-pgvector` (0.8.x) and `pgbackrest` as native packages. Creates the cluster on the LUKS volume (it refuses any other volume). Renders `postgresql.conf` and `pg_hba.conf`. The server listens on the tailnet address and the unix socket only. The application role may log in without TLS, but only from the tailnet, because coord connects `NoTls`. Every other client must use `hostssl`. The installer also renders pgBackRest (encrypted repo2, 35 days, `archive-push-queue-max=20GiB`, no repo1 on a one-disk host) and the systemd units. It has three modes: `--check`, `--uninstall`, and safe `--dry-run`/`--root` modes. |
+| `install.sh` | D4, D15, D16 | Installs PGDG `postgresql-16`, `postgresql-16-pgvector` (0.8.x) and `pgbackrest` as native packages. Creates the cluster on the LUKS volume (it refuses any other volume). Renders `postgresql.conf` and `pg_hba.conf`. The server listens on the tailnet address and the unix socket only. The application role may log in without TLS, but only from the tailnet, because coord connects `NoTls`. Every other client must use `hostssl`. The installer also renders pgBackRest (one repository per enabled `[pgbackrest.repoN]` section, every one encrypted with its own passphrase, 35 days, `archive-async` with `archive-push-queue-max=20GiB`; see **pgBackRest repositories** below) and the systemd units. It has three modes: `--check`, `--uninstall`, and safe `--dry-run`/`--root` modes. |
 | `qontinui-pg follower` | D7, A2–A4, B2 | The schema follower (`lib/qpg/follower.py`, see its docstring). It uses a stall marker on `public.alembic_version`: a `BEFORE INSERT OR UPDATE`, `ENABLE REPLICA`, `SECURITY DEFINER` trigger owned by `qontinui_follower`. The follower finds the migration transaction by its xid. With the subscription disabled, it replays the migration locally as `qontinui_user` while a replay-log trigger records every row the replay inserts. It deletes those rows again by typed key, locally, and re-enables the subscription. Apply then carries the migration's own DML with production's values, in commit order. The replay path reads no table data from the publisher; only the operator-run `copy-columns` remedy does, one table at a time. This replaces the plan's SKIP-then-repair (D7 steps 3–4). It fails closed: it halts on the shapes it can detect, and it refuses to run at all until `[follower] acknowledge_known_gaps = true` (see **Known gaps** below). It refuses a move into an unpublished schema (A3). The coord lane (A2) sits behind `coord_lane = true`, and `phase8_complete = true` forbids it (A4). |
 | `qontinui-pg seqsync` | D6 | Copies sequence positions with a margin per sequence: 3× the largest 5-minute advance in 24 h, never under 1,000. `--final` raises the floor to 10,000. A sequence that reads NULL without privilege is an error. The command never moves a value backwards. `--reverse` copies to RDS for D8, and `--from-data` sets sequences from local data after a restore. |
 | `qontinui-pg watchdog` | D11, A2 item 6, A6 | Checks the slot's `wal_status` and retained WAL (alert at 2 GB), inactive tablesync slots (`pg_<subid>_sync_<relid>_<sysid>`) left on the publisher by a subscriber that died mid-copy, with each one's retained WAL (reported, never dropped: `DROP SUBSCRIPTION` does not remove them; this subscription's own slot for a table still syncing is INFO with its WAL, so retention is never invisible), the apply lag, the follower, the host's free space (alert under 30 GB), and the archiver. It reads the publisher's catalog for published tables that have no replica identity. When configured, it also checks the reverse subscription. A signal it cannot read counts as an alert. Notices are logged. They are posted to coord's `/coord/agent-findings` only with `[notify] enabled = true`. |
@@ -82,6 +82,7 @@ its tests RED. Every container is removed on exit. CI runs the same script
 | D9 timer's default lookahead is lane D's 14 days | `test_ops.PartitionsTest` | `partition-lookahead-3` |
 | Phase 3 partition parity: equal counts over different child names are a difference; an unreadable side exits 2 (UNKNOWN), not 1 | `test_ops.PartitionParityTest` | `partition-parity-by-count`, `parity-unknown-is-difference` |
 | Installer `--root`/`--dry-run`/`--uninstall`, and `--check` for D4 (both pg_hba arms), pgBackRest and A4 | `test_installer.InstallerTest` | `hba-check-accepts-any-non-tls`, `no-a4-guard` |
+| pgBackRest repositories: two SFTP repos rendered and a disabled S3 one not; a passphrase per repo, never printed; placeholders, secrets, managed keys and weakened host-key checking refused; the old layout's repo2 passphrase carried over; `--check` fails on an unencrypted repo, a missing, wide or postgres-unreadable secrets file, an S3 repo without its keys, and a disabled repo's leftover secret | `test_installer.PgBackRestReposTest` | `repo-unencrypted`, `disabled-repo-rendered`, `check-ignores-stray-repo`, `check-ignores-cipher-file`, `secret-mode-not-group-readable` |
 
 The D2 credential and the B1 roles have tests that run green but no mutation.
 
@@ -169,10 +170,10 @@ recommended answer and does nothing until each one is made.
   The lead creates the role on RDS through ECS Exec with
   `CREATE ROLE … PASSWORD '<verifier>'`. Also mint the tag-scoped Tailscale auth
   key in the tailnet console and paste it into the empty secret.
-- **OD4: the off-site repository.** Choose the repo2 destination and set
-  `[pgbackrest] repo2_*`. Choose the drill host. Escrow the repo2 cipher
-  passphrase: `install.sh` shows it once on the console, and you record it
-  offline.
+- **OD4 / D7: the repositories.** Fill in each `[pgbackrest.repoN]` section and
+  choose the drill host. Escrow every repository's cipher passphrase offline:
+  `install.sh` generates each into `/etc/pgbackrest/conf.d/qontinui-repoN-cipher.conf`
+  and never prints it, so read it from there as root.
 
 ## Phase 3 order on the host, for the lead
 
@@ -200,5 +201,68 @@ Copy `qontinui-pg.conf.example` to `/etc/qontinui-pg/qontinui-pg.conf` with
 mode 0640 and owner `root:postgres`, and fill in every `REPLACE_ME`. Those
 values are host-specific, and this repository is public, so they never come
 back here. Passwords live only in `/var/lib/qontinui-pg/pgpass` (mode 0600, owner
-`postgres`). The repo2 passphrase lives only in
-`/etc/pgbackrest/conf.d/qontinui-cipher.conf`.
+`postgres`). Repository secrets live only in `/etc/pgbackrest/conf.d/`.
+
+## pgBackRest repositories (D15; D7 of plan 2026-12-15-production-moves-off-aws-onto-nilan-by-dump-and-restore)
+
+`[pgbackrest] enabled = true` turns on `archive_mode` (a **restart** of the
+cluster, not a reload) and renders `/etc/pgbackrest/pgbackrest.conf` from one
+`[pgbackrest.repo1]` .. `[pgbackrest.repo4]` section per repository:
+
+- `enabled`, `type` (posix, sftp, s3, azure, gcs, cifs) and `path` are
+  required; `process_max`, `retention_full_days`, `full_on_calendar` and
+  `diff_on_calendar` override the `[pgbackrest]` defaults for that repository.
+  Every other key is a pgBackRest repository option without its `repoN-`
+  prefix (`sftp-host` becomes `repoN-sftp-host`).
+- Every enabled repository is rendered with `repoN-cipher-type=aes-256-cbc`,
+  time retention (35 days unless the section sets `retention_full_days`),
+  `bundle` and `block`. A section cannot override those options directly (only
+  the number of days, through `retention_full_days`), and a secret (`s3-key`, `s3-key-secret`, ...) in a section is refused.
+- An SFTP repository must pin the host key: `sftp-host-key-check-type` is
+  `strict` (the default, which reads `sftp-known-host`; a non-22 port is
+  keyed `[host]:port` there) or `fingerprint`. pgBackRest 2.60 offers
+  `strict`, `accept-new`, `fingerprint` and `none`. `accept-new` (trust on
+  first use) and `none` are refused.
+- A **disabled** section is not rendered at all. pgBackRest pushes WAL to
+  every repository it knows of, so a placeholder repository must not exist
+  for it. Its `REPLACE_ME`s are therefore harmless.
+- **Secrets.** Each repository has its own passphrase, generated on the host
+  into `/etc/pgbackrest/conf.d/qontinui-repoN-cipher.conf` (0640 root:postgres)
+  inside one python process, so it is never on a command line, in the
+  environment or on any output. One passphrase per repository means a
+  repository can be retired or re-created with a fresh passphrase (encryption
+  settings cannot change after `stanza-create`) without touching the others,
+  and a passphrase escrowed with one off-site copy opens only that copy. An S3
+  repository's keys go in `qontinui-repoN-s3.conf` beside it, written by the
+  operator (`[global]`, `repoN-s3-key=`, `repoN-s3-key-secret=`).
+- **Backups.** pgBackRest backs up to one repository per run, so every
+  repository gets its own `qontinui-pg-backup-{full,diff}-repoN` service and
+  timer, running `pgbackrest --repo=N --process-max=<that repo's> backup`.
+  They share one `flock`, so a slow repository's backup queues the next
+  one instead of colliding with it. A repository disabled later has its units
+  removed by the next install.
+- **Archiving with one repository down.** With several repositories,
+  `archive-push` pushes each WAL segment to all of them. When one cannot be
+  reached, the others still receive WAL, but only with `archive-async=y`.
+  Without it they can get at most one segment ahead of the failing one
+  (pgBackRest user guide, "Multiple Repositories"). The push still reports
+  failure to PostgreSQL, so `pg_wal` grows and the watchdog's `archiver`
+  check alerts. Once the queue passes `archive_push_queue_max`, pgBackRest
+  tells PostgreSQL the whole queue is archived and drops it. That leaves a
+  gap in the repository that was down, which needs a new full backup there.
+  The healthy repositories already hold those segments, and PostgreSQL keeps
+  running.
+- **`--check`** verifies, for each enabled repository, the
+  `aes-256-cbc` line, its secrets file(s) (present, no wider than 0640,
+  root:postgres on the host, the keys set; values never shown), that no
+  file in `conf.d` defines an option for a repository that is not enabled (a
+  retired repository's leftover passphrase file would re-create it), and
+  that no option is set twice.
+- **B2 (S3) with Object Lock.** Create the bucket with Object Lock and a
+  default retention of at least the 35-day window. pgBackRest's `expire`
+  issues plain deletes, which on a versioned, locked bucket leave delete
+  markers while the locked versions survive the window. Add a lifecycle rule
+  that removes noncurrent versions after it. Then a stolen B2 key or a
+  compromised Nilan cannot erase the recent history. Prove it in a restore
+  drill before relying on it.
+

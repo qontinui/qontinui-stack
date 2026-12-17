@@ -17,7 +17,12 @@
 #                                     root-only to /root, never printed), crypttab
 #                                     and fstab entries, and mount it at /data/prod.
 #                                     Idempotent; refuses if /data is not mounted.
-#   install.sh --check                read-only verdict; exit 1 on any FAIL
+#   install.sh --check                read-only verdict; exit 1 on any FAIL. It
+#                                     includes the production-deploy runners
+#                                     (deploy-runner/install-deploy-runner.sh
+#                                     --check), reported as INFO until installed.
+#                                     Those rows need root: without it they
+#                                     read UNKNOWN and --check exits 1.
 #   install.sh --uninstall [--dry-run] remove the units and /opt/qontinui-prod;
 #                                     never touches /data/prod, the volume or data
 #
@@ -110,11 +115,24 @@ install_all() {
   say "copying the stack to $OPT"
   run rm -rf "$OPT.new"
   run install -d "$OPT.new/local"
-  run cp -a "$HERE" "$OPT.new/local/prod"
-  run cp -a "$REPO/object-store" "$OPT.new/object-store"
+  # Root's, whoever owns the clone: deploy.sh runs as root through sudo for the
+  # deploy runners, so nobody else may be able to change it. The copy is made
+  # root-owned as it is written (cp -a would keep the clone's owner), and the
+  # clone's group-writable bits are dropped right after.
+  run cp -a --no-preserve=ownership "$HERE" "$OPT.new/local/prod"
+  run cp -a --no-preserve=ownership "$REPO/object-store" "$OPT.new/object-store"
+  run chown -R root:root "$OPT.new"
+  run chmod -R go-w "$OPT.new"
   run rm -rf "$OPT.old"
+  # The deploy lock (scripts/deploy.sh): a deploy started by CI must not find
+  # its own scripts and compose file gone mid-roll.
+  if [ "$DRY" = 0 ]; then
+    exec 9>/run/qontinui-prod-deploy.lock
+    flock -w 900 9 || die "a deploy has held /run/qontinui-prod-deploy.lock for 15 min; $OPT not swapped"
+  fi
   if [ -d "$OPT" ]; then run mv "$OPT" "$OPT.old"; fi
   run mv "$OPT.new" "$OPT"
+  if [ "$DRY" = 0 ]; then exec 9>&-; fi
   run rm -rf "$OPT.old"
   say "units"
   for u in "${UNITS[@]}"; do run install -D -m 0644 "$HERE/systemd/$u" "/etc/systemd/system/$u"; done
@@ -187,6 +205,13 @@ check() {
   fi
   if systemctl is-enabled --quiet qontinui-prod.service 2>/dev/null; then ok "qontinui-prod.service enabled"
   else echo "INFO qontinui-prod.service not enabled"; fi
+  # A non-root owner anywhere in the tree could edit what root runs.
+  tree_root_owned() { [ -d "$OPT" ] && [ -z "$(find "$OPT" \( ! -user root -o -perm /022 \) ! -type l -print -quit 2>/dev/null)" ]; }
+  verdict "$OPT is root-owned and not group/other-writable" "$OPT has files not owned by root or writable by others (re-run install.sh)" tree_root_owned
+  # The production-deploy runners: exit 4 = not installed yet (INFO).
+  local drc=0
+  "$HERE/deploy-runner/install-deploy-runner.sh" --check || drc=$?
+  case "$drc" in 0|4) ;; *) rc=1 ;; esac
   return "$rc"
 }
 

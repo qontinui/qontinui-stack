@@ -1,0 +1,37 @@
+# /etc/systemd/system/qontinui-prod-deploy-runner@.service -- installed by
+# local/prod/deploy-runner/install-deploy-runner.sh (qontinui-stack). One
+# instance per repo: @coord (qontinui/qontinui-coord), @web (qontinui/qontinui-web).
+#
+# Deliberately NOT named actions.runner.*: install-runner-memory-guard.sh guards
+# every unit of that name with ci-runners.slice and a start-time MemAvailable
+# precheck, which would put production deploys behind CI's memory budget.
+# No NoNewPrivileges / ProtectSystem / PrivateTmp: the job's `sudo deploy.sh`
+# runs inside this unit, and a sandbox here would also bind it (no setuid sudo,
+# a read-only /data/prod).
+# KillMode=process, as the runner's own svc.sh writes it: a stop signals
+# runsvc.sh only, and a root deploy.sh mid-roll is left to finish or roll back.
+[Unit]
+Description=GitHub Actions production-deploy runner for qontinui-%i (label qontinui-prod-deploy)
+After=network-online.target docker.service
+Wants=network-online.target
+# Registered runners only; install-deploy-runner.sh registers after the guard is in place.
+ConditionPathExists=/opt/qontinui-prod-deploy/%i/.runner
+
+[Service]
+User=qontinui-deploy-%i
+WorkingDirectory=/opt/qontinui-prod-deploy/%i
+# The guard must be intact before the runner listens (root, the `+` prefix).
+ExecStartPre=+/usr/local/lib/qontinui-prod-deploy/install-deploy-runner.sh --verify-guard %i
+ExecStart=/opt/qontinui-prod-deploy/%i/runsvc.sh
+Environment=ACTIONS_RUNNER_HOOK_JOB_STARTED=/usr/local/lib/qontinui-prod-deploy/job-started-%i.sh
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
+Environment=LANG=C.UTF-8
+Slice=prod.slice
+KillMode=process
+KillSignal=SIGTERM
+TimeoutStopSec=5min
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target

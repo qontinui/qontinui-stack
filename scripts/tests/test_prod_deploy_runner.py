@@ -1,0 +1,584 @@
+"""local/prod/deploy-runner + scripts/deploy.sh: the production-deploy path on Nilan.
+
+Plan 2026-12-15-production-moves-off-aws-onto-nilan-by-dump-and-restore, Phase 4
+(D6). Two repo-scoped runners (qontinui-coord, qontinui-web) build images and run
+`sudo -n deploy.sh <svc> <40 hex>`. What keeps that safe, and what is tested here:
+
+* the job-started hook admits EXACTLY the deploy workflow on main of its own
+  repo and refuses everything else, an unset GITHUB_WORKFLOW_REF included;
+* the sudoers rule admits exactly `deploy.sh <svc> <40 hex>` per user (visudo
+  parses it where visudo exists). The argument matrix runs against a Python
+  model of sudo's rule -- a full regex match over the space-joined arguments --
+  not against sudo itself; the same matrix was run once against real sudo
+  1.9.16p2 in a debian:trixie container on 2026-12-16 and agreed row for row;
+* the unit names --verify-guard as its ExecStartPre and is not named
+  actions.runner.* (the CI memory guard would gate production deploys); the
+  installer's root_safe runs for real, while guard_ok, its as-user probes and
+  the token's environment cut are checked as text only (they need root);
+* deploy.sh's exit codes (0 deployed, 3 moved and put back healthy, 1 unknown,
+  2 refused/nothing changed), its SIGTERM rollback and its image retention,
+  run against stub docker/curl so no daemon is needed (Linux only).
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+PROD = REPO / "local" / "prod"
+DR = PROD / "deploy-runner"
+INSTALLER = DR / "install-deploy-runner.sh"
+HOOK = DR / "job-started.sh"
+SUDOERS = (DR / "sudoers").read_text(encoding="utf-8")
+UNIT = (DR / "qontinui-prod-deploy-runner@.service").read_text(encoding="utf-8")
+DEPLOY = PROD / "scripts" / "deploy.sh"
+BASH = shutil.which("bash")
+
+REF = {
+    "coord": "qontinui/qontinui-coord/.github/workflows/deploy-coord.yml@refs/heads/main",
+    "web": "qontinui/qontinui-web/.github/workflows/deploy-web.yml@refs/heads/main",
+}
+SHA = "0123456789abcdef0123456789abcdef01234567"
+
+
+def bash(args: list[str], env: dict[str, str] | None = None, cwd: Path | None = None) -> subprocess.CompletedProcess:
+    assert BASH
+    return subprocess.run([BASH, *args], env=env, cwd=cwd, capture_output=True, text=True)
+
+
+@unittest.skipIf(BASH is None, "bash not installed")
+class Hook(unittest.TestCase):
+    rendered: dict[str, str] = {}
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = Path(tempfile.mkdtemp())
+        for svc in ("coord", "web"):
+            r = bash([INSTALLER.as_posix(), "--render-hook", svc])
+            assert r.returncode == 0, r.stderr
+            p = cls.tmp / f"job-started-{svc}.sh"
+            p.write_text(r.stdout, encoding="utf-8", newline="\n")
+            cls.rendered[svc] = p.as_posix()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def run_hook(self, path: str, **gh: str) -> subprocess.CompletedProcess:
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), **gh}
+        return bash([path], env=env)
+
+    def test_render_bakes_exactly_the_one_ref(self) -> None:
+        for svc, path in self.rendered.items():
+            text = Path(path).read_text(encoding="utf-8")
+            self.assertIn(f'ALLOWED_WORKFLOW_REF="{REF[svc]}"', text)
+            self.assertIn(f'POOL_LABEL="qontinui-prod-deploy-{svc}"', text)
+            self.assertEqual(text.count("ALLOWED_WORKFLOW_REF=\""), 1)
+
+    def test_admits_the_deploy_workflow_on_main(self) -> None:
+        for svc, path in self.rendered.items():
+            repo = REF[svc].split("/.github/")[0]
+            for event in ("push", "workflow_dispatch", "workflow_run", "schedule"):
+                r = self.run_hook(path, GITHUB_WORKFLOW_REF=REF[svc], GITHUB_REPOSITORY=repo,
+                                  GITHUB_EVENT_NAME=event, GITHUB_REF="refs/heads/main")
+                self.assertEqual(r.returncode, 0, f"{svc} {event}: {r.stdout}{r.stderr}")
+                self.assertIn("allowed", r.stdout)
+
+    def test_refuses_everything_else(self) -> None:
+        coord, web = REF["coord"], REF["web"]
+        cases = {
+            "coord": [
+                ("branch", coord.replace("@refs/heads/main", "@refs/heads/feature")),
+                ("main prefix", coord + "-x"),
+                ("tag named main", coord.replace("@refs/heads/main", "@refs/tags/main")),
+                ("pull request", coord.replace("@refs/heads/main", "@refs/pull/7/merge")),
+                ("other workflow", coord.replace("deploy-coord.yml", "ci.yml")),
+                ("lookalike file", coord.replace("deploy-coord.yml", "deploy-coord.yml.bak")),
+                ("other repo", web),
+                ("fork", coord.replace("qontinui/qontinui-coord", "evil/qontinui-coord")),
+                ("trailing space", coord + " "),
+                ("trailing newline", coord + "\n"),
+                ("empty", ""),
+            ],
+            "web": [
+                ("coord's ref", coord),
+                ("branch", web.replace("@refs/heads/main", "@refs/heads/x")),
+                ("migrate.yml", web.replace("deploy-web.yml", "migrate.yml")),
+            ],
+        }
+        for svc, rows in cases.items():
+            repo = REF[svc].split("/.github/")[0]
+            for name, wfref in rows:
+                r = self.run_hook(self.rendered[svc], GITHUB_WORKFLOW_REF=wfref, GITHUB_REPOSITORY=repo)
+                self.assertEqual(r.returncode, 1, f"{svc} {name} was admitted: {r.stdout}")
+                self.assertIn("REFUSED", r.stderr)
+
+    def test_unset_ref_is_refused(self) -> None:
+        r = self.run_hook(self.rendered["coord"], GITHUB_REPOSITORY="qontinui/qontinui-coord")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("unset", r.stderr)
+
+    def test_right_ref_wrong_repository_is_refused(self) -> None:
+        r = self.run_hook(self.rendered["coord"], GITHUB_WORKFLOW_REF=REF["coord"], GITHUB_REPOSITORY="qontinui/qontinui-web")
+        self.assertEqual(r.returncode, 1)
+
+    def test_unrendered_template_refuses_all(self) -> None:
+        r = self.run_hook(HOOK.as_posix(), GITHUB_WORKFLOW_REF=REF["coord"], GITHUB_REPOSITORY="qontinui/qontinui-coord")
+        self.assertEqual(r.returncode, 1)
+
+    def test_render_refuses_a_changed_template(self) -> None:
+        d = self.tmp / "broken"
+        d.mkdir(exist_ok=True)
+        shutil.copy(INSTALLER, d / INSTALLER.name)
+        text = HOOK.read_text(encoding="utf-8").replace('ALLOWED_WORKFLOW_REF=""', 'ALLOWED_WORKFLOW_REF="x"')
+        (d / HOOK.name).write_text(text, encoding="utf-8", newline="\n")
+        r = bash([(d / INSTALLER.name).as_posix(), "--render-hook", "coord"])
+        self.assertEqual(r.returncode, 2, r.stdout)
+
+    def test_hook_ignores_its_inherited_path(self) -> None:
+        self.assertRegex(HOOK.read_text(encoding="utf-8"), r"(?m)^PATH=/usr/bin:/bin$")
+
+
+def sudoers_rules() -> dict[str, tuple[str, str]]:
+    rules = {}
+    for line in SUDOERS.splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        m = re.fullmatch(r"(\S+) ALL=\(root\) NOPASSWD: (\S+) (\^.*\$)", line)
+        assert m, f"unexpected sudoers line: {line}"
+        rules[m.group(1)] = (m.group(2), m.group(3))
+    return rules
+
+
+def sudo_admits(rule: tuple[str, str], command: str, args: list[str]) -> bool:
+    """sudo's regex arm: the command path exactly, the regex fully over the space-joined args."""
+    path, rx = rule
+    return command == path and re.fullmatch(rx[1:-1], " ".join(args)) is not None
+
+
+class Sudoers(unittest.TestCase):
+    D = "/opt/qontinui-prod/local/prod/scripts/deploy.sh"
+
+    def test_one_rule_per_user_for_deploy_sh_only(self) -> None:
+        rules = sudoers_rules()
+        self.assertEqual(set(rules), {"qontinui-deploy-coord", "qontinui-deploy-web"})
+        for path, rx in rules.values():
+            self.assertEqual(path, self.D)
+            self.assertTrue(rx.startswith("^") and rx.endswith("$"), rx)
+        for line in SUDOERS.splitlines():
+            if not line.startswith("#"):
+                self.assertNotIn("*", line, "a glob also matches spaces, i.e. extra arguments")
+
+    def test_argument_matrix(self) -> None:
+        rules = sudoers_rules()
+        c, w = rules["qontinui-deploy-coord"], rules["qontinui-deploy-web"]
+        self.assertTrue(sudo_admits(c, self.D, ["coord", SHA]))
+        self.assertTrue(sudo_admits(w, self.D, ["web", SHA]))
+        for rule, args in [
+            (c, ["web", SHA]), (w, ["coord", SHA]),
+            (c, ["coord", SHA + "0"]), (c, ["coord", SHA[:-1]]), (c, ["coord", SHA.upper()]),
+            (c, ["coord", "907256f11f5b"]), (c, ["coord", SHA, "--migrator-tag", "x"]),
+            (w, ["web", SHA, "--migrator-tag", SHA]), (c, ["coord"]), (c, []),
+            (c, ["coord", SHA + "\nx"]), (c, ["coord", f"{SHA} x"]),
+        ]:
+            self.assertFalse(sudo_admits(rule, self.D, args), args)
+        self.assertFalse(sudo_admits(c, "/bin/sh", ["-c", "id"]))
+        # One argument "coord <sha>" joins to the same string, and sudo admits
+        # it (sudo 1.9.16p2 in the container run named in the module docstring);
+        # deploy.sh then refuses it with exit 2 (test_preconditions_exit_2...).
+        self.assertTrue(sudo_admits(c, self.D, [f"coord {SHA}"]))
+
+    @staticmethod
+    def regex_capable_visudo() -> tuple[str | None, list[str]]:
+        """A classic visudo >= 1.9.10, and what every candidate reported.
+
+        Ubuntu 26.04 (GitHub's ubuntu-latest from late 2026) points `visudo`
+        at sudo-rs (`visudo-rs 0.2.13`), which has no regex arguments and
+        rejects this file; classic sudo stays installed as `visudo.ws`. The
+        installer refuses a host whose `sudo -V` is not classic >= 1.9.10, so
+        the only visudo whose verdict means anything here is a classic one.
+        """
+        seen: list[str] = []
+        for name in ("visudo.ws", "visudo"):
+            path = shutil.which(name) or next(
+                (p for p in (f"/usr/sbin/{name}", f"/sbin/{name}") if os.path.exists(p)), None)
+            if path is None:
+                continue
+            out = subprocess.run([path, "-V"], capture_output=True, text=True)
+            first = (out.stdout + out.stderr).strip().splitlines()[:1]
+            seen.append(f"{path}: {first[0] if first else '<no output>'}")
+            m = re.match(r"^visudo(?:\.ws)? version (\d+)\.(\d+)\.(\d+)", first[0] if first else "")
+            if m and tuple(int(g) for g in m.groups()) >= (1, 9, 10):
+                return path, seen
+        return None, seen
+
+    def test_visudo_parses_it(self) -> None:
+        visudo, seen = self.regex_capable_visudo()
+        if visudo is None:
+            self.skipTest("no classic visudo >= 1.9.10 (regex arguments) installed; found: "
+                          + ("; ".join(seen) or "none"))
+        r = subprocess.run([visudo, "-cf", str(DR / "sudoers")], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_installer_requires_a_regex_capable_sudo(self) -> None:
+        text = INSTALLER.read_text(encoding="utf-8")
+        self.assertIn("SUDO_MIN=1.9.10", text)
+        self.assertIn("visudo -cf", text)
+
+
+@unittest.skipIf(os.name == "nt" or BASH is None, "stat/ownership semantics: Linux")
+class RootSafe(unittest.TestCase):
+    def root_safe(self, path: str) -> int:
+        return bash([INSTALLER.as_posix(), "--root-safe", path]).returncode
+
+    def test_root_owned_system_paths_pass(self) -> None:
+        self.assertEqual(self.root_safe("/usr/bin"), 0)
+        self.assertEqual(self.root_safe("/usr/bin/env"), 0)
+
+    def test_user_owned_or_missing_fails(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("as root every temp file is root's")
+        d = Path(tempfile.mkdtemp())
+        try:
+            (d / "f").write_text("x")
+            (d / "link").symlink_to("/usr/bin")
+            self.assertEqual(self.root_safe(str(d / "f")), 1)
+            self.assertEqual(self.root_safe(str(d / "link")), 1, "a user-owned symlink to a root path")
+            self.assertEqual(self.root_safe(str(d / "missing")), 1)
+            self.assertEqual(self.root_safe("/tmp"), 1, "world-writable")
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+
+class Unit(unittest.TestCase):
+    def test_guard_verified_before_the_runner_listens(self) -> None:
+        self.assertRegex(UNIT, r"(?m)^ExecStartPre=\+/usr/local/lib/qontinui-prod-deploy/install-deploy-runner\.sh --verify-guard %i$")
+        self.assertRegex(UNIT, r"(?m)^Environment=ACTIONS_RUNNER_HOOK_JOB_STARTED=/usr/local/lib/qontinui-prod-deploy/job-started-%i\.sh$")
+        self.assertRegex(UNIT, r"(?m)^ConditionPathExists=/opt/qontinui-prod-deploy/%i/\.runner$")
+        self.assertRegex(UNIT, r"(?m)^User=qontinui-deploy-%i$")
+
+    def test_no_sandbox_that_would_bind_sudo(self) -> None:
+        for key in ("NoNewPrivileges", "ProtectSystem", "PrivateTmp"):
+            self.assertNotRegex(UNIT, rf"(?m)^{key}=")
+        self.assertRegex(UNIT, r"(?m)^KillMode=process$")
+
+    def test_not_named_like_a_ci_runner(self) -> None:
+        self.assertFalse((DR / "qontinui-prod-deploy-runner@.service").name.startswith("actions.runner."))
+
+    def test_installer_paths_agree_with_the_unit(self) -> None:
+        text = INSTALLER.read_text(encoding="utf-8")
+        for line in ("LIB=/usr/local/lib/qontinui-prod-deploy", "ROOT=/opt/qontinui-prod-deploy",
+                     "DEPLOY_SH=/opt/qontinui-prod/local/prod/scripts/deploy.sh"):
+            self.assertIn(line, text)
+        path = re.search(r"(?m)^RUNNER_PATH=(\S+)$", text).group(1)
+        self.assertIn(f"Environment=PATH={path}", UNIT)
+
+    def test_runner_release_is_pinned(self) -> None:
+        text = INSTALLER.read_text(encoding="utf-8")
+        self.assertRegex(text, r"(?m)^RUNNER_VERSION=\d+\.\d+\.\d+$")
+        self.assertRegex(text, r"(?m)^RUNNER_SHA256=[0-9a-f]{64}$")
+        self.assertNotIn("releases/latest", text)
+
+    def test_token_never_on_argv(self) -> None:
+        text = INSTALLER.read_text(encoding="utf-8")
+        self.assertIn('export ACTIONS_RUNNER_INPUT_TOKEN="$TOKEN"', text)
+        self.assertNotRegex(text, r"--token")
+
+    def test_install_sh_makes_the_tree_root_owned(self) -> None:
+        text = (PROD / "install.sh").read_text(encoding="utf-8")
+        self.assertIn('run chown -R root:root "$OPT.new"', text)
+        self.assertIn('run chmod -R go-w "$OPT.new"', text)
+        self.assertIn('deploy-runner/install-deploy-runner.sh" --check', text)
+
+
+class DeployHeader(unittest.TestCase):
+    TEXT = DEPLOY.read_text(encoding="utf-8")
+
+    def test_exit_codes_documented(self) -> None:
+        for code in ("0  deployed", "3  the service was moved", "1  failed", "2  usage or precondition"):
+            self.assertIn(code, self.TEXT)
+
+    def test_rollback_line_kept(self) -> None:
+        # deploy-coord.yml's deploy-nilan step "Update service + wait for
+        # stable" (qontinui-coord PR #5247) greps the `2>&1 | tee` log for it.
+        self.assertIn("rolling back to", self.TEXT)
+
+
+DOCKER_STUB = r"""#!/usr/bin/env bash
+# stub docker for deploy.sh tests: state lives in $T
+T=__T__
+echo "docker $*" >> "$T/calls"
+case "$1 $2" in
+  "image inspect")
+    if [ "$3" = -f ]; then ref=$5; else ref=$3; fi
+    line=$(awk -v r="$ref" '$1":"$2 == r {print; exit}' "$T/images")
+    [ -n "$line" ] || exit 1
+    if [ "$3" = -f ]; then echo "$line" | awk '{print $3}'; fi
+    exit 0 ;;
+  "image ls") awk -v r="$3" '$1 == r {print $2}' "$T/images"; exit 0 ;;
+  "image rm") ref=$3; awk -v r="$ref" '$1":"$2 != r' "$T/images" > "$T/images.new"; mv "$T/images.new" "$T/images"; exit 0 ;;
+  "image prune"|"builder prune") exit 0 ;;
+esac
+if [ "$1" = compose ]; then
+  echo "COMPOSE-NOISE $*"
+  if [[ " $* " == *" run --rm migrator "* ]]; then exit "$(cat "$T/migrate_rc" 2>/dev/null || echo 0)"; fi
+  if [[ " $* " == *" up -d --no-deps "* ]]; then
+    svc=${!#}; key=$(echo "$svc" | tr a-z A-Z)_TAG
+    tag=$(sed -n "s/^$key=//p" "$T/secrets/compose.env")
+    echo "$tag" > "$T/running"
+    if grep -qx "$tag" "$T/up_fail" 2>/dev/null; then exit 1; fi
+    exit 0
+  fi
+fi
+echo "stub docker: unhandled $*" >&2; exit 99
+"""
+
+CURL_STUB = r"""#!/usr/bin/env bash
+T=__T__
+run=$(cat "$T/running" 2>/dev/null)
+if [ -e "$T/hang_once" ] && [ "$run" = "$(cat "$T/hang_once")" ]; then
+  rm -f "$T/hang_once"; touch "$T/hanging"; /bin/sleep 3; exit 7
+fi
+grep -qx "$run" "$T/healthy" 2>/dev/null && exit 0
+exit 7
+"""
+
+SET_ENV_STUB = r"""#!/usr/bin/env bash
+T=__T__
+[ -e "$T/setfail" ] && exit 2
+python3 "$(dirname "$0")/envfile.py" set "$T/secrets/compose.env"
+"""
+
+
+@unittest.skipIf(os.name == "nt" or BASH is None or shutil.which("python3") is None,
+                 "deploy.sh behaviour runs on Linux (stub PATH, signals)")
+class DeployBehaviour(unittest.TestCase):
+    OLD = "1" * 40
+    NEW = "2" * 40
+
+    def setUp(self) -> None:
+        self.t = Path(tempfile.mkdtemp())
+        t = self.t
+        (t / "scripts").mkdir()
+        (t / "bin").mkdir()
+        (t / "secrets").mkdir()
+        (t / "logs").mkdir()
+        src = DEPLOY.read_text(encoding="utf-8")
+        for old, new in (("S=/data/prod/secrets\n", f"S={t}/secrets\n"), ("LOGDIR=/data/prod/logs\n", f"LOGDIR={t}/logs\n"),
+                         ("LOCK=/run/qontinui-prod-deploy.lock\n", f"LOCK={t}/deploy.lock\n")):
+            self.assertEqual(src.count(old), 1, old)
+            src = src.replace(old, new)
+        self.write(t / "scripts" / "deploy.sh", src)
+        shutil.copy(PROD / "scripts" / "envfile.py", t / "scripts" / "envfile.py")
+        self.write(t / "scripts" / "set-compose-env.sh", SET_ENV_STUB.replace("__T__", str(t)))
+        self.write(t / "bin" / "docker", DOCKER_STUB.replace("__T__", str(t)))
+        self.write(t / "bin" / "curl", CURL_STUB.replace("__T__", str(t)))
+        self.write(t / "bin" / "sleep", "#!/bin/sh\nexit 0\n")
+        self.write(t / "bin" / "id", '#!/bin/sh\n[ "$1" = -u ] && { cat "' + str(t) + '/uid" 2>/dev/null || echo 0; exit 0; }\nexec /usr/bin/id "$@"\n')
+        (t / "secrets" / "compose.env").write_text(f"COORD_TAG={self.OLD}\nWEB_TAG={self.OLD}\nMIGRATOR_TAG={self.OLD}\n")
+        images = [f"qontinui-prod-{r} {tag} 2026-12-0{i}T00:00:00Z" for r in ("coord", "web", "migrator")
+                  for i, tag in ((1, self.OLD), (9, self.NEW))]
+        (t / "images").write_text("\n".join(images) + "\n")
+        (t / "running").write_text(self.OLD + "\n")
+        (t / "healthy").write_text(self.OLD + "\n" + self.NEW + "\n")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.t, ignore_errors=True)
+
+    @staticmethod
+    def write(p: Path, text: str) -> None:
+        p.write_text(text, encoding="utf-8", newline="\n")
+        p.chmod(0o755)
+
+    def env(self) -> dict[str, str]:
+        return {"PATH": f"{self.t}/bin:/usr/bin:/bin", "LANG": "C.UTF-8"}
+
+    def deploy(self, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run([BASH, str(self.t / "scripts" / "deploy.sh"), *args], env=self.env(),
+                              capture_output=True, text=True, timeout=60)
+
+    def tag(self, key: str = "COORD_TAG") -> str:
+        m = re.search(rf"(?m)^{key}=(.*)$", (self.t / "secrets" / "compose.env").read_text())
+        return m.group(1) if m else ""
+
+    def test_healthy_deploy_exits_0(self) -> None:
+        r = self.deploy("coord", self.NEW)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.tag(), self.NEW)
+        self.assertIn(" ok ", (self.t / "logs" / "deploys.log").read_text())
+        self.assertNotIn("rolling back to", r.stderr)
+
+    def test_unhealthy_new_tag_rolls_back_and_exits_3(self) -> None:
+        (self.t / "healthy").write_text(self.OLD + "\n")
+        r = self.deploy("coord", self.NEW)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertEqual(self.tag(), self.OLD)
+        self.assertIn(f"rolling back to {self.OLD}", r.stderr)
+        self.assertIn("rolled-back", (self.t / "logs" / "deploys.log").read_text())
+
+    def test_failed_up_rolls_back_and_exits_3(self) -> None:
+        (self.t / "up_fail").write_text(self.NEW + "\n")
+        r = self.deploy("coord", self.NEW)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertEqual(self.tag(), self.OLD)
+
+    def test_unhealthy_rollback_exits_1(self) -> None:
+        (self.t / "healthy").write_text("")
+        r = self.deploy("coord", self.NEW)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("rolling back to", r.stderr)
+        self.assertIn("rollback-unhealthy", (self.t / "logs" / "deploys.log").read_text())
+
+    def test_no_previous_tag_exits_1(self) -> None:
+        (self.t / "secrets" / "compose.env").write_text("WEB_TAG=x\n")
+        (self.t / "healthy").write_text("")
+        r = self.deploy("coord", self.NEW)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("rolling back to none", r.stderr)
+
+    def test_preconditions_exit_2_and_change_nothing(self) -> None:
+        before = (self.t / "secrets" / "compose.env").read_text()
+        for args in ([], ["coord"], ["nope", self.NEW], ["coord", "3" * 40], ["coord", self.NEW, "--x"],
+                     [f"coord {self.NEW}"], ["web", self.NEW, "--migrator-tag"]):
+            r = self.deploy(*args)
+            self.assertEqual(r.returncode, 2, f"{args}: {r.stdout}{r.stderr}")
+        (self.t / "uid").write_text("1000\n")
+        self.assertEqual(self.deploy("coord", self.NEW).returncode, 2)
+        self.assertEqual((self.t / "secrets" / "compose.env").read_text(), before)
+
+    def test_failed_migration_exits_1_and_keeps_web(self) -> None:
+        (self.t / "migrate_rc").write_text("1\n")
+        r = self.deploy("web", self.NEW)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self.tag("WEB_TAG"), self.OLD)
+        self.assertEqual(self.tag("MIGRATOR_TAG"), self.OLD)
+
+    def test_web_deploy_moves_migrator_and_web(self) -> None:
+        r = self.deploy("web", self.NEW)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.tag("WEB_TAG"), self.NEW)
+        self.assertEqual(self.tag("MIGRATOR_TAG"), self.NEW)
+
+    def test_failure_recording_the_new_tag_exits_1_not_the_helpers_status(self) -> None:
+        (self.t / "setfail").write_text("")
+        r = self.deploy("coord", self.NEW)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("unexpected failure (exit 2)", r.stderr)
+
+    def test_sigterm_while_rolling_puts_the_previous_tag_back(self) -> None:
+        (self.t / "hang_once").write_text(self.NEW)
+        p = subprocess.Popen([BASH, str(self.t / "scripts" / "deploy.sh"), "coord", self.NEW], env=self.env(),
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        deadline = time.time() + 20
+        while not (self.t / "hanging").exists():
+            self.assertLess(time.time(), deadline, "deploy.sh never reached the health wait")
+            time.sleep(0.05)
+        p.send_signal(signal.SIGTERM)
+        out, err = p.communicate(timeout=60)
+        self.assertEqual(p.returncode, 3, out + err)
+        self.assertIn("rolling back to", err)
+        self.assertEqual(self.tag(), self.OLD)
+        self.assertIn("interrupted by SIGTERM", (self.t / "logs" / "deploy-interrupted.log").read_text())
+
+    def test_cancelled_job_rolls_back_even_a_healthy_new_tag(self) -> None:
+        # The measured cancel (deploy.sh header): sudo and tee SIGKILLed, this
+        # root process unsignalled with no reader. Its next probe line raises
+        # SIGPIPE and the PIPE trap rolls back -- although NEW is healthy.
+        (self.t / "hang_once").write_text(self.NEW)
+        p = subprocess.Popen([BASH, str(self.t / "scripts" / "deploy.sh"), "coord", self.NEW], env=self.env(),
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        deadline = time.time() + 20
+        while not (self.t / "hanging").exists():
+            self.assertLess(time.time(), deadline, "deploy.sh never reached the health wait")
+            time.sleep(0.05)
+        p.stdout.close()
+        p.stderr.close()
+        self.assertEqual(p.wait(timeout=60), 3)
+        self.assertEqual(self.tag(), self.OLD)
+        self.assertIn("rolling back to", (self.t / "logs" / "deploy-interrupted.log").read_text())
+
+    def test_concurrent_deploys_are_serialized(self) -> None:
+        # coord and web share compose.env; the second deploy waits for the first.
+        (self.t / "hang_once").write_text(self.NEW)
+        first = subprocess.Popen([BASH, str(self.t / "scripts" / "deploy.sh"), "coord", self.NEW], env=self.env(),
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        deadline = time.time() + 20
+        while not (self.t / "hanging").exists():
+            self.assertLess(time.time(), deadline, "the coord deploy never reached the health wait")
+            time.sleep(0.05)
+        second = self.deploy("web", self.NEW)  # blocks on the lock until coord is done
+        out, err = first.communicate(timeout=60)
+        self.assertEqual(first.returncode, 0, out + err)
+        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        self.assertEqual((self.tag("COORD_TAG"), self.tag("WEB_TAG"), self.tag("MIGRATOR_TAG")), (self.NEW,) * 3)
+        results = [line.split()[1:3] for line in (self.t / "logs" / "deploys.log").read_text().splitlines()]
+        self.assertEqual(results, [["coord", "ok"], ["web", "ok"]])
+
+    def test_job_cancelled_during_the_migration_leaves_web_alone(self) -> None:
+        # The migrator stub runs 3 s, during which the reader goes away; the
+        # write after it must end the deploy (exit 1: schema moved, web not)
+        # before web moves.
+        stub = self.t / "bin" / "docker"
+        stub.write_text(stub.read_text().replace(
+            'if [[ " $* " == *" run --rm migrator "* ]]; then',
+            'if [[ " $* " == *" run --rm migrator "* ]]; then touch "$T/hanging"; /bin/sleep 3;'))
+        p = subprocess.Popen([BASH, str(self.t / "scripts" / "deploy.sh"), "web", self.NEW], env=self.env(),
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        deadline = time.time() + 20
+        while not (self.t / "hanging").exists():
+            self.assertLess(time.time(), deadline, "the migration never started")
+            time.sleep(0.05)
+        p.stdout.close()
+        p.stderr.close()
+        self.assertEqual(p.wait(timeout=60), 1)
+        self.assertEqual(self.tag("WEB_TAG"), self.OLD)
+        self.assertNotIn("up -d", (self.t / "calls").read_text())
+        self.assertIn("interrupted-migrated", (self.t / "logs" / "deploys.log").read_text())
+
+    def test_compose_output_stays_off_the_callers_pipe(self) -> None:
+        r = self.deploy("web", self.NEW)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("COMPOSE-NOISE", r.stdout + r.stderr)
+        out = (self.t / "logs" / "deploy-web.out").read_text()
+        self.assertIn("run --rm migrator", out)
+        self.assertIn("up -d --no-deps web", out)
+
+    def test_job_cancelled_while_queued_on_the_lock_changes_nothing(self) -> None:
+        import fcntl
+        before = (self.t / "secrets" / "compose.env").read_text()
+        with open(self.t / "deploy.lock", "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            p = subprocess.Popen([BASH, str(self.t / "scripts" / "deploy.sh"), "coord", self.NEW], env=self.env(),
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            time.sleep(1)
+            p.stdout.close()  # the cancelled job's reader is gone
+            p.stderr.close()
+        self.assertEqual(p.wait(timeout=60), 2)
+        self.assertEqual((self.t / "secrets" / "compose.env").read_text(), before)
+        self.assertFalse((self.t / "calls").exists() and "up -d" in (self.t / "calls").read_text())
+
+    def test_retention_keeps_running_previous_and_newest_five(self) -> None:
+        extra = [f"qontinui-prod-coord {c * 40} 2026-12-05T0{i}:00:00Z" for i, c in enumerate("3456789a")]
+        with (self.t / "images").open("a") as f:
+            f.write("\n".join(extra) + "\n")
+        # OLD (the previous tag, 12-01) is the oldest image: kept only because it is the previous.
+        r = self.deploy("coord", self.NEW)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        coord = {line.split()[1] for line in (self.t / "images").read_text().splitlines()
+                 if line.startswith("qontinui-prod-coord ")}
+        newest_five = {self.NEW, *(c * 40 for c in "a987")}
+        self.assertEqual(coord, newest_five | {self.OLD})
+        # other repos untouched
+        self.assertIn(f"qontinui-prod-web {self.OLD}", (self.t / "images").read_text())
+
+
+if __name__ == "__main__":
+    unittest.main()

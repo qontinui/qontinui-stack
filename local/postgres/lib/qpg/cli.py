@@ -156,6 +156,12 @@ def cmd_host(args, cfg) -> int:
         for m in hostcfg.render(cfg, allow_placeholders=True):
             print(m.path)
         return 0
+    if args.action == "repos":
+        # The ENABLED pgBackRest repositories: "<N> <type> <cipher file> <s3 file or ->".
+        if cfg.getbool("pgbackrest", "enabled", False):
+            for r in hostcfg.pgbackrest_repos(cfg, allow_placeholders=True):
+                print(r.index, r.type, r.cipher_file, r.s3_file or "-")
+        return 0
     if args.action == "check-hba-live":
         admin = cfg.sub_admin("qontinui-pg-check")
         errors = admin.rows("SELECT line_number::text, error FROM pg_hba_file_rules WHERE error IS NOT NULL")
@@ -244,7 +250,7 @@ def build_parser() -> argparse.ArgumentParser:
     pp.set_defaults(fn=cmd_partition_parity)
 
     h = sub.add_parser("host", help="installer support: render/check managed host files")
-    h.add_argument("action", choices=["render", "check", "list", "check-hba-live"])
+    h.add_argument("action", choices=["render", "check", "list", "repos", "check-hba-live"])
     h.add_argument("--root", default="", help="filesystem root prefix (render/check into a staging tree)")
     h.add_argument("--allow-placeholders", action="store_true")
     h.set_defaults(fn=cmd_host)

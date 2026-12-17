@@ -14,7 +14,8 @@ later edit could quietly break:
 * the edge keeps the ALB's /metrics gate: coord's /metrics only with the token;
 * the env overrides switch off every AWS-observer worker coord would otherwise
   run against an account it no longer lives in;
-* every shell script is strict, LF-only, and executable in git.
+* every shell script is strict, LF-only, and executable in git (the
+  production-deploy runner's own rules are in test_prod_deploy_runner.py).
 """
 
 from __future__ import annotations
@@ -149,7 +150,7 @@ class Units(unittest.TestCase):
 
 
 class Scripts(unittest.TestCase):
-    SH = sorted([PROD / "install.sh", *(PROD / "scripts").glob("*.sh")])
+    SH = sorted([PROD / "install.sh", *(PROD / "scripts").glob("*.sh"), *(PROD / "deploy-runner").glob("*.sh")])
 
     def test_found_the_scripts(self) -> None:
         self.assertGreaterEqual(len(self.SH), 15)

@@ -1,0 +1,506 @@
+#!/usr/bin/env bash
+# install-deploy-runner.sh -- Nilan's production-deploy GitHub Actions runners
+# (root). Plan: qontinui-dev-notes plans/2026-12-15-production-moves-off-aws-onto-nilan-by-dump-and-restore.md,
+# Phase 4 / D6.
+#
+#   sudo install-deploy-runner.sh [--only coord|web]   install / update, register, start
+#   sudo install-deploy-runner.sh --check               read-only verdict
+#   sudo install-deploy-runner.sh --uninstall [--only coord|web]
+#   sudo install-deploy-runner.sh --verify-guard coord|web   (the units' ExecStartPre)
+#        install-deploy-runner.sh --render-hook coord|web    print a rendered hook (no root)
+#
+# Run it from your own account with sudo (`gh` mints the registration token as
+# $SUDO_USER, who needs admin on both repos), from the INSTALLED copy, after
+# local/prod/install.sh has put a root-owned deploy.sh in place:
+#   sudo /opt/qontinui-prod/local/prod/deploy-runner/install-deploy-runner.sh
+#
+# WHAT IT MAKES, per service (coord, web):
+#   repo      qontinui/qontinui-<svc>, a REPO-scoped runner
+#   name      <hostname -s>-prod-deploy-<svc>
+#   labels    self-hosted, qontinui-prod-deploy, qontinui-host-<hostname -s>
+#             (--no-default-labels; the host label is the fleet's routing-dead
+#             host declaration)
+#   user      qontinui-deploy-<svc>: system account, shell /usr/sbin/nologin,
+#             home /var/lib/qontinui-prod-deploy/<svc> (0700), member of
+#             `docker` (the ROOTFUL daemon: deploy.sh, as root, must see the
+#             images the job builds) and of nothing else
+#   runner    /opt/qontinui-prod-deploy/<svc>, root:qontinui-deploy-<svc> 1770
+#             (sticky): the user can create .runner, .credentials, _diag, _work;
+#             it cannot replace root's files -- the runner package (bin/,
+#             externals/, runsvc.sh, config.sh, ...), .env and .path.
+#             --disableupdate, since the tree is root's. The release is pinned
+#             (RUNNER_VERSION below); upgrade it in a reviewed change and re-run
+#             (GitHub stops routing jobs to a runner too far behind).
+#   hook      /usr/local/lib/qontinui-prod-deploy/job-started-<svc>.sh, root
+#             0755, rendered from job-started.sh with the ONE workflow ref it
+#             admits:
+#               coord: qontinui/qontinui-coord/.github/workflows/deploy-coord.yml@refs/heads/main
+#               web:   qontinui/qontinui-web/.github/workflows/deploy-web.yml@refs/heads/main
+#             named twice: the root-owned .env and the unit's Environment=.
+#   unit      qontinui-prod-deploy-runner@<svc>.service (prod.slice); its
+#             ExecStartPre=+ runs --verify-guard, so the runner never listens
+#             unless the hook, .env and .path are intact.
+#   sudo      /etc/sudoers.d/qontinui-prod-deploy (this directory's `sudoers`,
+#             0440, `visudo -cf` checked before it is moved into place):
+#             NOPASSWD for exactly `deploy.sh <svc> <40 hex>`, by sudo regex
+#             (sudo >= 1.9.10 is required and checked).
+#
+# WHY THE HOOK IS THE BOUNDARY. A repo-scoped runner takes a job from any
+# workflow on any branch of its repo that names its labels, and its user is
+# root-equivalent (docker group) and may sudo deploy.sh. The job-started hook
+# fails every job whose GITHUB_WORKFLOW_REF is not the deploy workflow on main.
+# It is the first pre-job step: actions/runner JobExtension.InitializeJob first
+# only downloads and untars the referenced actions (PrepareActionsAsync runs no
+# action code), then adds the hook ahead of the action-container builds and
+# "Initialize containers" -- as read from the v2.337.0 source and verified live
+# on merytshost for the trusted pools (setup-coord-trusted-runner.sh, header,
+# qontinui-claude-config). Re-read on a runner upgrade.
+# So only main's deploy workflow ever executes code here (a re-run of an older
+# run of it included: see job-started.sh). That also means
+# protections AFTER admission (the root-owned tree, sudo's narrow rule) bound
+# accidents and keep the trust story legible, not a hostile admitted job:
+# main is trusted, as on every other path to production.
+#
+# ORDER, so a runner never listens without its guard: hook and sudoers, then
+# the user, the package and the root-owned .env (naming the hook) and .path,
+# then a probe AS THE USER that it cannot write the hook, .env or .path nor
+# rename .env, and only then the registration and the unit start.
+#
+# THE REGISTRATION TOKEN. Minted per registration with $SUDO_USER's own gh:
+#   gh api -X POST repos/<repo>/actions/runners/registration-token --jq .token
+# held in a shell variable, handed to config.sh only as
+# ACTIONS_RUNNER_INPUT_TOKEN in its environment (the runner reads it from there
+# and clears it), never on any argv, never in a file, never printed. config.sh
+# runs with an environment cut down to an explicit list, after every process of
+# the runner user has been killed, so no other process of that uid can read it
+# from /proc. It expires after an hour either way.
+#
+# Exit: 0 ok; 1 failure (--check: a FAIL row; install: a step failed after
+# something was changed); 2 usage/precondition refused, nothing changed; 3 --check UNKNOWN (not root, so the state cannot be read);
+# 4 --check: not installed at all (no hook, unit, sudoers or user); 5 install
+# incomplete: a service was running a job and was left alone (re-run later).
+set -euo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+SERVICES=(coord web)
+LABEL=qontinui-prod-deploy
+ROOT=/opt/qontinui-prod-deploy
+LIB=/usr/local/lib/qontinui-prod-deploy
+HOMES=/var/lib/qontinui-prod-deploy
+CACHE=/var/cache/qontinui-prod-deploy
+UNIT_FILE=/etc/systemd/system/qontinui-prod-deploy-runner@.service
+SUDOERS=/etc/sudoers.d/qontinui-prod-deploy
+DEPLOY_SH=/opt/qontinui-prod/local/prod/scripts/deploy.sh
+RUNNER_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
+SUDO_MIN=1.9.10
+# The runner release, PINNED (not "latest": this account is root-equivalent on
+# production). 2.339.0 (published 2026-12-10) is what Nilan's trusted pools
+# already run; the SHA-256 is the release's own linux-x64 value, and matched
+# /var/cache/qontinui-coord-trusted/actions-runner-linux-x64-2.339.0.tar.gz on
+# Nilan on 2026-12-16. Upgrade by editing both lines in a reviewed change.
+RUNNER_VERSION=2.339.0
+RUNNER_SHA256=f0838d46be1acab720e7d01fdb60ff7b3b5b6c763c3de9d045aadfcbbb4a1599
+
+repo_of() { echo "qontinui/qontinui-$1"; }
+workflow_of() { case "$1" in coord) echo deploy-coord.yml ;; web) echo deploy-web.yml ;; esac; }
+wfref_of() { echo "$(repo_of "$1")/.github/workflows/$(workflow_of "$1")@refs/heads/main"; }
+user_of() { echo "qontinui-deploy-$1"; }
+dir_of() { echo "$ROOT/$1"; }
+hook_of() { echo "$LIB/job-started-$1.sh"; }
+unit_of() { echo "qontinui-prod-deploy-runner@$1.service"; }
+host_short() { hostname -s | tr '[:upper:]' '[:lower:]'; }
+name_of() { echo "$(host_short)-prod-deploy-$1"; }
+env_content() { printf 'LANG=C.UTF-8\nACTIONS_RUNNER_HOOK_JOB_STARTED=%s' "$(hook_of "$1")"; }
+is_service() { case "$1" in coord|web) return 0 ;; *) return 1 ;; esac; }
+
+die() { echo "install-deploy-runner: $*" >&2; exit 2; }        # nothing changed yet
+fail() { echo "install-deploy-runner: $*" >&2; exit 1; }       # after a change
+say() { echo "==> $*"; }
+
+# render_hook <svc>: job-started.sh with this service's baked lines; refuses
+# unless each line it rewrites is there exactly once.
+render_hook() {
+  local svc=$1 src="$HERE/job-started.sh" n
+  for n in '^ALLOWED_WORKFLOW_REF=""$' '^POOL_LABEL="qontinui-prod-deploy"$'; do
+    [ "$(grep -c "$n" "$src")" = 1 ] || die "$src: the line /$n/ is not there exactly once; cannot render"
+  done
+  sed -e "s|^ALLOWED_WORKFLOW_REF=\"\"\$|ALLOWED_WORKFLOW_REF=\"$(wfref_of "$svc")\"|" \
+      -e "s|^POOL_LABEL=\"qontinui-prod-deploy\"\$|POOL_LABEL=\"qontinui-prod-deploy-$svc\"|" "$src"
+}
+
+# version_ge A B: A >= B for dotted versions with an optional pN suffix.
+version_ge() { [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -1)" = "$2" ]; }
+sudo_version() { sudo -V 2>/dev/null | sed -n '1s/^Sudo version \([0-9][0-9.p]*\).*/\1/p'; }
+
+# root_safe <path>: the path and every ancestor (symlinks resolved) are owned
+# by root and writable by nobody else, so no other user can swap what root runs.
+root_safe() {
+  local p l
+  # The path as written: each component (a symlink included) must be root's,
+  # and each real directory unwritable by others.
+  l=$1
+  while [ -n "$l" ] && [ "$l" != / ] && [ "$l" != . ]; do
+    [ -e "$l" ] || [ -L "$l" ] || return 1
+    [ "$(stat -c %u "$l")" = 0 ] || return 1
+    if [ ! -L "$l" ]; then case "$(stat -c %A "$l")" in ?????w????|????????w?) return 1 ;; esac; fi
+    l=$(dirname "$l")
+  done
+  # And the resolved path, up to /.
+  p=$(readlink -f "$1" 2>/dev/null) || return 1
+  [ -e "$p" ] || return 1
+  while :; do
+    [ "$(stat -c %u "$p")" = 0 ] || return 1
+    case "$(stat -c %A "$p")" in ?????w????|????????w?) return 1 ;; esac
+    [ "$p" = / ] && return 0
+    p=$(dirname "$p")
+  done
+}
+verify_path() { local d; local IFS=:; for d in $RUNNER_PATH; do root_safe "$d" || return 1; done; }
+
+# as_user_yn <svc> <test> [args]: ask the runner user a yes/no question; prints
+# yes, no or unknown (anything but a clean yes/no is unknown, never a verdict).
+as_user_yn() {
+  local u ans rc=0; u=$(user_of "$1"); shift
+  ans=$(setpriv --reuid="$u" --regid="$u" --init-groups --reset-env \
+          env PATH=/usr/bin:/bin sh -c "if $1; then echo yes; else echo no; fi" _ "${@:2}" 2>/dev/null) || rc=$?
+  if [ "$rc" = 0 ] && { [ "$ans" = yes ] || [ "$ans" = no ]; }; then echo "$ans"; else echo unknown; fi
+}
+
+# busy <svc>: the unit's cgroup holds a Runner.Worker (a job is running).
+busy() {
+  local cg pid
+  cg=$(systemctl show -p ControlGroup --value "$(unit_of "$1")" 2>/dev/null || true)
+  [ -n "$cg" ] && [ -r "/sys/fs/cgroup$cg/cgroup.procs" ] || return 1
+  while read -r pid; do
+    [ "$(cat "/proc/$pid/comm" 2>/dev/null || true)" = Runner.Worker ] && return 0
+  done < "/sys/fs/cgroup$cg/cgroup.procs"
+  return 1
+}
+
+# guard_ok <svc>: the hook, .env, .path and the runner dir are as this script
+# leaves them. Prints the first problem.
+guard_ok() {
+  local svc=$1 d h; d=$(dir_of "$svc"); h=$(hook_of "$svc")
+  root_safe "$h" || { echo "$h missing or not root-owned/unwritable"; return 1; }
+  grep -qxF "ALLOWED_WORKFLOW_REF=\"$(wfref_of "$svc")\"" "$h" || { echo "$h does not admit exactly $(wfref_of "$svc")"; return 1; }
+  [ "$(stat -c '%U %a' "$d" 2>/dev/null)" = "root 1770" ] || { echo "$d is not root-owned 1770"; return 1; }
+  local f
+  for f in .env .path runsvc.sh; do
+    if ! { [ -f "$d/$f" ] && [ ! -L "$d/$f" ] && [ "$(stat -c %u "$d/$f")" = 0 ]; }; then
+      echo "$d/$f missing or not a root-owned file"; return 1
+    fi
+    case "$(stat -c %A "$d/$f")" in ?????w????|????????w?) echo "$d/$f is group/other-writable"; return 1 ;; esac
+  done
+  [ "$(cat "$d/.env")" = "$(env_content "$svc")" ] || { echo "$d/.env does not name the hook (or carries more)"; return 1; }
+  [ "$(cat "$d/.path")" = "$RUNNER_PATH" ] || { echo "$d/.path is not $RUNNER_PATH"; return 1; }
+  verify_path || { echo "a directory of $RUNNER_PATH is not root-owned and unwritable"; return 1; }
+}
+
+# op_gh: the operator's own gh, with the operator's own session variables.
+op_gh() {
+  local -a e=(HOME="$OP_HOME" USER="$SUDO_USER" LOGNAME="$SUDO_USER" PATH=/usr/local/bin:/usr/bin:/bin)
+  [ -n "${GH_CONFIG_DIR:-}" ] && e+=(GH_CONFIG_DIR="$GH_CONFIG_DIR")
+  setpriv --reuid="$OP_UID" --regid="$OP_GID" --init-groups --reset-env env "${e[@]}" gh "$@"
+}
+
+# root_put <target> <mode> <source>: root-owned copy via a temp name in the
+# target's directory and a rename (a fixed temp name in a user-writable
+# directory could be pre-planted as a symlink).
+root_put() {
+  local t=$1 m=$2 src=$3 tmp
+  tmp=$(mktemp "$(dirname "$t")/.root-put.XXXXXX")
+  cat "$src" > "$tmp"; chown -h root:root "$tmp"; chmod "$m" "$tmp"
+  mv -f "$tmp" "$t"
+}
+put_text() { local tmp; tmp=$(mktemp); printf '%s\n' "$2" > "$tmp"; root_put "$1" 0644 "$tmp"; rm -f "$tmp"; }
+
+# ---------------------------------------------------------------- modes ------
+MODE=install ONLY=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --check) MODE=check ;;
+    --uninstall) MODE=uninstall ;;
+    --only) is_service "${2:-}" || die "--only takes coord or web"; ONLY=$2; shift ;;
+    --verify-guard) is_service "${2:-}" || die "--verify-guard takes coord or web"; MODE=verify; ONLY=$2; shift ;;
+    --render-hook) is_service "${2:-}" || die "--render-hook takes coord or web"; MODE=render; ONLY=$2; shift ;;
+    --root-safe) [ -n "${2:-}" ] || die "--root-safe takes a path"; MODE=rootsafe; RS_PATH=$2; shift ;;   # tests
+    -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+    *) die "unknown argument $1" ;;
+  esac
+  shift
+done
+if [ -n "$ONLY" ]; then SERVICES=("$ONLY"); fi
+
+if [ "$MODE" = render ]; then render_hook "$ONLY"; exit 0; fi
+if [ "$MODE" = rootsafe ]; then if root_safe "$RS_PATH"; then exit 0; else exit 1; fi; fi
+
+if [ "$MODE" = verify ]; then
+  [ "$(id -u)" = 0 ] || die "--verify-guard needs root"
+  if why=$(guard_ok "$ONLY"); then exit 0; fi
+  echo "qontinui-prod-deploy-runner@$ONLY: guard not intact, refusing to start: $why" >&2
+  exit 1
+fi
+
+if [ "$MODE" = check ]; then
+  if [ "$(id -u)" != 0 ]; then echo "UNKNOWN deploy runners: --check needs root (the runner dirs and sudoers are root-only)"; exit 3; fi
+  present=0
+  for svc in "${SERVICES[@]}"; do
+    if [ -e "$(hook_of "$svc")" ] || id "$(user_of "$svc")" >/dev/null 2>&1 || [ -d "$(dir_of "$svc")" ]; then present=1; fi
+  done
+  if [ -e "$SUDOERS" ] || [ -e "$UNIT_FILE" ]; then present=1; fi
+  if [ "$present" = 0 ]; then echo "INFO deploy runners not installed (install-deploy-runner.sh)"; exit 4; fi
+  # The check compares against this checkout's templates; a copy without them
+  # (the $LIB copy the unit runs) cannot judge, and says so.
+  for f in sudoers job-started.sh qontinui-prod-deploy-runner@.service; do
+    [ -f "$HERE/$f" ] || { echo "UNKNOWN deploy runners: $HERE/$f is missing; run /opt/qontinui-prod/local/prod/deploy-runner/install-deploy-runner.sh --check"; exit 3; }
+  done
+  rc=0
+  ok() { echo "OK   $*"; }
+  bad() { echo "FAIL $*"; rc=1; }
+  v=$(sudo_version)
+  if [ -n "$v" ] && version_ge "$v" "$SUDO_MIN"; then ok "sudo $v supports regex arguments (>= $SUDO_MIN)"; else bad "sudo ${v:-UNKNOWN} is older than $SUDO_MIN: the sudoers regex rule does not apply"; fi
+  if [ -f "$SUDOERS" ] && cmp -s "$HERE/sudoers" "$SUDOERS" && [ "$(stat -c '%U %a' "$SUDOERS")" = "root 440" ] && visudo -cf "$SUDOERS" >/dev/null 2>&1; then
+    ok "$SUDOERS matches this checkout, root 0440, visudo parses it"
+  else bad "$SUDOERS missing, different from this checkout, not root 0440, or rejected by visudo"; fi
+  if root_safe "$DEPLOY_SH"; then ok "$DEPLOY_SH and its directories are root-owned and unwritable"
+  else bad "$DEPLOY_SH (or a directory above it) is missing or writable by a non-root user: re-run local/prod/install.sh"; fi
+  if cmp -s "$HERE/qontinui-prod-deploy-runner@.service" "$UNIT_FILE"; then ok "unit template matches this checkout"; else bad "unit template missing or differs"; fi
+  if root_safe "$LIB/install-deploy-runner.sh" && cmp -s "$0" "$LIB/install-deploy-runner.sh"; then ok "$LIB/install-deploy-runner.sh (ExecStartPre) matches this script"
+  else bad "$LIB/install-deploy-runner.sh missing, not root-safe, or differs from this script"; fi
+  for svc in "${SERVICES[@]}"; do
+    u=$(user_of "$svc"); h=$(hook_of "$svc")
+    if root_safe "$h" && cmp -s <(render_hook "$svc") "$h"; then ok "$svc: hook $h root-owned and equal to the render (admits $(wfref_of "$svc") only)"
+    else bad "$svc: hook $h missing, not root-owned/unwritable, or not this checkout's render"; fi
+    if why=$(guard_ok "$svc"); then ok "$svc: guard intact (.env names the hook; .env/.path/runsvc.sh root-owned; dir root 1770)"; else bad "$svc: $why"; fi
+    if id "$u" >/dev/null 2>&1; then
+      groups_=$(id -nG "$u")
+      shell_=$(getent passwd "$u" | cut -d: -f7)
+      if [ "$shell_" = /usr/sbin/nologin ] && [ "$groups_" = "$u docker" ]; then
+        ok "$svc: user $u (nologin; groups exactly $u docker)"
+      else bad "$svc: user $u shell '$shell_' groups '$groups_' (want /usr/sbin/nologin and exactly '$u docker')"; fi
+    else bad "$svc: user $u missing"; fi
+    # The command lines sudo lists for the user: exactly one, the deploy.sh rule.
+    # `|| cmds=`: a missing user makes sudo -l fail, and under pipefail that would end --check
+    # here, before the remaining rows print. The empty value then reports the row as bad.
+    cmds=$(sudo -l -U "$u" 2>/dev/null | awk '/may run the following commands/ {on=1; next} on && NF {sub(/^[ \t]+/, ""); print}') || cmds=
+    if [ "$cmds" = "(root) NOPASSWD: $DEPLOY_SH ^$svc [0-9a-f]{40}\$" ]; then ok "$svc: sudo -l -U $u lists exactly one command, the deploy.sh $svc rule"
+    else bad "$svc: sudo -l -U $u lists '$(printf '%s' "$cmds" | tr '\n' ';')', not exactly the deploy.sh $svc <40 hex> rule"; fi
+    vf="$(dir_of "$svc")/.qontinui-runner-version"
+    if [ -f "$vf" ] && [ "$(stat -c %u "$vf")" = 0 ] && [ "$(cat "$vf")" = "$RUNNER_VERSION" ]; then ok "$svc: runner package $RUNNER_VERSION (the pinned release)"
+    else bad "$svc: runner package is '$(cat "$vf" 2>/dev/null || echo none)', not the pinned $RUNNER_VERSION (re-run the installer)"; fi
+    # Local evidence only: a registration deleted on GitHub still leaves .runner
+    # (the unit then fails to connect; its journal says so).
+    if [ -f "$(dir_of "$svc")/.runner" ]; then ok "$svc: local registration present ($(name_of "$svc"))"; else bad "$svc: not registered (no $(dir_of "$svc")/.runner)"; fi
+    if systemctl is-enabled --quiet "$(unit_of "$svc")" 2>/dev/null && systemctl is-active --quiet "$(unit_of "$svc")"; then ok "$svc: $(unit_of "$svc") enabled and active"
+    else bad "$svc: $(unit_of "$svc") not enabled and active"; fi
+  done
+  exit "$rc"
+fi
+
+# ------------------------------------------------ install / uninstall -------
+[ "$(uname -s)" = Linux ] || die "Linux only"
+[ "$(id -u)" = 0 ] || die "run with sudo"
+{ [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; } || die "run with sudo from your own account (gh mints the registration token as \$SUDO_USER)"
+OP_UID=$(id -u "$SUDO_USER"); OP_GID=$(id -g "$SUDO_USER")
+OP_HOME=$(getent passwd "$SUDO_USER" | cut -d: -f6)
+
+deregister() {  # deregister <svc>: remove this host's registration of that name
+  local svc=$1 ids id
+  if ! ids=$(op_gh api --paginate "repos/$(repo_of "$svc")/actions/runners?per_page=100" --jq ".runners[] | select(.name==\"$(name_of "$svc")\") | .id"); then
+    echo "UNKNOWN: could not list $(repo_of "$svc")'s runners; remove $(name_of "$svc") by hand in the repo settings"; return 0
+  fi
+  for id in $ids; do
+    if op_gh api -X DELETE "repos/$(repo_of "$svc")/actions/runners/$id" >/dev/null; then echo "deregistered $(name_of "$svc") ($id)"
+    else echo "UNKNOWN: DELETE of runner $id failed"; fi
+  done
+}
+
+if [ "$MODE" = uninstall ]; then
+  for svc in "${SERVICES[@]}"; do
+    if busy "$svc"; then echo "refusing: $(unit_of "$svc") is running a job; re-run when it is idle" >&2; exit 1; fi
+  done
+  for svc in "${SERVICES[@]}"; do
+    systemctl disable --now "$(unit_of "$svc")" >/dev/null 2>&1 || true
+    deregister "$svc"
+    u=$(user_of "$svc")
+    if id "$u" >/dev/null 2>&1; then pkill -KILL -u "$(id -u "$u")" 2>/dev/null || true; userdel "$u" 2>/dev/null || true; fi
+    rm -rf --one-file-system "$(dir_of "$svc")" "${HOMES:?}/$svc"
+    rm -f "$(hook_of "$svc")"
+  done
+  if [ -z "$ONLY" ]; then
+    rm -f "$SUDOERS" "$UNIT_FILE" "$LIB/install-deploy-runner.sh"
+    rmdir "$LIB" "$ROOT" "$HOMES" 2>/dev/null || true
+    rm -rf "$CACHE"
+  fi
+  systemctl daemon-reload
+  say "uninstalled ${SERVICES[*]}"
+  exit 0
+fi
+
+# ---- 0. Preconditions: refuse before any change -----------------------------
+# Root acts on these files (renders the hook, installs itself and the sudoers):
+# they must be root's, i.e. this is the installed copy under /opt/qontinui-prod.
+for f in "$0" "$HERE/job-started.sh" "$HERE/sudoers" "$HERE/qontinui-prod-deploy-runner@.service"; do
+  root_safe "$f" || die "$f is not root-owned and unwritable: run the installed copy, /opt/qontinui-prod/local/prod/deploy-runner/install-deploy-runner.sh (local/prod/install.sh puts it there)"
+done
+for t in gh curl setpriv sha256sum tar visudo docker systemctl useradd usermod getent sort; do
+  command -v "$t" >/dev/null || die "missing $t"
+done
+getent group docker >/dev/null || die "no docker group (the rootful daemon's socket group)"
+v=$(sudo_version)
+{ [ -n "$v" ] && version_ge "$v" "$SUDO_MIN"; } || die "sudo ${v:-UNKNOWN} is older than $SUDO_MIN: the regex argument rule would not parse"
+root_safe "$DEPLOY_SH" || die "$DEPLOY_SH (or a directory above it) is missing or writable by a non-root user: run local/prod/install.sh first"
+verify_path || die "a directory of the runner PATH $RUNNER_PATH is not root-owned and unwritable"
+visudo -cf "$HERE/sudoers" >/dev/null || die "$HERE/sudoers does not parse (visudo -cf)"
+for svc in "${SERVICES[@]}"; do render_hook "$svc" >/dev/null; done
+op_gh auth status >/dev/null 2>&1 || die "gh is not logged in for $SUDO_USER"
+VER=$RUNNER_VERSION SHA=$RUNNER_SHA256
+
+# From here on something changes: any failure exits 1, never a command's own
+# status (a 2 would read as "refused, nothing changed").
+set -E
+trap 'echo "install-deploy-runner: failed at line $LINENO (exit $?); state is partial, re-run after fixing" >&2; exit 1' ERR
+
+# ---- 1. Hooks, the verifier, sudoers ----------------------------------------
+say "hooks in $LIB"
+install -d -m 0755 -o root -g root "$LIB"
+for svc in "${SERVICES[@]}"; do
+  tmp=$(mktemp); render_hook "$svc" > "$tmp"; root_put "$(hook_of "$svc")" 0755 "$tmp"; rm -f "$tmp"
+done
+root_put "$LIB/install-deploy-runner.sh" 0755 "$0"
+say "sudoers $SUDOERS"
+tmp=$(mktemp /etc/sudoers.d/.qontinui-prod-deploy.XXXXXX)   # a name with a dot: sudo ignores it
+cat "$HERE/sudoers" > "$tmp"; chown root:root "$tmp"; chmod 0440 "$tmp"
+visudo -cf "$tmp" >/dev/null || { rm -f "$tmp"; fail "sudoers render does not parse"; }
+old=""
+if [ -e "$SUDOERS" ]; then old=$(mktemp /etc/sudoers.d/.qontinui-prod-deploy-old.XXXXXX); cp -p "$SUDOERS" "$old"; fi
+mv -f "$tmp" "$SUDOERS"
+if ! visudo -c >/dev/null; then
+  # A sudoers that does not parse refuses every sudo on the box: put back what was there.
+  if [ -n "$old" ]; then mv -f "$old" "$SUDOERS"; else rm -f "$SUDOERS"; fi
+  fail "the full sudoers did not parse with $SUDOERS installed; the previous state is restored"
+fi
+if [ -n "$old" ]; then rm -f "$old"; fi
+
+# ---- 2. The runner package --------------------------------------------------
+install -d -m 0755 -o root -g root "$CACHE" "$ROOT" "$HOMES"
+PKG="$CACHE/actions-runner-linux-x64-$VER.tar.gz"
+if ! { [ -s "$PKG" ] && echo "$SHA  $PKG" | sha256sum -c - >/dev/null 2>&1; }; then
+  say "downloading actions-runner $VER"
+  tmp=$(mktemp "$CACHE/.dl.XXXXXX")
+  curl -fsSL -o "$tmp" "https://github.com/actions/runner/releases/download/v$VER/actions-runner-linux-x64-$VER.tar.gz"
+  echo "$SHA  $tmp" | sha256sum -c - >/dev/null || { rm -f "$tmp"; echo "SHA-256 mismatch on actions-runner $VER; refusing" >&2; exit 1; }
+  mv -f "$tmp" "$PKG"
+fi
+PKG_TOP=(bin externals config.sh run.sh env.sh safe_sleep.sh run-helper.sh.template run-helper.cmd.template)
+
+# ---- 3. Per service: user, tree, guard files, probe, registration ------------
+UNIT_CHANGED=""
+if ! cmp -s "$HERE/qontinui-prod-deploy-runner@.service" "$UNIT_FILE"; then
+  root_put "$UNIT_FILE" 0644 "$HERE/qontinui-prod-deploy-runner@.service"; UNIT_CHANGED=1
+fi
+systemctl daemon-reload
+STARTED=() PENDING=()
+for svc in "${SERVICES[@]}"; do
+  u=$(user_of "$svc"); d=$(dir_of "$svc"); unit=$(unit_of "$svc"); h="$HOMES/$svc"
+  restart=$UNIT_CHANGED
+  if busy "$svc"; then echo "PENDING: $unit is running a job; its user, package and registration are left alone this run (its hook, the unit template and the sudoers were updated above: the hook is read per job)"; PENDING+=("$svc"); continue; fi
+  say "$svc: user $u"
+  if ! id "$u" >/dev/null 2>&1; then
+    useradd --system --user-group --home-dir "$h" --shell /usr/sbin/nologin "$u"
+  fi
+  { [ "$(id -u "$u")" != 0 ] && [ "$(id -u "$u")" != "$OP_UID" ]; } || fail "$u resolves to root or the operator"
+  usermod -s /usr/sbin/nologin -G docker "$u"   # exactly docker as a supplementary group
+  install -d -m 0700 -o "$u" -g "$u" "$h"
+  GID_=$(id -g "$u")
+
+  say "$svc: runner tree $d"
+  if [ -L "$d" ]; then rm -f "$d"; fi
+  install -d -m 1770 -o root -g "$GID_" "$d"
+  have=""; [ -f "$d/.qontinui-runner-version" ] && [ "$(stat -c %u "$d/.qontinui-runner-version")" = 0 ] && have=$(cat "$d/.qontinui-runner-version")
+  if [ "$have" != "$VER" ]; then
+    if busy "$svc"; then echo "PENDING: a job started on $unit; its package upgrade waits for the next run"; PENDING+=("$svc"); continue; fi
+    systemctl stop "$unit" 2>/dev/null || true
+    # KillMode=process stops runsvc.sh only: nothing of the user may still run
+    # from the tree about to be replaced.
+    pkill -KILL -u "$(id -u "$u")" 2>/dev/null || true
+    for _ in $(seq 1 20); do pgrep -u "$(id -u "$u")" >/dev/null || break; sleep 0.5; done
+    if pgrep -u "$(id -u "$u")" >/dev/null; then fail "processes of $u survive SIGKILL; not replacing its runner package"; fi
+    for p in "${PKG_TOP[@]}"; do
+      if [ -e "$d/$p" ] || [ -L "$d/$p" ]; then rm -rf --one-file-system "${d:?}/$p"; fi
+    done
+    tar -xzf "$PKG" -C "$d" --no-same-owner --no-same-permissions
+    for p in "${PKG_TOP[@]}"; do
+      if [ -e "$d/$p" ]; then chown -hR root:root "$d/$p"; chmod -R go-w "$d/$p"; fi
+    done
+    root_put "$d/runsvc.sh" 0755 "$d/bin/runsvc.sh"
+    put_text "$d/.qontinui-runner-version" "$VER"
+    echo "$svc: runner $VER installed${have:+ (was $have)}"
+    restart=1
+  fi
+  chown -h root:"$GID_" "$d"; chmod 1770 "$d"   # the package's "./" entry resets it
+  put_text "$d/.env" "$(env_content "$svc")"
+  put_text "$d/.path" "$RUNNER_PATH"
+
+  # Prove the guard instead of assuming it, before any registration.
+  why=$(guard_ok "$svc") || fail "$svc: guard not intact after writing it: $why"
+  # shellcheck disable=SC2016  # $1.. expand in the inner sh
+  case "$(as_user_yn "$svc" 'test -w "$1" || test -w "$2" || test -w "$3" || test -w "$4"' "$d/.env" "$d/.path" "$(hook_of "$svc")" "$LIB")" in
+    no) ;;
+    yes) fail "$svc: $u can write .env, .path, the hook or $LIB; the guard would be bypassable" ;;
+    *) fail "$svc: the probe as $u gave no yes/no answer; whether it can write the guard is not known" ;;
+  esac
+  # shellcheck disable=SC2016
+  rn=$(as_user_yn "$svc" 'mv -f "$1" "$2" 2>/dev/null' "$d/.env" "$d/.env.probe")
+  if [ -e "$d/.env.probe" ] && [ ! -e "$d/.env" ]; then mv -f "$d/.env.probe" "$d/.env"; fi
+  rm -f "$d/.env.probe"
+  [ "$rn" = no ] || fail "$svc: $u could rename $d/.env (or the probe was inconclusive: $rn)"
+
+  if [ ! -f "$d/.runner" ]; then
+    say "$svc: registering $(name_of "$svc") on $(repo_of "$svc")"
+    if busy "$svc"; then echo "PENDING: a job started on $unit; registration waits for the next run"; PENDING+=("$svc"); continue; fi
+    systemctl stop "$unit" 2>/dev/null || true
+    pkill -KILL -u "$(id -u "$u")" 2>/dev/null || true
+    for _ in $(seq 1 20); do pgrep -u "$(id -u "$u")" >/dev/null || break; sleep 0.5; done
+    if pgrep -u "$(id -u "$u")" >/dev/null; then echo "refusing to register: processes of $u survive SIGKILL" >&2; exit 1; fi
+    TOKEN=$(op_gh api -X POST "repos/$(repo_of "$svc")/actions/runners/registration-token" --jq .token) || TOKEN=""
+    [ -n "$TOKEN" ] || { echo "could not mint a registration token with $SUDO_USER's gh" >&2; exit 1; }
+    # config.sh's env.sh rewrites .path (and appends to .env only names it
+    # lacks; the cut environment below has none of them): .path goes, root
+    # writes it back after. .env, naming the hook, stays in place throughout.
+    rm -f "$d/.path"
+    rc=0
+    ( for var in $(compgen -e); do
+        case "$var" in ACTIONS_RUNNER_INPUT_TOKEN) ;; *) unset "$var" 2>/dev/null || true ;; esac
+      done
+      export ACTIONS_RUNNER_INPUT_TOKEN="$TOKEN" HOME="$h" USER="$u" LOGNAME="$u" LANG=C.UTF-8 PATH="$RUNNER_PATH"
+      cd "$d" && exec setpriv --reuid="$(id -u "$u")" --regid="$GID_" --init-groups \
+        ./config.sh --unattended --url "https://github.com/$(repo_of "$svc")" --name "$(name_of "$svc")" \
+          --labels "self-hosted,$LABEL,qontinui-host-$(host_short)" --no-default-labels \
+          --work _work --replace --disableupdate ) || rc=$?
+    TOKEN=""
+    put_text "$d/.path" "$RUNNER_PATH"
+    [ "$rc" = 0 ] || { echo "config.sh failed (exit $rc) for $svc" >&2; exit 1; }
+    why=$(guard_ok "$svc") || fail "$svc: guard not intact after registration: $why"
+    restart=1
+  fi
+
+  # An idle runner is restarted only when its package, registration or unit
+  # changed (the hook is read per job; .env and .path are rewritten identical).
+  systemctl enable "$unit" >/dev/null 2>&1
+  if [ -n "$restart" ]; then systemctl restart "$unit"; else systemctl start "$unit"; fi
+  STARTED+=("$unit")
+done
+
+sleep 3
+fail=0
+for unit in "${STARTED[@]}"; do
+  if systemctl is-active --quiet "$unit"; then echo "$unit active"
+  else echo "$unit NOT active: journalctl -u $unit -n 50" >&2; fail=1; fi
+done
+if [ "${#PENDING[@]}" -gt 0 ]; then
+  echo "NOT COMPLETE: ${PENDING[*]} left alone (a job was running); re-run when idle" >&2
+  [ "$fail" = 1 ] || fail=5
+fi
+say "done; verify with: sudo /opt/qontinui-prod/local/prod/deploy-runner/install-deploy-runner.sh --check (or install.sh --check)"
+exit "$fail"

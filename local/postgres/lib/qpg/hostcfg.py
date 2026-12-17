@@ -50,6 +50,8 @@ def _value(cfg: Config, section: str, key: str, allow_placeholders: bool, defaul
     if value is None or not value.strip():
         raise ConfigError(f"[{section}] {key} is required")
     value = value.strip()
+    if "\n" in value:  # a continuation line would inject lines into a rendered file
+        raise ConfigError(f"[{section}] {key} is one line")
     if PLACEHOLDER in value and not allow_placeholders:
         raise ConfigError(f"[{section}] {key} still holds the {PLACEHOLDER} placeholder")
     return value
@@ -87,8 +89,6 @@ def render(cfg: Config, allow_placeholders: bool = False) -> list[Managed]:
         # Units always read the INSTALLED config, whichever file was rendered from.
         "config_path": DEFAULT_PATH,
         "partitions_oncalendar": cfg.get("partitions", "on_calendar", fallback="hourly") or "hourly",
-        "full_oncalendar": cfg.get("pgbackrest", "full_on_calendar", fallback="Sun *-*-* 02:00:00"),
-        "diff_oncalendar": cfg.get("pgbackrest", "diff_on_calendar", fallback="Mon..Sat *-*-* 02:00:00"),
     }
     cidrs = _cidrs(cfg)
     app_lines = "\n".join(
@@ -109,36 +109,183 @@ def render(cfg: Config, allow_placeholders: bool = False) -> list[Managed]:
     ]
     units = ["follower.service", "seqsync.service", "seqsync.timer", "watchdog.service", "watchdog.timer",
              "partitions.service", "partitions.timer"]
-    if pgb:
-        units += ["backup-full.service", "backup-full.timer", "backup-diff.service", "backup-diff.timer"]
-        files.append(Managed("/etc/pgbackrest/pgbackrest.conf",
-                             render_pgbackrest(cfg, values, allow_placeholders), 0o640))
     for unit in units:
         files.append(Managed(f"/etc/systemd/system/qontinui-pg-{unit}",
                              _template(f"systemd/qontinui-pg-{unit}").format(**values), 0o644))
+    if pgb:
+        repos = pgbackrest_repos(cfg, allow_placeholders)
+        files.append(Managed("/etc/pgbackrest/pgbackrest.conf",
+                             render_pgbackrest(cfg, values, repos, allow_placeholders), 0o640))
+        for repo in repos:
+            files += _backup_units(repo, values)
     return files
 
 
-def render_pgbackrest(cfg: Config, values: dict, allow_placeholders: bool) -> str:
-    v = lambda k, d=None: _value(cfg, "pgbackrest", k, allow_placeholders, d)  # noqa: E731
-    lines = [MARKER, "# D15: pgBackRest. The cipher passphrase is NOT here: it lives in",
-             "# /etc/pgbackrest/conf.d/qontinui-cipher.conf, generated on this host (OD4).", "[global]"]
-    repo1 = (cfg.get("pgbackrest", "repo1_path") or "").strip()
-    if repo1:
-        lines += [f"repo1-path={repo1}", "repo1-retention-full-type=time",
-                  f"repo1-retention-full={v('retention_full_days', '35')}", "repo1-bundle=y", "repo1-block=y"]
-    lines += [f"repo2-type={v('repo2_type')}", f"repo2-path={v('repo2_path')}"]
-    if cfg.p.has_section("pgbackrest.repo2"):
-        for key, value in cfg.p.items("pgbackrest.repo2"):
+# ----------------------------------------------------------------- pgBackRest
+# D15 / D7 (2026-12-15 plan): any number of repositories, each a
+# [pgbackrest.repoN] section, each encrypted with its OWN passphrase.
+REPO_MAX = 4
+REPO_TYPES = ("posix", "sftp", "s3", "azure", "gcs", "cifs")
+# Keys of a [pgbackrest.repoN] section that steer the renderer instead of being
+# emitted as repoN-<key>.
+REPO_RESERVED = ("enabled", "type", "path", "process_max", "full_on_calendar", "diff_on_calendar",
+                 "retention_full_days")
+# Emitted by the renderer for every repository; a section may not override them,
+# so no repository can be rendered unencrypted or with another retention.
+REPO_MANAGED = ("cipher-type", "cipher-pass", "retention-full", "retention-full-type", "retention-diff",
+                "retention-archive", "retention-archive-type", "bundle", "block")
+# Secrets: never in pgbackrest.conf (which the repo's example and the installed
+# config both feed); they live in the repository's conf.d secrets files.
+REPO_SECRET_KEYS = ("s3-key", "s3-key-secret", "s3-token", "s3-sse-customer-key", "azure-key",
+                    "sftp-private-key-passphrase")
+# Option families that belong to one repository type.
+REPO_FAMILIES = ("sftp", "s3", "azure", "gcs")
+REQUIRED_BY_TYPE = {
+    "sftp": ("sftp-host", "sftp-host-user", "sftp-private-key-file"),
+    "s3": ("s3-endpoint", "s3-bucket", "s3-region"),
+}
+# TLS certificate checking for an object-store repository: every spelling
+# pgBackRest accepts (the current name and its deprecated aliases) must be `y`.
+VERIFY_TLS_KEYS = ("storage-verify-tls", "s3-verify-tls", "s3-verify-ssl", "azure-verify-tls")
+# Host-key checking an SFTP repository may use: never `none`, and never
+# `accept-new` (trust on first use) -- the operator seeds known_hosts.
+SFTP_CHECK_TYPES = ("strict", "fingerprint")
+# Backups to different repositories of one stanza run one at a time: every
+# backup unit takes this lock (flock waits) before it starts pgBackRest.
+BACKUP_LOCK = "/run/lock/qontinui-pg-backup.lock"
+CONF_D = "/etc/pgbackrest/conf.d"
+
+
+@dataclass
+class Repo:
+    index: int
+    type: str
+    path: str
+    options: list[tuple[str, str]]  # free-form, rendered as repoN-<key>=<value>
+    process_max: str
+    full_on_calendar: str
+    diff_on_calendar: str
+    retention_full_days: str
+
+    @property
+    def cipher_file(self) -> str:
+        return f"{CONF_D}/qontinui-repo{self.index}-cipher.conf"
+
+    @property
+    def s3_file(self) -> str | None:
+        return f"{CONF_D}/qontinui-repo{self.index}-s3.conf" if self.type == "s3" else None
+
+
+def _repo_sections(cfg: Config) -> dict[int, str]:
+    found: dict[int, str] = {}
+    for section in cfg.p.sections():
+        if not section.startswith("pgbackrest."):
+            continue
+        m = re.fullmatch(r"pgbackrest\.repo([1-9][0-9]*)", section)
+        if not m or not 1 <= int(m.group(1)) <= REPO_MAX:
+            raise ConfigError(f"[{section}] is not a repository section ([pgbackrest.repo1] .. "
+                              f"[pgbackrest.repo{REPO_MAX}])")
+        found[int(m.group(1))] = section
+    return found
+
+
+def pgbackrest_repos(cfg: Config, allow_placeholders: bool = False) -> list[Repo]:
+    """The ENABLED repositories, validated. A disabled section is not rendered at
+    all -- an indexed option of a repository pgBackRest knows of makes
+    archive-push push to it -- so its placeholders are never an error."""
+    repos: list[Repo] = []
+    for index, section in sorted(_repo_sections(cfg).items()):
+        for key, value in cfg.p.items(section):
+            # Keys are case-sensitive here (optionxform=str): `Enabled` or `S3-Key`
+            # would slip past every refusal below. A line break would inject lines.
+            if key != key.lower():
+                raise ConfigError(f"[{section}] {key}: keys are lower-case")
+            if "\n" in value:
+                raise ConfigError(f"[{section}] {key}: a value is one line")
+        if cfg.get(section, "enabled") is None:
+            raise ConfigError(f"[{section}] enabled is required (true or false)")
+        if not cfg.getbool(section, "enabled", False):
+            continue
+        v = lambda k, d=None, s=section: _value(cfg, s, k, allow_placeholders, d)  # noqa: E731
+        rtype = v("type")
+        if rtype not in REPO_TYPES:
+            raise ConfigError(f"[{section}] type = {rtype} is not one of {', '.join(REPO_TYPES)}")
+        options: list[tuple[str, str]] = []
+        for key, value in cfg.p.items(section):
+            if key in REPO_RESERVED:
+                continue
+            value = value.strip()
+            if key.startswith("repo") or key.startswith("pg") or "_" in key:
+                raise ConfigError(f"[{section}] {key}: write pgBackRest's own option name without the repo "
+                                  f"prefix (e.g. sftp-host), or one of {', '.join(REPO_RESERVED)}")
+            if key in REPO_MANAGED:
+                raise ConfigError(f"[{section}] {key} is set by the installer for every repository "
+                                  "(aes-256-cbc, time retention, bundle, block) and may not be overridden")
+            if key in REPO_SECRET_KEYS:
+                raise ConfigError(f"[{section}] {key} is a secret: put it in the repository's conf.d file "
+                                  f"({CONF_D}/qontinui-repo{index}-*.conf), never in this config")
+            family = key.split("-", 1)[0]
+            if family in REPO_FAMILIES and family != rtype:
+                raise ConfigError(f"[{section}] {key} belongs to a {family} repository, not type = {rtype}")
+            if not value:
+                raise ConfigError(f"[{section}] {key} is empty")
             if PLACEHOLDER in value and not allow_placeholders:
-                raise ConfigError(f"[pgbackrest.repo2] {key} still holds the placeholder")
-            lines.append(f"repo2-{key}={value}")
+                raise ConfigError(f"[{section}] {key} still holds the {PLACEHOLDER} placeholder")
+            options.append((key, value))
+        keys = dict(options)
+        for key in REQUIRED_BY_TYPE.get(rtype, ()):
+            if key not in keys:
+                raise ConfigError(f"[{section}] {key} is required for a {rtype} repository")
+        # TLS certificate checks for an object-store repository (s3, azure, gcs) stay on,
+        # under the current option name and every deprecated alias.
+        for key in VERIFY_TLS_KEYS:
+            if key in keys and keys[key] != "y":
+                raise ConfigError(f"[{section}] {key} = {keys[key]}: only y (the store's "
+                                  "TLS certificate is always verified)")
+        if rtype == "sftp":
+            check = keys.get("sftp-host-key-check-type", "strict")
+            if check not in SFTP_CHECK_TYPES:
+                raise ConfigError(f"[{section}] sftp-host-key-check-type = {check}: only "
+                                  f"{' or '.join(SFTP_CHECK_TYPES)} (the host key is pinned, never trusted on use)")
+            if check == "fingerprint" and "sftp-host-fingerprint" not in keys:
+                raise ConfigError(f"[{section}] sftp-host-key-check-type = fingerprint needs sftp-host-fingerprint")
+        process_max = v("process_max", cfg.get("pgbackrest", "process_max", fallback="4") or "4")
+        if not process_max.isdigit() or int(process_max) < 1:
+            raise ConfigError(f"[{section}] process_max = {process_max} is not a positive integer")
+        retention = v("retention_full_days",
+                      cfg.get("pgbackrest", "retention_full_days", fallback="35") or "35")
+        if not retention.isdigit() or int(retention) < 1:
+            raise ConfigError(f"[{section}] retention_full_days = {retention} is not a positive integer")
+        repos.append(Repo(
+            index=index, type=rtype, path=v("path"), options=options, process_max=process_max,
+            full_on_calendar=v("full_on_calendar", cfg.get("pgbackrest", "full_on_calendar",
+                                                           fallback="Sun *-*-* 02:00:00")),
+            diff_on_calendar=v("diff_on_calendar", cfg.get("pgbackrest", "diff_on_calendar",
+                                                           fallback="Mon..Sat *-*-* 02:00:00")),
+            retention_full_days=retention,
+        ))
+    if not repos:
+        raise ConfigError("[pgbackrest] enabled = true needs at least one enabled [pgbackrest.repoN] section")
+    return repos
+
+
+def render_pgbackrest(cfg: Config, values: dict, repos: list[Repo], allow_placeholders: bool) -> str:
+    v = lambda k, d=None: _value(cfg, "pgbackrest", k, allow_placeholders, d)  # noqa: E731
+    lines = [MARKER,
+             "# D15/D7: pgBackRest. Every repository is encrypted with its own passphrase, which is NOT",
+             f"# here: it lives in {CONF_D}/qontinui-repoN-cipher.conf, generated on this host.",
+             "# S3 credentials live in qontinui-repoN-s3.conf beside it, written by the operator.",
+             "[global]"]
+    for r in repos:
+        p = f"repo{r.index}"
+        lines += [f"{p}-type={r.type}", f"{p}-path={r.path}"]
+        lines += [f"{p}-{k}={val}" for k, val in r.options]
+        lines += [f"{p}-cipher-type=aes-256-cbc", f"{p}-retention-full-type=time",
+                  f"{p}-retention-full={r.retention_full_days}", f"{p}-bundle=y", f"{p}-block=y"]
     lines += [
-        "repo2-cipher-type=aes-256-cbc",
-        "repo2-retention-full-type=time",
-        f"repo2-retention-full={v('retention_full_days', '35')}",
-        "repo2-bundle=y",
-        "repo2-block=y",
+        # archive-push pushes every WAL segment to EVERY repository above; with
+        # archive-async the healthy ones keep receiving WAL while one is down,
+        # and archive-push-queue-max bounds pg_wal (D4).
         "archive-async=y",
         f"archive-push-queue-max={v('archive_push_queue_max', '20GiB')}",
         "spool-path=/var/spool/pgbackrest",
@@ -154,6 +301,109 @@ def render_pgbackrest(cfg: Config, values: dict, allow_placeholders: bool) -> st
         "",
     ]
     return "\n".join(lines)
+
+
+def _backup_units(repo: Repo, values: dict) -> list[Managed]:
+    out = []
+    for kind in ("full", "diff"):
+        unit_values = dict(values, repo=repo.index, repo_type=repo.type, process_max=repo.process_max,
+                           backup_lock=BACKUP_LOCK,
+                           oncalendar=repo.full_on_calendar if kind == "full" else repo.diff_on_calendar)
+        for ext in ("service", "timer"):
+            out.append(Managed(f"/etc/systemd/system/qontinui-pg-backup-{kind}-repo{repo.index}.{ext}",
+                               _template(f"systemd/qontinui-pg-backup-{kind}.{ext}").format(**unit_values),
+                               0o644))
+    return out
+
+
+def _secret_file_checks(path: str, want_keys: list[str], root: str) -> list[tuple[bool, str]]:
+    """Existence, mode, owner and non-empty keys of a secrets file; never its values."""
+    full = os.path.join(root, path.lstrip("/")) if root else path
+    if not os.path.exists(full):
+        return [(False, f"{path}: exists")]
+    st = os.stat(full)
+    mode = st.st_mode & 0o777
+    # pgBackRest runs as postgres (group postgres): 0600 root would pass a
+    # "no wider" test and still be unreadable to it.
+    out = [((mode & ~0o640) == 0 and bool(mode & 0o040), f"{path}: mode {oct(mode)} is 0o640 (group-readable, "
+                                                          "no other access)")]
+    if not root:
+        import grp
+        import pwd
+        owner = pwd.getpwuid(st.st_uid).pw_name
+        group = grp.getgrgid(st.st_gid).gr_name
+        out.append((owner == "root" and group == "postgres", f"{path}: owner root:postgres [{owner}:{group}]"))
+    try:
+        with open(full, encoding="utf-8") as fh:
+            present = {}
+            for raw in fh:
+                m = re.match(r"^\s*([A-Za-z0-9-]+)\s*=\s*(.*?)\s*$", raw)
+                if m:
+                    present[m.group(1)] = m.group(2)
+    except OSError as exc:
+        return out + [(False, f"{path}: readable ({exc.strerror})")]
+    for key in want_keys:
+        val = present.get(key, "")
+        out.append((bool(val) and PLACEHOLDER not in val, f"{path}: {key} is set (value not shown)"))
+    return out
+
+
+def _indexed_repo_options(text: str) -> list[tuple[int, str]]:
+    found = []
+    for raw in text.splitlines():
+        m = re.match(r"^\s*(repo([0-9]+)-[A-Za-z0-9-]+)\s*=", raw)
+        if m:
+            found.append((int(m.group(2)), m.group(1)))
+    return found
+
+
+def check_pgbackrest(cfg: Config, root: str, allow_placeholders: bool) -> list[tuple[bool, str]]:
+    out: list[tuple[bool, str]] = []
+    repos = pgbackrest_repos(cfg, allow_placeholders)
+    enabled = {r.index for r in repos}
+    path = os.path.join(root, "etc/pgbackrest/pgbackrest.conf") if root else "/etc/pgbackrest/pgbackrest.conf"
+    try:
+        with open(path, encoding="utf-8") as fh:
+            pgb = fh.read()
+    except OSError as exc:
+        return [(False, f"cannot read pgbackrest.conf: {exc}")]
+    queue = cfg.get("pgbackrest", "archive_push_queue_max", fallback="20GiB") or "20GiB"
+    out.append((f"archive-push-queue-max={queue}" in pgb, f"pgBackRest archive-push-queue-max={queue} (D4)"))
+    out.append(("archive-async=y" in pgb.splitlines(), "pgBackRest archive-async=y (a down repository cannot "
+                                                         "hold WAL back from the others)"))
+    for r in repos:
+        out.append((f"repo{r.index}-cipher-type=aes-256-cbc" in pgb.splitlines(),
+                    f"pgBackRest repo{r.index} ({r.type}) is encrypted (aes-256-cbc)"))
+        out += _secret_file_checks(r.cipher_file, [f"repo{r.index}-cipher-pass"], root)
+        if r.s3_file:
+            out += _secret_file_checks(r.s3_file, [f"repo{r.index}-s3-key", f"repo{r.index}-s3-key-secret"], root)
+    # Every repo-indexed option pgBackRest will read: from the main file and
+    # every conf.d file. One for a repository that is not enabled makes
+    # pgBackRest configure (or refuse) that repository; one set twice is an error.
+    sources = [("pgbackrest.conf", pgb)]
+    conf_d = os.path.join(root, CONF_D.lstrip("/")) if root else CONF_D
+    if os.path.isdir(conf_d):
+        for name in sorted(os.listdir(conf_d)):
+            if name.endswith(".conf"):
+                try:
+                    with open(os.path.join(conf_d, name), encoding="utf-8") as fh:
+                        sources.append((f"conf.d/{name}", fh.read()))
+                except OSError as exc:
+                    out.append((False, f"{CONF_D}/{name}: readable ({exc.strerror})"))
+    seen: dict[str, str] = {}
+    stray: list[str] = []
+    twice: list[str] = []
+    for label, text in sources:
+        for index, key in _indexed_repo_options(text):
+            if index not in enabled:
+                stray.append(f"{key} in {label}")
+            if key in seen:
+                twice.append(f"{key} in {seen[key]} and {label}")
+            seen[key] = label
+    out.append((not stray, "no pgBackRest option names a repository that is not enabled"
+                + (f" — {', '.join(stray)} (move a retired repository's files out of {CONF_D})" if stray else "")))
+    out.append((not twice, "no pgBackRest repository option is set twice" + (f" — {', '.join(twice)}" if twice else "")))
+    return out
 
 
 def sha256_tree(path: str) -> str:
@@ -295,26 +545,7 @@ def check_files(cfg: Config, root: str, allow_placeholders: bool = False) -> lis
     except OSError as exc:
         out.append((False, f"cannot read the cluster config: {exc}"))
     if cfg.getbool("pgbackrest", "enabled", False):
-        path = os.path.join(root, "etc/pgbackrest/pgbackrest.conf") if root else "/etc/pgbackrest/pgbackrest.conf"
-        try:
-            with open(path, encoding="utf-8") as fh:
-                pgb = fh.read()
-            queue = cfg.get("pgbackrest", "archive_push_queue_max", fallback="20GiB") or "20GiB"
-            out.append((f"archive-push-queue-max={queue}" in pgb, f"pgBackRest archive-push-queue-max={queue} (D4)"))
-            out.append(("repo2-cipher-type=aes-256-cbc" in pgb, "pgBackRest repo2 is encrypted (aes-256-cbc)"))
-            has_repo1 = "repo1-path=" in pgb
-            want_repo1 = bool((cfg.get("pgbackrest", "repo1_path") or "").strip())
-            label = "configured" if want_repo1 else "absent (one-disk interim host, D4)"
-            out.append((has_repo1 == want_repo1, f"pgBackRest repo1 {label}"))
-        except OSError as exc:
-            out.append((False, f"cannot read pgbackrest.conf: {exc}"))
-        cipher = os.path.join(root, "etc/pgbackrest/conf.d/qontinui-cipher.conf") if root else \
-            "/etc/pgbackrest/conf.d/qontinui-cipher.conf"
-        if os.path.exists(cipher):
-            mode = os.stat(cipher).st_mode & 0o777
-            out.append(((mode & 0o007) == 0, f"cipher passphrase file is not world-readable [{oct(mode)}]"))
-        else:
-            out.append((False, "cipher passphrase file exists (generated by install.sh)"))
+        out += check_pgbackrest(cfg, root, allow_placeholders)
     cfg_path = cfg.path
     if os.path.exists(cfg_path):
         mode = os.stat(cfg_path).st_mode & 0o777

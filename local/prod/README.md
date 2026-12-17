@@ -52,12 +52,49 @@ one credential chain for both.
 | `scripts/iam-keys.sh` | driver | creates the IAM users' access keys straight into `/data/prod/secrets/iam-*.json` |
 | `scripts/pull-images.sh` | driver | pulls the images production runs now from ECR to Nilan, digest-checked |
 | `scripts/env-from-ecs.sh` → `receive-env.sh` | driver → Nilan | renders `coord.env`, `web.env`, `migrator.env`, `compose.env` from the live task definitions and secrets, and proves each value arrives intact (`envcheck`) |
-| `scripts/dump.sh rds\|jetstream\|fetch\|clean` | driver | one-off Fargate exports to S3, then a presigned download to `/data/prod/transfer/<run>` |
-| `scripts/restore.sh` | Nilan | roles, `pg_restore -j 32`, analyze, exact-count comparison |
+| `scripts/dump.sh rds\|prestage-ledger\|jetstream\|fetch\|clean` | driver | one-off Fargate exports to S3, then a presigned download to `/data/prod/transfer/<run>`; `prestage-ledger` copies `coord.git_write_ledger` ahead of the window |
+| `scripts/restore.sh` | Nilan | roles, `pg_restore -j 32` (in sections around the prestaged ledger), analyze, exact-count comparison |
 | `scripts/restore-jetstream.sh` | Nilan | puts the exported JetStream store in place |
 | `scripts/sync-buckets.sh` | driver | copies coord's two buckets into the local store; re-runs copy only the delta |
 | `scripts/deploy.sh` | Nilan | rolls coord or web to an image on the host (web migrates first), with health check and rollback |
 | `scripts/logical-dump.sh` | Nilan (timer) | nightly `pg_dump` of the non-coord schemas, 14 kept |
+| `deploy-runner/install-deploy-runner.sh` | Nilan | the two production-deploy GitHub Actions runners; `--check`, `--uninstall` |
+
+## Deploys from GitHub Actions (`deploy-runner/`)
+
+`deploy-coord.yml` (job `deploy-nilan`) and `deploy-web.yml` (job
+`deploy-nilan`) run on `[self-hosted, qontinui-prod-deploy]`: one repo-scoped
+runner per repo on Nilan, each under its own system user
+(`qontinui-deploy-coord`, `qontinui-deploy-web`; nologin, in `docker` only).
+They build `qontinui-prod-<svc>:<sha>` on the rootful daemon and run
+`sudo -n /opt/qontinui-prod/local/prod/scripts/deploy.sh <svc> <40-hex sha>`.
+
+- **The boundary is the job-started hook** (`deploy-runner/job-started.sh`,
+  rendered root-owned to `/usr/local/lib/qontinui-prod-deploy/`). A repo-scoped
+  runner takes jobs from any branch's workflows, and its user is
+  root-equivalent through docker, so the hook fails every job whose
+  `GITHUB_WORKFLOW_REF` is not exactly the deploy workflow at
+  `refs/heads/main`, before any step runs.
+- **sudo admits one command per user**: `deploy.sh coord <40 hex>` /
+  `deploy.sh web <40 hex>`, by sudo regex (`deploy-runner/sudoers`, sudo >=
+  1.9.10). Nilan has 1.9.16p2.
+- **deploy.sh's exit codes** are the contract with the workflows: 0 deployed
+  and healthy; 3 moved, put back on the previous tag, previous healthy; 1
+  failed with the state not known good; 2 refused before changing anything.
+  A cancelled job (INT/TERM, or its output pipe gone) still rolls back. After a
+  healthy deploy it keeps the running, previous and 5 newest image tags.
+
+Install, after `install.sh` (which makes `/opt/qontinui-prod` root-owned, so
+nobody but root can change the `deploy.sh` that sudo runs):
+
+```bash
+sudo /opt/qontinui-prod/local/prod/deploy-runner/install-deploy-runner.sh
+sudo /opt/qontinui-prod/local/prod/install.sh --check     # includes the runners
+```
+
+Run it with sudo from your own account: it mints each registration token with
+your `gh` login (admin on both repos), and hands it to the runner's `config.sh`
+only through its environment.
 
 ## Order
 
@@ -97,8 +134,31 @@ ssh nilan sudo systemd-run --unit prodmove-restore-20261216T090000Z --slice prod
 local/prod/scripts/sync-buckets.sh D:/prodmove-buckets
 ```
 
+**`coord.git_write_ledger` is copied ahead.** The rehearsal dump took 5 h 40 m
+because one pg_dump worker copied this table (57 GB, ~12.3 M rows, almost all
+of it `applied_result` entries for refs that did not move). Days before the
+window, with production serving:
+
+```bash
+local/prod/scripts/dump.sh prestage-ledger 20261218T090000Z   # read-only; then fetched to Nilan
+```
+
+It copies every row up to a watermark W (the newest id created over an hour
+earlier) with `applied_result` compacted by `LEDGER_COMPACT_SQL_EXPR` in
+`scripts/aws_helpers.py` (the same `{refs, unchanged_count}` shape
+qontinui-coord#5253 writes; a change to it means prestaging again), and records W, its start time and the row count in
+`transfer/<run>/ledger-prestage/`. In the window, `dump.sh rds RUN
+--ledger-prestaged <prestage run>` (or `latest`) leaves the table's data out of
+pg_dump (DDL, indexes and the sequence value stay) and adds `ledger-delta/`: the
+rows with id > W, still pending, or applied after the prestage, plus every id the
+table holds. `restore.sh` then loads the prestage and the delta between
+pg_restore's data and post-data sections, drops prestaged rows production no
+longer holds, and checks the table against those ids. Keep the prestage run on
+Nilan (and in S3) until the restore is verified.
+
 The cutover (Phase 5) is the same sequence inside the announced window, with
-coord and web scaled to 0 in ECS and NATS stopped first. `restore.sh` runs
+coord and web scaled to 0 in ECS and NATS stopped first, and `dump.sh rds`
+given `--ledger-prestaged`. `restore.sh` runs
 with `--strict-counts`; then `sudo touch /data/prod/SERVING` (from here on
 `restore.sh --replace` refuses: `qontinui_db` is production) and
 `sudo install.sh --enable`. Cloudflare DNS switches to the tunnel last. The

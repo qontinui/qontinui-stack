@@ -121,20 +121,78 @@ kind = status
 resource_keys = plan:2026-10-15-coord-and-web-data-move-off-aws-by-logical-replication
 
 [pgbackrest]
-# Phase 4. Off: archive_mode stays off and no backup timers are installed.
+# D15 / D7 (plan 2026-12-15-production-moves-off-aws-onto-nilan-by-dump-and-restore).
+# Off: archive_mode stays off and no backup timers are installed.
 enabled = false
 stanza = qontinui
-# No repo1 on a one-disk interim host (D4); set it on the rack (Phase 5).
-repo1_path =
-repo2_type = REPLACE_ME
-repo2_path = REPLACE_ME
+# Defaults for every repository; a [pgbackrest.repoN] section may override
+# retention_full_days, process_max, full_on_calendar and diff_on_calendar.
 retention_full_days = 35
+# D4: pg_wal may hold this much un-archived WAL before pgBackRest drops the
+# queue (a gap in the repository that was failing, never a stopped server).
 archive_push_queue_max = 20GiB
+# Parallelism of the asynchronous archive-push; each repository's backups use
+# that repository's own process_max.
 process_max = 4
 full_on_calendar = Sun *-*-* 02:00:00
 diff_on_calendar = Mon..Sat *-*-* 02:00:00
 
+# One section per repository, [pgbackrest.repo1] .. [pgbackrest.repo4]. Every
+# enabled repository is rendered as repoN-* lines, ENCRYPTED (aes-256-cbc) with
+# its own passphrase (generated on the host into
+# /etc/pgbackrest/conf.d/qontinui-repoN-cipher.conf, never printed), with time
+# retention, bundle and block; one full and one diff backup timer each.
+# A disabled section is not rendered at all, so its REPLACE_MEs are harmless.
+#
+# Reserved keys: enabled, type, path, process_max, retention_full_days,
+# full_on_calendar, diff_on_calendar. Every other key is a pgBackRest repo
+# option WITHOUT its repoN- prefix (sftp-host -> repoN-sftp-host). Secrets
+# (s3-key, s3-key-secret, ...) are refused here: they live in conf.d.
+
+[pgbackrest.repo1]
+# Same rack, over the 25G link: an SFTP-only chroot made by
+# local/prod/backup/setup-backup-target.sh --shared-sshd.
+enabled = true
+type = sftp
+path = /repo
+process_max = 8
+sftp-host = REPLACE_ME
+sftp-host-user = pgbackrest
+sftp-private-key-file = /var/lib/postgresql/.ssh/id_ed25519_backup
+sftp-host-key-hash-type = sha256
+# strict (the default) reads known_hosts; seed it before stanza-create. A
+# non-22 port is keyed [host]:port there. Never none or accept-new.
+sftp-host-key-check-type = strict
+sftp-known-host = /var/lib/postgresql/.ssh/known_hosts
+
 [pgbackrest.repo2]
-# Further repo2-* keys for the chosen off-site store (OD4), e.g. for sftp:
-# sftp-host = REPLACE_ME
-# sftp-host-user = REPLACE_ME
+# Off-site, over the tailnet (~5 MB/s): a dedicated sshd on port 2222 made by
+# setup-backup-target.sh. Low process_max: more streams do not beat the link.
+enabled = true
+type = sftp
+path = /repo
+process_max = 2
+sftp-host = REPLACE_ME
+sftp-host-port = 2222
+sftp-host-user = pgbackrest
+sftp-private-key-file = /var/lib/postgresql/.ssh/id_ed25519_backup
+sftp-host-key-hash-type = sha256
+sftp-host-key-check-type = strict
+sftp-known-host = /var/lib/postgresql/.ssh/known_hosts
+
+[pgbackrest.repo3]
+# Backblaze B2 through its S3 API. Off until the account exists. Its keys go in
+# /etc/pgbackrest/conf.d/qontinui-repo3-s3.conf (0640 root:postgres):
+#   [global]
+#   repo3-s3-key=<keyID>
+#   repo3-s3-key-secret=<applicationKey>
+# Create the bucket with Object Lock, default retention at least the 35-day
+# window, and a lifecycle rule that removes noncurrent versions after it.
+enabled = false
+type = s3
+path = /qontinui
+process_max = 2
+s3-endpoint = REPLACE_ME
+s3-bucket = REPLACE_ME
+s3-region = REPLACE_ME
+s3-uri-style = path

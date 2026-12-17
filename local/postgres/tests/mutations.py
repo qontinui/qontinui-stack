@@ -278,6 +278,42 @@ MUTATIONS = {
         "        return []\n",
         ["test_installer.InstallerTest"],
     ),
+    # D7: a repository is rendered without encryption.
+    "repo-unencrypted": (
+        "lib/qpg/hostcfg.py",
+        'lines += [f"{p}-cipher-type=aes-256-cbc", f"{p}-retention-full-type=time",',
+        'lines += [f"{p}-retention-full-type=time",',
+        ["test_installer.PgBackRestReposTest"],
+    ),
+    # D7: a disabled repository is rendered (its placeholders refuse the install,
+    # and archive-push would push to it).
+    "disabled-repo-rendered": (
+        "lib/qpg/hostcfg.py",
+        '        if not cfg.getbool(section, "enabled", False):\n            continue\n',
+        '',
+        ["test_installer.PgBackRestReposTest"],
+    ),
+    # D7: --check stops looking for options of repositories that are not enabled.
+    "check-ignores-stray-repo": (
+        "lib/qpg/hostcfg.py",
+        "            if index not in enabled:\n",
+        "            if False:\n",
+        ["test_installer.PgBackRestReposTest"],
+    ),
+    # D7: --check stops verifying a repository's secrets file.
+    "check-ignores-cipher-file": (
+        "lib/qpg/hostcfg.py",
+        "        out += _secret_file_checks(r.cipher_file, [f\"repo{r.index}-cipher-pass\"], root)\n",
+        "",
+        ["test_installer.PgBackRestReposTest"],
+    ),
+    # D7: --check passes a secrets file postgres cannot read (0600 root).
+    "secret-mode-not-group-readable": (
+        "lib/qpg/hostcfg.py",
+        " and bool(mode & 0o040)",
+        "",
+        ["test_installer.PgBackRestReposTest"],
+    ),
     # D6: a NULL read becomes a zero instead of an error.
     "seqsync-null-is-zero": (
         "lib/qpg/seqsync.py",
