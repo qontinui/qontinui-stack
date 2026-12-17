@@ -14,7 +14,10 @@
 #     CPU and I/O and reserves 64G of memory (local/prod/systemd/prod.slice).
 #   * State lives under /data/prod (LUKS): nats, s3, coord mirrors. Redis keeps
 #     no state on purpose: coord's claims are TTL keys whose history is in
-#     coord.claims_audit, and pub/sub stores nothing.
+#     coord.claims_audit, and pub/sub stores nothing. web uses the same server
+#     (db 1, since 2026-12-17) for its cache, rate limits and ARQ job queue, so
+#     a Redis restart also drops web's queued jobs. One maxmemory and one
+#     allkeys-lru pool cover both databases: web load can evict coord keys.
 #   * Secrets live in /data/prod/secrets (0700 root), rendered by
 #     scripts/env-from-ecs.sh from the live ECS task definitions plus
 #     env/*.overrides.env. Nothing secret is committed and no default here is a
@@ -85,6 +88,11 @@ services:
     image: qontinui-prod-web:${WEB_TAG:?}
     container_name: qontinui-prod-web
     env_file: [/data/prod/secrets/web.env]
+    # web's REDIS_URL is this compose's redis (db 1) since 2026-12-17, not
+    # Upstash: start it only once Redis answers.
+    depends_on:
+      redis:
+        condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/api/v1/health/live', timeout=5)\" || exit 1"]
       interval: 15s
