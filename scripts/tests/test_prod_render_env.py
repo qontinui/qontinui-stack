@@ -154,10 +154,10 @@ class CommittedOverrides(unittest.TestCase):
         self.assertNotIn("COORD_INFRA_HEALTH_SAFETY_MODE_C_ARMED", out)
         self.assertNotIn("QONTINUI_COORD_AUTH_OBSERVER_ENABLED", out, "Cognito stays; its observer stays on")
 
-    def test_web_keeps_upstash_redis(self) -> None:
+    def test_web_uses_local_redis_db_1(self) -> None:
         out = self._render("web", {"COORD_URL": "https://coord.staging.qontinui.io"},
                            {"DATABASE_URL": "postgresql+asyncpg://u:p@rds:5432/qontinui_db", "REDIS_URL": "rediss://u@x.upstash.io:6379"})
-        self.assertEqual(out["REDIS_URL"], "rediss://u@x.upstash.io:6379")
+        self.assertEqual(out["REDIS_URL"], "redis://:v@redis:6379/1")
         self.assertEqual(out["COORD_URL"], "http://coord:9870")
 
     def test_cli_writes_0600_files(self) -> None:

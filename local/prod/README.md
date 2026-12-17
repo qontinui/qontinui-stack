@@ -172,7 +172,9 @@ runbook's checklist gives every step and its go/no-go reading.
 - **coord's AWS-observer workers are switched off** in `env/coord.overrides.env`.
   They watch ECS, RDS and the ALB, which no longer serve anything. The Cognito
   and auth observers stay on.
-- **web's `REDIS_URL` is not overridden.** web uses Upstash, which stays.
+- **web's `REDIS_URL` points at Nilan's local Redis, db 1** (coord uses db 0
+  on the same server). Upstash is no longer used: operator decision
+  2026-12-17, no external services.
 - **Postgres listens on `172.30.0.1`**, the gateway of the external
   `qontinui-prod` docker network, so containers reach it at a fixed address
   without host networking. pg_hba admits that /24 with scram. The address
