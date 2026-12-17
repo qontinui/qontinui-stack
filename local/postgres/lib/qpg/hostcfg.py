@@ -443,6 +443,31 @@ class HbaRule:
     raw: str
 
 
+def hba_cidr(address: str, netmask: str) -> str:
+    """An address + netmask pair (pg_hba's two-column form, and what
+    pg_hba_file_rules reports for every rule) as CIDR, for either family.
+    ipaddress parses a dotted netmask for IPv4 only: an IPv6 rule comes back
+    from Postgres as e.g. fd7a:115c:a1e0:: + ffff:ffff:ffff::, which
+    ip_network refuses, so the prefix length is counted from the mask's bits.
+    A non-contiguous mask raises ValueError."""
+    mask = ipaddress.ip_address(netmask)
+    if mask.version != ipaddress.ip_address(address).version:
+        raise ValueError(f"address {address!r} and netmask {netmask!r} are different families")
+    bits = format(int(mask), f"0{mask.max_prefixlen}b")
+    prefix = bits.count("1")
+    if "01" in bits:
+        raise ValueError(f"netmask {netmask!r} is not contiguous")
+    return str(ipaddress.ip_network(f"{address}/{prefix}", strict=False))
+
+
+def _is_ip(text: str) -> bool:
+    try:
+        ipaddress.ip_address(text)
+    except ValueError:
+        return False
+    return True
+
+
 def parse_hba(text: str) -> list[HbaRule]:
     rules = []
     for raw in text.splitlines():
@@ -453,8 +478,8 @@ def parse_hba(text: str) -> list[HbaRule]:
         if parts[0] == "local":
             rules.append(HbaRule("local", parts[1], parts[2], "", parts[3] if len(parts) > 3 else "", raw))
             continue
-        if len(parts) >= 6 and re.match(r"^\d+\.\d+\.\d+\.\d+$", parts[3]):  # address + netmask form
-            address = f"{parts[3]}/{ipaddress.ip_network(f'0.0.0.0/{parts[4]}').prefixlen}"
+        if len(parts) >= 6 and "/" not in parts[3] and _is_ip(parts[3]) and _is_ip(parts[4]):  # address + netmask form
+            address = hba_cidr(parts[3], parts[4])
             method = parts[5]
         else:
             address, method = parts[3], parts[4] if len(parts) > 4 else ""
