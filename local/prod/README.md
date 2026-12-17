@@ -15,7 +15,7 @@ them in.
 | PostgreSQL 16 + pgvector, cluster `16/qontinui` | native, `local/postgres/install.sh`, in `prod.slice` | `/data/prod/pg` |
 | coord, web | compose project `qontinui-prod`, images `qontinui-prod-{coord,web}:<tag>` | coord's `mirrors/`, `merge-scratch/` and `coord-git/` under `/data/prod/coord` (one bind; see below); web stateless |
 | migrator | compose profile `migrate`, run by `scripts/deploy.sh web` | none |
-| redis | compose, no persistence (cache and locks) | none |
+| redis | compose, no persistence (coord's claims in db 0; web's cache, rate limits and job queue in db 1) | none |
 | nats (JetStream) | compose, `nats:2.15.3-alpine` | `/data/prod/nats` |
 | object store (versitygw) | compose, built from `../../object-store`; loopback port 9100 | `/data/prod/s3/data` |
 | edge (Caddy) | compose; the ALB's routing, including the `/metrics` token gate; loopback port 8080 | none |
@@ -223,7 +223,12 @@ that lands mid-copy can leave a bare half-written.
   and auth observers stay on.
 - **web's `REDIS_URL` points at Nilan's local Redis, db 1** (coord uses db 0
   on the same server). Upstash is no longer used: operator decision
-  2026-12-17, no external services.
+  2026-12-17, no external services. Two consequences: Redis keeps nothing
+  across a restart, so web's queued ARQ jobs are lost with it (nothing queued
+  in Upstash at the switch was carried over either); and the two databases
+  share one `maxmemory` (4 GB) and one `allkeys-lru` eviction pool, so web
+  load can evict coord's claim keys. A separate Redis for web is the fix if
+  that is ever seen.
 - **Postgres listens on `172.30.0.1`**, the gateway of the external
   `qontinui-prod` docker network, so containers reach it at a fixed address
   without host networking. pg_hba admits that /24 with scram. The address
