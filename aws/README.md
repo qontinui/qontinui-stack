@@ -62,11 +62,41 @@ terraform plan
 
 Every variable defaults to production's value, so no tfvars file is needed.
 
+## Before the teardown apply (one time)
+
+Terraform destroys a resource that has left the config with the arguments in
+STATE, so the RDS instance would still be destroyed with deletion protection
+on (refused) and with a final snapshot (`skip_final_snapshot = false`), and its
+automated backups kept (`delete_automated_backups = false`). Delete it out of
+band first; the apply's refresh then drops it from state:
+
+```bash
+# A stopped instance may refuse modify-db-instance: start it first if so, and wait.
+aws rds start-db-instance --region us-east-1 --db-instance-identifier qontinui-staging   # only if needed
+aws rds wait db-instance-available --region us-east-1 --db-instance-identifier qontinui-staging
+aws rds modify-db-instance --region us-east-1 --db-instance-identifier qontinui-staging \
+  --no-deletion-protection --apply-immediately
+aws rds delete-db-instance --region us-east-1 --db-instance-identifier qontinui-staging \
+  --skip-final-snapshot --delete-automated-backups
+aws rds wait db-instance-deleted --region us-east-1 --db-instance-identifier qontinui-staging
+```
+
+The two buckets the apply destroys hold objects, and Terraform does not empty
+them (no `force_destroy`). The blob bucket has had versioning (now suspended),
+so its old versions and delete markers must go too:
+
+```bash
+python -c "import boto3; [boto3.resource('s3').Bucket(b).object_versions.delete() for b in ('qontinui-staging-blob-3eb4c9bd', 'qontinui-staging-session-output-cold-ad2c0776')]"
+```
+
+Then `terraform plan` (expect only destroys, plus the pager topic policy
+update) and `terraform apply`.
+
 ## Leftovers to remove once the teardown has been applied
 
 * `random` in `staging/providers.tf` and the lock file: kept only so the apply
-  can destroy the `random_password` resources still in state.
+  can destroy the `random_password` and `random_id` resources still in state.
 * The operator-pager relay's `PAGER_ALARM_MAP` and drill-child names name the
   removed composites; they were left as they were so the teardown apply does
-  not update the relay. `scripts/operator-pager-drill.sh` targets `routing`,
-  `alarms` and `rules` check those removed resources; only `relay` still applies.
+  not update the relay. Of `scripts/operator-pager-drill.sh`'s targets, only
+  `relay` still applies; `routing`, `alarms` and `rules` check removed resources.

@@ -1,5 +1,10 @@
 # Session-output cold-tier storage (coord-native sessions, Phase 8)
 
+> **Historical (2026-12-17).** The AWS bucket and the `session_output_cold`
+> module and output this document describes were removed by plan
+> `2026-12-17-tear-down-the-aws-production-stack`; production runs on Nilan.
+> The Terraform steps below no longer apply.
+
 This document describes the **cold tier** of the opt-in PTY-output retention
 model introduced in Phase 8 of the coord-native-sessions plan
 (`qontinui-dev-notes/plans/2026-05-23-coord-native-sessions-phase-7-10.md`).

@@ -109,7 +109,10 @@ fi
 TOPIC_ARN="arn:aws:sns:${REGION}:${ACCOUNT}:${PREFIX}-operator-pager"
 CLUSTER_ARN="arn:aws:ecs:${REGION}:${ACCOUNT}:cluster/${PREFIX}"
 COORD_SERVICE_ARN="arn:aws:ecs:${REGION}:${ACCOUNT}:service/${PREFIX}/coord"
-if [ "$DRY_RUN" = 0 ]; then
+# Only the routing and rules targets use the ECS ARNs. The relay and alarms
+# targets do not, and must keep working once the ECS cluster is gone (plan
+# 2026-12-17-tear-down-the-aws-production-stack).
+if [ "$DRY_RUN" = 0 ] && { [ "$TARGET" = routing ] || [ "$TARGET" = rules ] || [ "$TARGET" = all ]; }; then
   # Read the real ARNs rather than trusting the naming convention: a drill event
   # that does not match the rule's clusterArn/resources would read as a broken
   # rule. Read-only.

@@ -196,10 +196,10 @@ services:
       - 1gb
       # coord's claims are authoritative here, so an evicted key is a silently
       # lost claim: a full instance must refuse writes instead of evicting.
-      # Parity with AWS (module.redis parameter group, maxmemory-policy).
+      # (Was parity with the ElastiCache parameter group, removed 2026-12-17.)
       - --maxmemory-policy
       - noeviction
-      # Parity with AWS (module.redis parameter group): coord's
+      # As the removed ElastiCache parameter group set it: coord's
       # claims_expiry_watcher subscribes to __keyevent@0__:expired, which
       # needs expired-event notifications ("Ex").
       - --notify-keyspace-events
