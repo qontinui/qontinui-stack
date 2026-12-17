@@ -265,6 +265,8 @@ class PgBackRestReposTest(unittest.TestCase):
                             "sftp-host-key-check-type = accept-new")
         self.assert_refused({("pgbackrest.repo2", "sftp-host-key-check-type"): "none"},
                             "sftp-host-key-check-type = none")
+        self.assert_refused({("pgbackrest.repo2", "storage-verify-tls"): "n"},
+                            "storage-verify-tls = n")
 
     def test_06_bad_sections_are_refused(self):
         self.assert_refused({("pgbackrest.repo5", "type"): "posix"}, "[pgbackrest.repo5] is not a repository")

@@ -215,8 +215,9 @@ cluster, not a reload) and renders `/etc/pgbackrest/pgbackrest.conf` from one
   Every other key is a pgBackRest repository option without its `repoN-`
   prefix (`sftp-host` becomes `repoN-sftp-host`).
 - Every enabled repository is rendered with `repoN-cipher-type=aes-256-cbc`,
-  time retention (35 days), `bundle` and `block`. A section cannot override
-  those, and a secret (`s3-key`, `s3-key-secret`, ...) in a section is refused.
+  time retention (35 days unless the section sets `retention_full_days`),
+  `bundle` and `block`. A section cannot override those options directly (only
+  the number of days, through `retention_full_days`), and a secret (`s3-key`, `s3-key-secret`, ...) in a section is refused.
 - An SFTP repository must pin the host key: `sftp-host-key-check-type` is
   `strict` (the default, which reads `sftp-known-host`; a non-22 port is
   keyed `[host]:port` there) or `fingerprint`. pgBackRest 2.60 offers

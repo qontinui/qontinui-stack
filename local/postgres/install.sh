@@ -326,7 +326,8 @@ create_cluster() {
     --data-checksums --auth-local=peer --auth-host=scram-sha-256
 }
 
-# Runs BEFORE render_files, so a refusal leaves the host as it was.
+# Runs BEFORE render_files, so a refusal leaves pgBackRest's files as they were.
+# (install_config and create_cluster run earlier; both are idempotent.)
 pgbackrest_legacy() {
   case "$PGB_ENABLED" in true|yes|on|1) ;; *) return ;; esac
   local repos

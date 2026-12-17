@@ -280,7 +280,9 @@ if [ "$MODE" = check ]; then
       else bad "$svc: user $u shell '$shell_' groups '$groups_' (want /usr/sbin/nologin and exactly '$u docker')"; fi
     else bad "$svc: user $u missing"; fi
     # The command lines sudo lists for the user: exactly one, the deploy.sh rule.
-    cmds=$(sudo -l -U "$u" 2>/dev/null | awk '/may run the following commands/ {on=1; next} on && NF {sub(/^[ \t]+/, ""); print}')
+    # `|| cmds=`: a missing user makes sudo -l fail, and under pipefail that would end --check
+    # here, before the remaining rows print. The empty value then reports the row as bad.
+    cmds=$(sudo -l -U "$u" 2>/dev/null | awk '/may run the following commands/ {on=1; next} on && NF {sub(/^[ \t]+/, ""); print}') || cmds=
     if [ "$cmds" = "(root) NOPASSWD: $DEPLOY_SH ^$svc [0-9a-f]{40}\$" ]; then ok "$svc: sudo -l -U $u lists exactly one command, the deploy.sh $svc rule"
     else bad "$svc: sudo -l -U $u lists '$(printf '%s' "$cmds" | tr '\n' ';')', not exactly the deploy.sh $svc <40 hex> rule"; fi
     vf="$(dir_of "$svc")/.qontinui-runner-version"

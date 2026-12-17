@@ -176,7 +176,9 @@ if [ "$shared" = 1 ]; then
     exit 1
   fi
   rm -f "$dropin.bak"
-  systemctl reload ssh
+  # A socket-activated sshd (only ssh.socket active, which --check accepts) starts a fresh sshd
+  # per connection that reads the new drop-in itself; there is no service to reload.
+  if systemctl is-active --quiet ssh; then systemctl reload ssh; fi
   echo "setup-backup-target: $user can SFTP into $jail (repo at /repo) via the existing sshd"
   exec bash "$0" --check --shared-sshd --jail "$jail"
 fi

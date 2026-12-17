@@ -233,6 +233,11 @@ def pgbackrest_repos(cfg: Config, allow_placeholders: bool = False) -> list[Repo
         for key in REQUIRED_BY_TYPE.get(rtype, ()):
             if key not in keys:
                 raise ConfigError(f"[{section}] {key} is required for a {rtype} repository")
+        # TLS certificate checks for an object-store repository (s3, azure, gcs) stay on.
+        verify_tls = keys.get("storage-verify-tls", "y")
+        if verify_tls != "y":
+            raise ConfigError(f"[{section}] storage-verify-tls = {verify_tls}: only y (the store's "
+                              "TLS certificate is always verified)")
         if rtype == "sftp":
             check = keys.get("sftp-host-key-check-type", "strict")
             if check not in SFTP_CHECK_TYPES:
