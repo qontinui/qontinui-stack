@@ -3,7 +3,7 @@ variable "environment" { type = string }
 variable "enabled" {
   type        = bool
   default     = true
-  description = "Off-switch for the operator pager (root tfvar operator_pager_enabled). false removes the relay's subscription to the pager topic, so nothing published there reaches the relay or the operator; every publisher, alarm and rule stays in place, so turning it back on is one apply."
+  description = "Off-switch for the operator pager (root tfvar operator_pager_enabled). false removes the relay's subscription to the pager topic, so nothing published there reaches the relay or the operator; every publisher and alarm stays in place, so turning it back on is one apply."
 }
 
 variable "adapter" {
@@ -21,50 +21,9 @@ variable "email_topic_arn" {
   description = "The existing email topic (cost-control's qontinui-<env>-budget-alerts). The sns_forward adapter and the vendor fallback publish here, and the delivery-health alarms notify here: deliberately NOT the pager, so a broken pager is reported on a channel that does not depend on it. From module.cost_control.sns_topic_arn."
 }
 
-variable "coord_task_role_arn" {
+variable "coord_publisher_arn" {
   type        = string
-  description = "coord's ECS task role (qontinui-<env>-coord-task). Granted publish in the pager topic policy, and given sns:Publish + logs:FilterLogEvents by iam_coord.tf. From module.coord.task_role_arn."
-}
-
-variable "coord_deploy_role_name" {
-  type        = string
-  default     = "qontinui-coord-deploy"
-  description = "coord's GitHub-OIDC deploy role, managed out of band from qontinui-coord deploy/iam/ (deploy/BOOTSTRAP.md). Named in the pager topic policy so deploy-coord.yml's post-rollback step can publish a deploy_failed page (plan D12). The role's own sns:Publish statement lives in that repo, not here."
-}
-
-variable "coord_cluster_name" {
-  type        = string
-  description = "ECS cluster name (service ARNs for the deploy-failed rule). From module.coord.cluster_name."
-}
-
-variable "coord_cluster_arn" {
-  type        = string
-  description = "ECS cluster ARN (the task-exit rule's clusterArn match). From module.coord.cluster_arn."
-}
-
-variable "coord_service_name" {
-  type        = string
-  description = "coord's ECS service name. From module.coord.service_name."
-}
-
-variable "web_service_name" {
-  type        = string
-  description = "web's ECS service name. From module.web.service_name."
-}
-
-variable "alb_arn_suffix" {
-  type        = string
-  description = "ALB ARN suffix (AWS/ApplicationELB dimension). From module.tunnel.alb_arn_suffix."
-}
-
-variable "coord_tg_arn_suffix" {
-  type        = string
-  description = "coord target group ARN suffix (AWS/ApplicationELB dimension). From module.coord.target_group_arn_suffix."
-}
-
-variable "postgres_instance_identifier" {
-  type        = string
-  description = "coord's RDS instance identifier (AWS/RDS dimension, RDS event SourceIdentifier, and the data.aws_db_instance read for provisioned IOPS). From module.postgres.identifier."
+  description = "The IAM principal coord publishes pages as: IAM user qontinui-prod-coord, coord on Nilan (module.nilan_service_users.coord_user_arn). Named in the pager topic policy; the user's own sns:Publish grant is in that module."
 }
 
 variable "operator_pager_ssm_region" {

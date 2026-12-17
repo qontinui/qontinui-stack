@@ -720,59 +720,6 @@ def test_record_is_emf_shaped_with_fixed_metrics():
 _MODULE = _HERE.parent.parent / "modules" / "operator-pager"
 
 
-def _templates():
-    import re
-
-    text = (_MODULE / "events.tf").read_text(encoding="utf-8")
-    found = re.findall(r"input_template = <<-EOT\n(.*?)\n\s*EOT", text, re.S)
-    assert len(found) == 2, "deploy-failed and rds-storage templates"
-    return [re.sub(r"\$\{aws_cloudwatch_event_rule\.(\w+)\.name\}", r"qontinui-staging-pager-\1", t.strip()) for t in found]
-
-
-def _fill(template, values):
-    import re
-
-    # EventBridge inserts each unquoted <placeholder> as a JSON value.
-    return re.sub(r"<(\w+)>", lambda m: json.dumps(values.get(m.group(1))), template)
-
-
-def test_eventbridge_templates_render_pages_the_relay_accepts():
-    deploy, rds = _templates()
-    real = relay.parse_message(
-        _fill(
-            deploy,
-            {
-                "source": "aws.ecs",
-                "time": "2026-10-19T10:00:00Z",
-                "resources": ["arn:aws:ecs:us-east-1:047719635665:service/qontinui-staging/coord"],
-                "event_name": "SERVICE_DEPLOYMENT_FAILED",
-                "reason": 'ECS deployment circuit breaker: tasks failed to start. "quoted"',
-                "deployment_id": "ecs-svc/123",
-            },
-        ),
-        {},
-    )
-    assert isinstance(real, relay.Page), real
-    assert real.condition == "deploy_failed" and real.kind == "page" and not real.drill
-    assert "rollback" in real.remediation and real.agents == relay.AWS_AGENT_LINE
-
-    drill = relay.parse_message(
-        _fill(
-            rds,
-            {
-                "source": "qontinui.drill",
-                "time": "2026-10-19T10:00:00Z",
-                "event_id": "RDS-EVENT-0225",
-                "message": "DRILL d-9 rds-storage rule drill",
-                "source_identifier": "qontinui-staging",
-            },
-        ),
-        {},
-    )
-    assert isinstance(drill, relay.Page), drill
-    assert drill.condition == "storage_or_iops" and drill.kind == "drill" and drill.drill_id == "d-9"
-
-
 def _tf(name):
     return (_MODULE / name).read_text(encoding="utf-8")
 
@@ -798,19 +745,19 @@ def test_lambda_timeout_covers_the_worst_case_delivery():
     assert timeout >= 4 * per_call + relay.RETRY_DELAY_SECS + 10, timeout
 
 
-def test_every_pager_alarm_with_actions_is_a_composite_with_a_drill_child():
-    # A drilled metric alarm returns to OK with CloudWatch's own reason and
-    # sends a real-looking "Resolved" page; only composites with a drill child
-    # can be drilled state-neutrally (plan D16).
+def test_no_alarm_in_the_module_notifies_the_pager():
+    # The module's own alarms watch the relay and its DLQ, so they notify the
+    # EMAIL topic: a broken pager must be reported on a channel that does not
+    # depend on it. (The Phase 2 composites that did page, and the drill
+    # children they needed, went with the AWS stack on 2026-12-17.)
     import re
 
-    alarms = _tf("alarms.tf")
-    for m in re.finditer(r'resource "aws_cloudwatch_metric_alarm" "(\w+)" \{(.*?)\n\}', alarms, re.S):
-        assert "alarm_actions" not in m.group(2) and "ok_actions" not in m.group(2), m.group(1)
-    composites = re.findall(r'resource "aws_cloudwatch_composite_alarm" "(\w+)" \{(.*?)\n\}', alarms, re.S)
-    assert len(composites) == 3
-    for name, body in composites:
-        assert "_drill.alarm_name" in body, name
+    for tf in _MODULE.glob("*.tf"):
+        text = tf.read_text(encoding="utf-8")
+        for m in re.finditer(r'resource "aws_cloudwatch_(?:metric|composite)_alarm" "(\w+)" \{(.*?)\n\}', text, re.S):
+            body = m.group(2)
+            assert "aws_sns_topic.pager" not in body, m.group(1)
+            assert "alarm_actions       = [var.email_topic_arn]" in body, m.group(1)
 
 
 def test_every_condition_named_in_terraform_is_one_of_the_five():

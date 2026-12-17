@@ -3,8 +3,10 @@
 The canonical-database stack for qontinui. One Postgres + one Redis + one S3 object store,
 shared by every machine that's developing against this project.
 
-This stack is the dev/self-host equivalent of the production deployment defined
-in `aws/` (qontinui.io): same schemas, same wire protocols, same alembic chain.
+This stack is the dev/self-host equivalent of the production deployment in
+`local/prod/` (qontinui.io, on the host Nilan): same schemas, same wire
+protocols, same alembic chain. `aws/` keeps only what production still uses in
+AWS (Cognito, the operator pager, the budget, two IAM users).
 
 ## What's in here
 
@@ -629,8 +631,8 @@ path, AWS S3 lane is purely additive for host-machine builds.
 
 ## Promotion path
 
-The same shape runs on AWS for production (see `aws/`; its staging names are
-production). qontinui.cloud has not launched (its site is a waitlist page), and
+The same shape runs for production on the host Nilan (see `local/prod/`; its
+staging names are production). qontinui.cloud has not launched (its site is a waitlist page), and
 no code in this repository targets Neon, R2 or Cloudflare Workers. Profile
 switching in the runner is the only thing that changes between environments.
 
