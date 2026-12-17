@@ -144,7 +144,7 @@ services:
     environment:
       REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD in /data/prod/secrets/compose.env}
 
-  # Single node with JetStream, as ECS runs it (aws/modules/nats: `nats-server -m
+  # Single node with JetStream, as ECS ran it (the removed aws/modules/nats: `nats-server -m
   # 8222 -js -sd /data --user qontinui_client --pass $NATS_PASSWORD`), but with
   # the password in a config file written by the shell's printf builtin, as a
   # quoted string (so the config parser never reads a hex password as a number),

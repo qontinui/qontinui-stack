@@ -36,8 +36,9 @@
 # exit 0 there reports a deploy as migrated when it is not.
 #
 # This script is the image ENTRYPOINT for BOTH the local compose
-# `migrator` one-shot and the ECS migrator task (aws/modules/migrator),
-# so its log lines land in `docker compose logs` and in CloudWatch.
+# `migrator` one-shot (local stack and production on Nilan); until
+# 2026-12-17 also of the ECS migrator task, so its log lines land in
+# `docker compose logs`.
 #
 # Regression test: scripts/tests/test_migrator_entrypoint.py, run by
 # CI's `python -m pytest scripts/tests/ -q` job.

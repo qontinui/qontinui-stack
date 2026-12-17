@@ -752,12 +752,18 @@ def test_no_alarm_in_the_module_notifies_the_pager():
     # children they needed, went with the AWS stack on 2026-12-17.)
     import re
 
+    seen = []
     for tf in _MODULE.glob("*.tf"):
         text = tf.read_text(encoding="utf-8")
         for m in re.finditer(r'resource "aws_cloudwatch_(?:metric|composite)_alarm" "(\w+)" \{(.*?)\n\}', text, re.S):
             body = m.group(2)
+            seen.append(m.group(1))
             assert "aws_sns_topic.pager" not in body, m.group(1)
-            assert "alarm_actions       = [var.email_topic_arn]" in body, m.group(1)
+            assert re.search(r"alarm_actions\s*=\s*\[var\.email_topic_arn\]", body), m.group(1)
+            assert re.search(r"ok_actions\s*=\s*\[var\.email_topic_arn\]", body), m.group(1)
+    # relay_errors, dlq_depth, relay_dropped, relay_fallback: a reader that
+    # matched nothing must not pass.
+    assert len(seen) >= 4, seen
 
 
 def test_every_condition_named_in_terraform_is_one_of_the_five():

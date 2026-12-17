@@ -15,9 +15,9 @@ stderr-suppression fix as ``alembic_at_head.sh`` in the same commit (9763836,
 PR #76) and shipped with no coverage at all, because it hardcoded ``cd /app``
 and so could not be driven outside the container — the ``ALEMBIC_STATUS_APP_DIR``
 override that made its sibling testable was not extended to it. It is the
-ENTRYPOINT of both the compose ``migrator`` one-shot and the ECS migrator task
-(``aws/modules/migrator/main.tf``), so its log lines are what an operator reads
-in CloudWatch when a production migration goes wrong.
+ENTRYPOINT of the compose ``migrator`` one-shot, which production on Nilan
+runs too (the ECS migrator task went on 2026-12-17), so its log lines are what
+an operator reads when a production migration goes wrong.
 
 Two properties are load-bearing here and are asserted throughout:
 

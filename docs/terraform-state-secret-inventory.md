@@ -1,5 +1,10 @@
 # What is in terraform state, and why it cannot leave
 
+> **Historical (2026-12-17).** Plan `2026-12-17-tear-down-the-aws-production-stack`
+> removed the modules this inventory lists (postgres, redis, coord, web,
+> tunnel and the root `random_password` resources). Once that teardown is
+> applied, none of these secrets is in state any more.
+
 **Status: current as of 2026-08-24.** Produced as P1 of plan
 `2026-08-15-terraform-plan-infra-observer-phase-3b`, which needed a decision on
 whether the full-`terraform plan` drift observer could safely run in CI. The
