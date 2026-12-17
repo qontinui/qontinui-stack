@@ -204,18 +204,26 @@ procs_of_uid() { ps -e -o pid=,ruid=,euid= | awk -v u="$1" '$2 == u || $3 == u {
 # in_subid_range <id>: /etc/subuid or /etc/subgid maps a range holding <id>
 # (a rootless container's processes run as such ids).
 in_subid_range() {
-  # awk reads the files itself: a missing one must not decide the answer
-  # (under pipefail a failing `cat` would).
-  awk -F: -v i="$1" 'NF == 3 && i >= $2 && i < $2 + $3 {f = 1} END {exit !f}' /etc/subuid /etc/subgid 2>/dev/null
+  # Only the files that exist: a missing one must not decide the answer
+  # (Debian's mawk exits 2 on a missing file even after a match, and a failing
+  # `cat` would under pipefail).
+  local f; local -a files=()
+  for f in /etc/subuid /etc/subgid; do [ -r "$f" ] && files+=("$f"); done
+  [ "${#files[@]}" -gt 0 ] || return 1
+  awk -F: -v i="$1" 'NF == 3 && i >= $2 && i < $2 + $3 {f = 1} END {exit !f}' "${files[@]}"
 }
 
-# uid_free <id>: no account, no group, no process and no subordinate range
-# holds <id>. Prints what does.
+# uid_free <id> [account]: no account, no group, no process and no
+# subordinate range holds <id>. Prints what does. The named account (the one
+# being moved) and its own group do not count, nor -- when that account
+# already holds the uid -- its processes.
 uid_free() {
-  local e
-  if e=$(getent passwd "$1"); then echo "uid $1 is ${e%%:*}'s"; return 1; fi
-  if e=$(getent group "$1"); then echo "gid $1 is group ${e%%:*}'s"; return 1; fi
-  if [ -n "$(procs_of_uid "$1")" ]; then echo "processes run as uid $1: $(procs_of_uid "$1" | tr '\n' ' ')"; return 1; fi
+  local e own=0
+  if e=$(getent passwd "$1"); then
+    if [ -n "${2:-}" ] && [ "${e%%:*}" = "$2" ]; then own=1; else echo "uid $1 is ${e%%:*}'s"; return 1; fi
+  fi
+  if e=$(getent group "$1") && { [ -z "${2:-}" ] || [ "${e%%:*}" != "$2" ]; }; then echo "gid $1 is group ${e%%:*}'s"; return 1; fi
+  if [ "$own" = 0 ] && [ -n "$(procs_of_uid "$1")" ]; then echo "processes run as uid $1: $(procs_of_uid "$1" | tr '\n' ' ')"; return 1; fi
   if in_subid_range "$1"; then echo "uid $1 is inside an /etc/subuid or /etc/subgid range"; return 1; fi
 }
 
@@ -283,7 +291,7 @@ ensure_user() {
   u=$(user_of "$svc"); h="$HOMES/$svc"; d=$(dir_of "$svc"); want=$(uid_of "$svc")
   if id "$u" >/dev/null 2>&1 && { [ "$(id -u "$u")" != "$want" ] || [ "$(id -g "$u")" != "$want" ]; }; then
     say "$svc: moving $u from uid $(id -u "$u") gid $(id -g "$u") to $want (a fixed uid; see uid_of)"
-    why=$(uid_free "$want") || fail "$svc: cannot move $u to uid $want: $why (nothing changed)"
+    why=$(uid_free "$want" "$u") || fail "$svc: cannot move $u to uid $want: $why (nothing changed)"
     # stop_unit, not stop_runner: other processes at the OLD uid are the very
     # collision this move ends, and they are left alone.
     why=$(stop_unit "$svc") || fail "$svc: $why"
@@ -451,12 +459,17 @@ if [ "$MODE" = uninstall ]; then
   for svc in "${SERVICES[@]}"; do
     if busy "$svc"; then echo "refusing: $(unit_of "$svc") is running a job; re-run when it is idle" >&2; exit 1; fi
   done
+  urc=0
   for svc in "${SERVICES[@]}"; do
+    # stop_unit before disable: it reads the cgroup and refuses while a job or
+    # a root deploy.sh is in it (one may start after the busy() above).
+    if ! why=$(stop_unit "$svc"); then echo "refusing to remove $svc: $why" >&2; urc=1; continue; fi
     systemctl disable --now "$(unit_of "$svc")" >/dev/null 2>&1 || true
     deregister "$svc"
     u=$(user_of "$svc")
     if id "$u" >/dev/null 2>&1; then
-      why=$(stop_runner "$svc") || echo "WARNING: $why" >&2
+      fp=$(foreign_procs "$svc" "")
+      [ -z "$fp" ] || echo "NOTE: processes at $u's uid outside its unit are left alone (a shared uid?): $(echo "$fp" | tr '\n' ';')" >&2
       userdel -f "$u" 2>/dev/null || true
       if getent group "$u" >/dev/null; then groupdel "$u" 2>/dev/null || true; fi
     fi
@@ -469,8 +482,8 @@ if [ "$MODE" = uninstall ]; then
     rm -rf "$CACHE"
   fi
   systemctl daemon-reload
-  say "uninstalled ${SERVICES[*]}"
-  exit 0
+  if [ "$urc" = 0 ]; then say "uninstalled ${SERVICES[*]}"; else echo "NOT COMPLETE: re-run --uninstall when idle" >&2; fi
+  exit "$urc"
 fi
 
 # ---- 0. Preconditions: refuse before any change -----------------------------

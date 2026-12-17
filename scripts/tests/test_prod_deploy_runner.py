@@ -365,10 +365,25 @@ class RunnerUser(unittest.TestCase):
         self.assertLess(stop.index("cg_holds_work"), stop.index("cgroup.kill"))
         self.assertIn('stat -c %u "/proc/$pid"', installer_functions("cg_holds_work"))
 
+    @unittest.skipIf(os.name == "nt" or BASH is None, "awk: Linux")
     def test_subid_lookup_survives_a_missing_file(self) -> None:
-        body = installer_functions("in_subid_range")
-        self.assertNotIn("cat ", body)
-        self.assertIn("/etc/subuid /etc/subgid 2>/dev/null", body)
+        # Debian's awk (mawk) exits 2 on a missing file even after a match.
+        d = Path(tempfile.mkdtemp())
+        try:
+            (d / "subuid").write_text("x:69000:2000\n")
+            body = installer_functions("in_subid_range").replace("/etc/subuid", str(d / "subuid")) \
+                .replace("/etc/subgid", str(d / "missing"))
+            script = "set -euo pipefail\n" + body + '\nif in_subid_range "$1"; then echo IN; else echo OUT; fi\n'
+            for uid, want in (("69801", "IN"), ("71000", "OUT")):
+                r = bash(["-c", script, "_", uid])
+                self.assertEqual((r.returncode, r.stdout.strip()), (0, want), r.stderr)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_uninstall_refuses_rather_than_removing_under_a_job(self) -> None:
+        self.assertIn('if ! why=$(stop_unit "$svc"); then echo "refusing to remove $svc: $why" >&2; urc=1; continue; fi',
+                      self.TEXT)
+        self.assertIn('exit "$urc"', self.TEXT)
 
     @unittest.skipIf(os.name == "nt" or BASH is None, "ps and cgroupfs: Linux")
     def test_helpers_run(self) -> None:
