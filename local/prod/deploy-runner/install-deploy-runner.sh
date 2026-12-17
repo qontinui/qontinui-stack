@@ -259,6 +259,11 @@ stop_unit() {
     echo "$unit is running a job or a root deploy.sh ($work); re-run when it is idle"; return 1
   fi
   systemctl stop "$unit" 2>/dev/null || true
+  # Again after the stop: a job admitted just before it is cancelled by it, and
+  # its root deploy.sh then rolls back in this cgroup. Refuse, never kill that.
+  if [ -n "$cg" ] && work=$(cg_holds_work "$cg") && [ -n "$work" ]; then
+    echo "$unit: a job or a root deploy.sh ($work) started as it stopped; re-run when it is idle"; return 1
+  fi
   if [ -n "$cg" ] && [ -e "/sys/fs/cgroup$cg/cgroup.kill" ]; then echo 1 > "/sys/fs/cgroup$cg/cgroup.kill" 2>/dev/null || true; fi
   for _ in $(seq 1 20); do
     { [ -z "$cg" ] || cg_empty "$cg"; } && break
@@ -292,6 +297,11 @@ ensure_user() {
   if id "$u" >/dev/null 2>&1 && { [ "$(id -u "$u")" != "$want" ] || [ "$(id -g "$u")" != "$want" ]; }; then
     say "$svc: moving $u from uid $(id -u "$u") gid $(id -g "$u") to $want (a fixed uid; see uid_of)"
     why=$(uid_free "$want" "$u") || fail "$svc: cannot move $u to uid $want: $why (nothing changed)"
+    # uid_free skips the processes of an account that already holds the uid:
+    # those outside its unit would survive userdel and block the re-create.
+    if [ "$(id -u "$u")" = "$want" ] && [ -n "$(foreign_procs "$svc")" ]; then
+      fail "$svc: $u runs processes outside its unit: $(foreign_procs "$svc" | tr '\n' ';') (nothing changed)"
+    fi
     # stop_unit, not stop_runner: other processes at the OLD uid are the very
     # collision this move ends, and they are left alone.
     why=$(stop_unit "$svc") || fail "$svc: $why"
@@ -468,7 +478,7 @@ if [ "$MODE" = uninstall ]; then
     deregister "$svc"
     u=$(user_of "$svc")
     if id "$u" >/dev/null 2>&1; then
-      fp=$(foreign_procs "$svc" "")
+      fp=$(foreign_procs "$svc")
       [ -z "$fp" ] || echo "NOTE: processes at $u's uid outside its unit are left alone (a shared uid?): $(echo "$fp" | tr '\n' ';')" >&2
       userdel -f "$u" 2>/dev/null || true
       if getent group "$u" >/dev/null; then groupdel "$u" 2>/dev/null || true; fi
@@ -476,7 +486,9 @@ if [ "$MODE" = uninstall ]; then
     rm -rf --one-file-system "$(dir_of "$svc")" "${HOMES:?}/$svc"
     rm -f "$(hook_of "$svc")"
   done
-  if [ -z "$ONLY" ]; then
+  # The shared pieces only when every service went: a refused one is still
+  # running under the sudoers rule, the unit file and its ExecStartPre copy.
+  if [ -z "$ONLY" ] && [ "$urc" = 0 ]; then
     rm -f "$SUDOERS" "$UNIT_FILE" "$LIB/install-deploy-runner.sh"
     rmdir "$LIB" "$ROOT" "$HOMES" 2>/dev/null || true
     rm -rf "$CACHE"

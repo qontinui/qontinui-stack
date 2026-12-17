@@ -384,6 +384,15 @@ class RunnerUser(unittest.TestCase):
         self.assertIn('if ! why=$(stop_unit "$svc"); then echo "refusing to remove $svc: $why" >&2; urc=1; continue; fi',
                       self.TEXT)
         self.assertIn('exit "$urc"', self.TEXT)
+        self.assertIn('if [ -z "$ONLY" ] && [ "$urc" = 0 ]; then', self.TEXT,
+                      "a refused service keeps the sudoers rule and unit it runs under")
+
+    def test_work_is_rechecked_after_the_stop_and_before_the_kill(self) -> None:
+        stop = installer_functions("stop_unit")
+        first = stop.index("cg_holds_work")
+        second = stop.index("cg_holds_work", first + 1)
+        self.assertLess(stop.index('systemctl stop "$unit"'), second)
+        self.assertLess(second, stop.index("cgroup.kill"))
 
     @unittest.skipIf(os.name == "nt" or BASH is None, "ps and cgroupfs: Linux")
     def test_helpers_run(self) -> None:
