@@ -1,4 +1,4 @@
-"""The claims Redis refuses eviction, in both places this repository defines it.
+"""The canonical local stack's claims Redis refuses eviction.
 
 Plan 2026-12-07-small-defects-found-by-the-in-house-services-triage, Phase 1.
 coord's claims are authoritative in Redis. Under an evicting
@@ -7,25 +7,22 @@ live claim, and two sessions can then hold the same thing. Under
 ``noeviction`` a full instance refuses the write instead, with an OOM error
 coord surfaces. Claims carry TTLs, so live claims bound the memory they use.
 
-Two definitions must say ``noeviction``:
+``docker-compose.yml`` must say ``noeviction``: the item after
+``--maxmemory-policy`` in the ``command:`` of the service named ``redis`` (the
+canonical local stack). The service is found by name, whatever its image, so an
+engine swap keeps this check meaningful. (The ElastiCache parameter group this
+test also read went with the AWS stack: plan
+2026-12-17-tear-down-the-aws-production-stack.)
 
-* ``aws/modules/redis/main.tf``: the ``maxmemory-policy`` parameter of the
-  ElastiCache parameter group (production; its ``staging`` names are
-  production);
-* ``docker-compose.yml``: the item after ``--maxmemory-policy`` in the
-  ``command:`` of the service named ``redis`` (the canonical local stack). The
-  service is found by name, whatever its image, so an engine swap keeps this
-  check meaningful.
-
-Each reader fails loudly (an exception, so a red test) when it cannot find
-what it names, rather than passing on nothing: a missing service, a
-``command:`` that is not a block sequence, a missing or repeated flag, or a
-parameter block without a plain string ``value``. ``ReadersReadWhatTheyName``
-runs both readers on inline text that still says ``allkeys-lru``, so a reader
-that returned a constant could not keep the two policy tests green.
+The reader fails loudly (an exception, so a red test) when it cannot find what
+it names, rather than passing on nothing: a missing service, a ``command:``
+that is not a block sequence, or a missing or repeated flag.
+``ReadersReadWhatTheyName`` runs the reader on inline text that still says
+``allkeys-lru``, so a reader that returned a constant could not keep the policy
+test green.
 
 Standard library only (the ``python script unit tests`` job installs pytest and
-boto3, not PyYAML or an HCL parser), so both files are read as text.
+boto3, not PyYAML), so the file is read as text.
 """
 
 from __future__ import annotations
@@ -35,33 +32,9 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-REDIS_MODULE = REPO / "aws" / "modules" / "redis" / "main.tf"
 COMPOSE = REPO / "docker-compose.yml"
 
 REQUIRED_POLICY = "noeviction"
-
-_PARAMETER_BLOCK = re.compile(r"\bparameter\s*\{(?P<body>[^{}]*)\}")
-
-
-def _hcl_string_attr(body: str, key: str) -> str | None:
-    """The value of ``key = "<value>"`` on a line of its own in ``body``, or None."""
-    m = re.search(rf'^\s*{re.escape(key)}\s*=\s*"(?P<value>[^"]*)"\s*$', body, re.M)
-    return m.group("value") if m else None
-
-
-def terraform_parameter_values(text: str, name: str) -> list[str]:
-    """Every ``value`` of a ``parameter { name = "<name>" ... }`` block in ``text``."""
-    values: list[str] = []
-    for block in _PARAMETER_BLOCK.finditer(text):
-        body = block.group("body")
-        if _hcl_string_attr(body, "name") != name:
-            continue
-        value = _hcl_string_attr(body, "value")
-        if value is None:
-            raise ValueError(f"parameter {name!r} has no plain string value: {body.strip()!r}")
-        values.append(value)
-    return values
-
 
 def _indent(line: str) -> int:
     return len(line) - len(line.lstrip(" "))
@@ -160,15 +133,6 @@ def local_redis_policy(compose_text: str) -> str:
 
 
 class ClaimsRedisRefusesEviction(unittest.TestCase):
-    def test_elasticache_parameter_group_says_noeviction(self) -> None:
-        values = terraform_parameter_values(REDIS_MODULE.read_text(encoding="utf-8"), "maxmemory-policy")
-        self.assertEqual(
-            values,
-            [REQUIRED_POLICY],
-            f"{REDIS_MODULE.relative_to(REPO).as_posix()}: the maxmemory-policy parameter must be"
-            f" exactly one block with value {REQUIRED_POLICY!r}",
-        )
-
     def test_local_stack_redis_says_noeviction(self) -> None:
         self.assertEqual(
             local_redis_policy(COMPOSE.read_text(encoding="utf-8")),
@@ -179,21 +143,6 @@ class ClaimsRedisRefusesEviction(unittest.TestCase):
 
 class ReadersReadWhatTheyName(unittest.TestCase):
     """Each reader reports an evicting policy when the text says one."""
-
-    TERRAFORM = (
-        'resource "aws_elasticache_parameter_group" "main" {\n'
-        '  name   = "x"\n'
-        "  # a comment\n"
-        "  parameter {\n"
-        '    name  = "maxmemory-policy"\n'
-        '    value = "allkeys-lru"\n'
-        "  }\n"
-        "  parameter {\n"
-        '    name  = "notify-keyspace-events"\n'
-        '    value = "Ex"\n'
-        "  }\n"
-        "}\n"
-    )
 
     COMPOSE_TEXT = (
         "services:\n"
@@ -217,15 +166,6 @@ class ReadersReadWhatTheyName(unittest.TestCase):
         "      - --maxmemory-policy\n"
         "      - noeviction\n"
     )
-
-    def test_terraform_reader_reports_the_named_parameter_only(self) -> None:
-        self.assertEqual(terraform_parameter_values(self.TERRAFORM, "maxmemory-policy"), ["allkeys-lru"])
-        self.assertEqual(terraform_parameter_values(self.TERRAFORM, "notify-keyspace-events"), ["Ex"])
-
-    def test_terraform_reader_refuses_a_value_it_cannot_read(self) -> None:
-        text = 'parameter {\n  name  = "maxmemory-policy"\n  value = var.policy\n}\n'
-        with self.assertRaises(ValueError):
-            terraform_parameter_values(text, "maxmemory-policy")
 
     def test_compose_reader_reads_the_redis_service_under_services_only(self) -> None:
         self.assertEqual(local_redis_policy(self.COMPOSE_TEXT), "allkeys-lru")

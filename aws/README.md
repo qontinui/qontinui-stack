@@ -1,43 +1,43 @@
-# qontinui-stack on AWS (production)
+# qontinui-stack on AWS (what production still keeps there)
 
-Production environment deployed on managed AWS services. The `staging/`
-directory name and internal `environment = "staging"` resource prefix are
-historical artifacts -- changing the environment label would destroy and
-recreate data resources, so the names are preserved.
+Production runs on the local host Nilan since 2026-12-17: coord, web, Postgres,
+Redis, NATS and the object store, behind a Cloudflare tunnel (`local/prod/`).
+The AWS stack that served it before (ECS Fargate coord / web / NATS, the ALB,
+RDS, ElastiCache, EFS, the S3 buckets, the VPC) was removed from this
+configuration by plan `2026-12-17-tear-down-the-aws-production-stack`.
 
-| Service          | Local (compose) | AWS (production)                 |
-|------------------|-----------------|----------------------------------|
-| Postgres 16      | container       | RDS db.t4g.medium                |
-| Redis 7          | container       | ElastiCache cache.t4g.micro      |
-| S3 object store  | container       | S3 bucket                        |
-| qontinui-coord   | container       | ECS Fargate (2 tasks, 0.25 vCPU) |
-| Cloudflare Tunnel| host daemon     | ALB → ACM cert → Route53 record  |
+The `staging/` directory name and `environment = "staging"` are production's
+names; the kept resources are named after them.
 
-The runner switches environments via the profile file
-(`~/.qontinui/profiles.json`). No code changes;
-just a different `DATABASE_URL` / `REDIS_URL` / `coord_url`.
+## What this configuration still manages
 
-## Cost estimate (us-east-1, monthly, on)
+| Module | What | Used by |
+|--------|------|---------|
+| `cross_idp_linking` | Cognito PreSignUp auto-link Lambda, its role, the invoke permission | the Cognito user pool's PreSignUp trigger |
+| `cost_control` | monthly AWS budget, the `qontinui-<env>-budget-alerts` email topic | the budget; the pager relay's email leg; the relay/DLQ alarms |
+| `operator_pager` | the `qontinui-<env>-operator-pager` topic and policy, the relay Lambda, its DLQ, and the alarms on the relay and DLQ | coord on Nilan pages the operator through it |
+| `nilan_service_users` | IAM users `qontinui-prod-coord` and `qontinui-prod-web` and their inline policies | coord on Nilan (pager publish, Cognito describes); web on Nilan (Cognito admin, SES send) |
 
-| Item                           | Approx. |
-|--------------------------------|---------|
-| RDS db.t4g.medium (single AZ)  | ~$49    |
-| ElastiCache cache.t4g.micro    | ~$12    |
-| S3 (10 GB + minimal traffic)   | ~$1     |
-| ECS Fargate (0.25 vCPU, 24/7)  | ~$9     |
-| ALB                            | ~$16    |
-| CloudWatch logs                | ~$2     |
-| **Total when running**         | **~$89/mo** |
+Plus two `aws_ssm_parameter` reads in eu-central-1 (the budget alert address
+and the signup allowlist; see `staging/main.tf`).
 
-When stopped (RDS + ElastiCache stopped, ECS scaled to 0): ~$3/mo for
-storage + ALB. The on/off ritual lives in `scripts/stop.sh` and
-`start.sh`.
+The IAM users' access keys are not managed here (they would land in state):
+`local/prod/scripts/iam-keys.sh` makes them.
+
+## What stays in AWS outside Terraform
+
+The Cognito user pool `us-east-1_rgTB9dbZ1` with its `auth.qontinui.io` domain
+and certificate, the OIDC wrapper Lambdas, the SES identity
+`staging.qontinui.io`, the Route 53 zone `staging.qontinui.io` (SES DKIM / DMARC
+/ MX), and the state bucket `qontinui-tfstate` with its lock table.
 
 ## Layout
 
 ```
 aws/
 ├─ README.md                         (this file)
+├─ lambdas/                          (PreSignUp auto-link, operator-pager relay)
+├─ scripts/bootstrap-tf-backend.sh   (one-time state bucket + lock table)
 ├─ staging/                          (production — name is historical)
 │  ├─ main.tf                        (composition root — wires modules)
 │  ├─ variables.tf
@@ -46,117 +46,27 @@ aws/
 │  ├─ backend.tf                     (S3 + DynamoDB state lock)
 │  └─ terraform.tfvars.example
 └─ modules/
-   ├─ network/                       (VPC, subnets, SGs)
-   ├─ postgres/                      (RDS + parameter group + secrets)
-   ├─ redis/                         (ElastiCache replication group)
-   ├─ replication-tunnel-wireguard/  (WireGuard EC2 tunnel for the off-AWS
-   │                                  logical replica; disabled by default)
-   ├─ blob/                          (S3 bucket + IAM policy)
-   ├─ coord/                         (ECS Fargate service for qontinui-coord)
-   ├─ replication-tunnel/            (Tailscale subnet router for the off-AWS
-   │                                  logical replica; disabled by default)
-   └─ tunnel/                        (ALB + ACM + Route53 — ingress)
+   ├─ cross-idp-linking/
+   ├─ cost-control/
+   ├─ operator-pager/
+   └─ nilan-service-users/
 ```
 
-`staging/` IS production. Modules are reusable across environments.
-
-## Prerequisites
-
-* Terraform 1.7+ installed.
-* AWS CLI configured (`aws configure`) with credentials that can create
-  VPC/RDS/ElastiCache/ECS/S3/IAM/ACM/Route53 resources.
-* A Route53 hosted zone for the domain you'll attach (e.g. `qontinui.io`).
-* The `qontinui-canonical-coord` Docker image pushed to ECR (see
-  "Coord deploys" below). The terraform module expects an `image_uri`
-  variable. Real deploys SHA-pin the task definition revision via
-  `scripts/push-coord-image.sh`; terraform's default is used only for
-  the initial bring-up.
-
-## First apply
+## Running it
 
 ```bash
 cd qontinui-stack/aws/staging
-cp terraform.tfvars.example terraform.tfvars
-# edit terraform.tfvars — domain name, hosted zone id
-bash ../scripts/push-coord-image.sh   # first push, registers + deploys
 terraform init
 terraform plan
-terraform apply
 ```
 
-Output includes the `database_url`, `redis_url`, and `coord_url`.
-Stash them into a profile in `~/.qontinui/profiles.json`,
-then `qontinui_profile use <profile>` to switch.
+Every variable defaults to production's value, so no tfvars file is needed.
 
-## Coord deploys (ongoing)
+## Leftovers to remove once the teardown has been applied
 
-For routine coord changes, do NOT re-run `terraform apply`. The push
-script registers a new task definition revision pinned to the commit
-SHA and updates the ECS service directly:
-
-```bash
-# From a checkout of qontinui-coord on the commit you want to ship:
-cd qontinui-coord
-git status   # must be clean — the script fails on dirty trees
-cd ../qontinui-stack
-AWS_REGION=us-east-1 ENVIRONMENT=staging \
-    bash aws/scripts/push-coord-image.sh
-```
-
-The script:
-
-1. Computes the short commit SHA from the qontinui-coord checkout.
-2. Builds linux/amd64 + pushes both `:<sha>` and `:staging` to ECR.
-3. Registers a new task definition revision pinned at `:<sha>`.
-4. Updates the ECS service + waits for rollout completion.
-
-Why SHA-pin instead of letting ECS chase `:staging`? Two reasons:
-rollback (`aws ecs update-service --task-definition <family>:<old-rev>`
-is one command if you know the SHA), and audit (every task definition
-revision records the exact image it ran). The `:staging` alias is kept
-moving so first-time `terraform apply` works without a separate push.
-
-To dry-run (push image + register revision, skip the service update):
-`SKIP_DEPLOY=1 bash aws/scripts/push-coord-image.sh`.
-
-## On/off ritual (cost control)
-
-```bash
-# Stop everything billable. RDS + ElastiCache go to "stopped";
-# ECS service scales to 0. Storage stays (cheap).
-bash scripts/stop.sh
-
-# Start everything back up.
-bash scripts/start.sh
-```
-
-Note: RDS supports stopping for up to 7 days, then auto-restarts. For
-longer pauses, snapshot + destroy the instance and recreate from
-snapshot when needed.
-
-## Why not Aurora / managed-anything-fancier
-
-* **Aurora Serverless v2** scales to 0.5 ACU minimum (~$45/mo idle),
-  comparable to db.t4g.medium but with less predictable cost under spikes.
-* **Neon**: not used.
-* **RDS db.t4g.medium** is cheap, fully-managed Postgres (upsized from micro
-  2026-06-09 after chronic 1GiB OOM). Single-AZ currently; flip to Multi-AZ
-  when HA is needed (note: Multi-AZ is for availability, not the OOM fix).
-
-This directory is qontinui.io's production. Self-hosters can deploy the same
-modules to their own AWS account. Where qontinui.cloud will run is not decided
-here.
-
-Production web Redis is an Upstash `rediss://` DSN in secret
-`qontinui/<env>/web/redis_url` (`aws/modules/web/main.tf`), not the
-ElastiCache instance above.
-
-## What this configuration intentionally omits
-
-* Multi-AZ. Single AZ currently; flip the variable when HA is needed.
-* Backups beyond RDS's 7-day retention.
-* WAF rules.
-* Bastion host (use SSM Session Manager when you need shell into a task).
-* Custom DB roles + RLS.
-
-Each omission is a follow-up plan, not a scope creep against this skeleton.
+* `random` in `staging/providers.tf` and the lock file: kept only so the apply
+  can destroy the `random_password` resources still in state.
+* The operator-pager relay's `PAGER_ALARM_MAP` and drill-child names name the
+  removed composites; they were left as they were so the teardown apply does
+  not update the relay. `scripts/operator-pager-drill.sh` targets `routing`,
+  `alarms` and `rules` check those removed resources; only `relay` still applies.

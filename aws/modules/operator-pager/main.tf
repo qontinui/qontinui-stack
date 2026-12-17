@@ -2,20 +2,22 @@
 # Lambda that is its only subscriber and the only holder of a vendor credential.
 #
 # Plan: qontinui-dev-notes plans/2026-10-14-coord-pages-the-operator-for-five-
-# conditions-and-names-the-agent-fixing-each.md, Phases 1 (this file) and 2
-# (alarms.tf, events.tf, iam_coord.tf).
+# conditions-and-names-the-agent-fixing-each.md, Phase 1 (this file).
 #
-#   CloudWatch composites ─┐
-#   EventBridge rules ─────┤                           ┌─ adapter (sns_forward
-#   coord task role ───────┼─→ qontinui-<env>-operator ─→ relay ─┤  today; vendor in
-#   coord deploy role ─────┘        -pager                        │  Phase 6)
-#                                                                 └─ fallback: email topic
+#                                                   ┌─ adapter (sns_forward
+#   coord on Nilan ──→ qontinui-<env>-operator ─→ relay ─┤  today; vendor in
+#   (IAM user               -pager                  │  Phase 6)
+#    qontinui-prod-coord)                           └─ fallback: email topic
+#
+# The CloudWatch composites, EventBridge rules and coord task-role grant that
+# watched ECS, the ALB and RDS (Phase 2: alarms.tf, events.tf, iam_coord.tf)
+# went with that stack: plan 2026-12-17-tear-down-the-aws-production-stack.
 #
 # Why a SEPARATE topic rather than the email topic (plan D2): the email topic
 # delivered 1,279 notifications in 30 days, so a real page cannot be told apart
 # there. The pager admits at most five conditions (plan D7) and that cap is
-# enforced twice — by the publishers (coord's closed enum; the alarm/rule names
-# the topic policy admits) and by the relay, which drops anything else.
+# enforced twice — by the publishers (coord's closed enum; the alarm names the
+# topic policy admits) and by the relay, which drops anything else.
 #
 # Unencrypted on purpose: pages carry no secrets, and a KMS key would need key
 # grants for CloudWatch and EventBridge. The vendor key never transits this
@@ -47,14 +49,19 @@ locals {
   region  = data.aws_region.current.name
   part    = data.aws_partition.current.partition
 
-  # Every pager alarm and rule is named `<prefix>-pager-*`; the topic policy
-  # admits exactly that prefix (plan Phase 2 "Names").
+  # Every pager alarm is named `<prefix>-pager-*`; the topic policy admits
+  # exactly that prefix (plan Phase 2 "Names").
   pager_name_prefix = "${local.prefix}-pager-"
 
   relay_name = "${local.prefix}-operator-pager-relay"
 
-  # Alarm names, as locals so the relay's map does not depend on the alarm
-  # resources (alarms.tf references these same names).
+  # The alarm names below, the drill children and the relay's PAGER_ALARM_MAP
+  # name the Phase 2 composites that the 2026-12-17 teardown removed. They are
+  # kept VERBATIM on purpose: they feed the relay Lambda's environment and its
+  # role's DescribeAlarmHistory grant, so changing them would update the relay
+  # in the same apply that tears the stack down. A map entry for an alarm that
+  # does not exist matches nothing. Prune them in a separate change that
+  # redeploys the relay on its own.
   alarm_crash_loop         = "${local.pager_name_prefix}coord-crash-loop"
   alarm_crash_loop_drill   = "${local.pager_name_prefix}coord-crash-loop-drill"
   alarm_free_storage       = "${local.pager_name_prefix}rds-free-storage"
@@ -99,11 +106,13 @@ resource "aws_sns_topic" "pager" {
 # An explicit topic policy REPLACES SNS's default, so every publisher is named
 # here or its publish is silently denied (the cost-control module's lesson).
 #
-# The two service statements carry BOTH aws:SourceAccount and an ArnLike
+# The CloudWatch statement carries BOTH aws:SourceAccount and an ArnLike
 # aws:SourceArn on the `-pager-*` name prefix. Without the SourceArn condition
-# any alarm or rule in the account that names this topic could publish to the
-# pager; the relay would still drop an unmapped alarm, but the cap should not
-# rest on one layer when a condition costs nothing (plan Phase 1, vet addition).
+# any alarm in the account that names this topic could publish to the pager;
+# the relay would still drop an unmapped alarm, but the cap should not rest on
+# one layer when a condition costs nothing (plan Phase 1, vet addition). No
+# `-pager-*` alarm exists since the 2026-12-17 teardown; the statement is kept
+# so a future pager alarm needs no policy change.
 data "aws_iam_policy_document" "pager_topic" {
   statement {
     sid       = "AllowPagerAlarmsPublish"
@@ -125,40 +134,19 @@ data "aws_iam_policy_document" "pager_topic" {
     }
   }
 
-  statement {
-    sid       = "AllowPagerRulesPublish"
-    actions   = ["SNS:Publish"]
-    resources = [aws_sns_topic.pager.arn]
-    principals {
-      type        = "Service"
-      identifiers = ["events.amazonaws.com"]
-    }
-    condition {
-      test     = "StringEquals"
-      variable = "aws:SourceAccount"
-      values   = [local.account]
-    }
-    condition {
-      test     = "ArnLike"
-      variable = "aws:SourceArn"
-      values   = ["arn:${local.part}:events:${local.region}:${local.account}:rule/${local.pager_name_prefix}*"]
-    }
-  }
-
-  # coord's operator leg (Phase 3) and coord's CI rollback step (Phase 3, via
-  # the deploy role). Each role also needs its own identity-side sns:Publish:
-  # the task role's is in iam_coord.tf; the deploy role's lives in qontinui-coord
-  # deploy/iam/qontinui-coord-deploy.policy.json (plan D12).
+  # coord's operator leg (Phase 3), now coord on Nilan as IAM user
+  # qontinui-prod-coord. The user's identity-side sns:Publish is in
+  # modules/nilan-service-users. Until 2026-12-17 this statement named coord's
+  # ECS task role and its GitHub-OIDC deploy role (whose ECS rollback step paged
+  # deploy_failed); neither publishes now that coord no longer runs or deploys
+  # on ECS. The EventBridge statement went with the rules it admitted.
   statement {
     sid       = "AllowCoordPublish"
     actions   = ["SNS:Publish"]
     resources = [aws_sns_topic.pager.arn]
     principals {
-      type = "AWS"
-      identifiers = [
-        var.coord_task_role_arn,
-        "arn:${local.part}:iam::${local.account}:role/${var.coord_deploy_role_name}",
-      ]
+      type        = "AWS"
+      identifiers = [var.coord_publisher_arn]
     }
   }
 }

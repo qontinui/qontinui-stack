@@ -14,11 +14,8 @@
 # Terraform state. local/prod/scripts/iam-keys.sh creates the key and pipes it
 # straight into a root-only file on Nilan; rotating is the same script.
 #
-# Also here, and temporary: s3:PutObject for the NATS task role on the
-# `prodmove/` prefix of the blob bucket, so the one-off JetStream export task
-# (local/prod/scripts/dump-jetstream.sh) can upload the store it reads from EFS
-# (the EFS access point enforces IAM, so the export must run as that role).
-# Remove it with the teardown (Phase 6).
+# The temporary JetStream-export upload grant (NATS task role -> blob bucket
+# prodmove/) went with the ECS stack: plan 2026-12-17-tear-down-the-aws-production-stack.
 
 variable "environment" { type = string }
 
@@ -35,17 +32,6 @@ variable "ses_sender_identity_arn" {
 variable "pager_topic_arn" {
   type        = string
   description = "SNS topic coord's alert_pageout_worker publishes to."
-}
-
-variable "nats_task_role_name" {
-  type        = string
-  default     = null
-  description = "Name of the NATS ECS task role; null plans no export grant."
-}
-
-variable "blob_bucket_arn" {
-  type        = string
-  description = "The blob bucket the cutover dumps are staged in, under prodmove/."
 }
 
 locals {
@@ -138,22 +124,8 @@ resource "aws_iam_user_policy" "web" {
   policy = data.aws_iam_policy_document.web.json
 }
 
-# ─── temporary: JetStream export upload (remove at teardown) ────────────
-
-data "aws_iam_policy_document" "nats_export" {
-  statement {
-    sid       = "ProdmoveJetstreamExport"
-    actions   = ["s3:PutObject", "s3:AbortMultipartUpload"]
-    resources = ["${var.blob_bucket_arn}/prodmove/*"]
-  }
-}
-
-resource "aws_iam_role_policy" "nats_export" {
-  count  = var.nats_task_role_name == null ? 0 : 1
-  name   = "${local.name}-jetstream-export"
-  role   = var.nats_task_role_name
-  policy = data.aws_iam_policy_document.nats_export.json
-}
-
 output "coord_user_name" { value = aws_iam_user.coord.name }
 output "web_user_name" { value = aws_iam_user.web.name }
+
+# Named in the operator pager topic policy (modules/operator-pager).
+output "coord_user_arn" { value = aws_iam_user.coord.arn }
