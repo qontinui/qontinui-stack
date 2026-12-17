@@ -348,6 +348,28 @@ class RunnerUser(unittest.TestCase):
         self.assertNotRegex(self.TEXT, r"(?m)^[^#\n]*\busermod\b[^#\n]*\s-u\b")
         self.assertIn('userdel -f "$u"', installer_functions("ensure_user"))
 
+    def test_migration_refuses_before_deleting_and_hands_over_every_run(self) -> None:
+        body = installer_functions("ensure_user")
+        self.assertLess(body.index('uid_free "$want"'), body.index("userdel -f"),
+                        "the new uid is checked while the old account still exists")
+        # The handover keys on ownership, not on a remembered old uid, so a run
+        # that died after userdel is finished by the next one.
+        self.assertIn('! -uid 0 ! -uid "$want" -exec chown -h "$want"', body)
+        self.assertIn('! -gid 0 ! -gid "$want" -exec chgrp -h "$want"', body)
+
+    def test_a_root_deploy_in_the_unit_is_never_killed(self) -> None:
+        # A cancelled job leaves its root `sudo deploy.sh` rolling back in the
+        # unit's cgroup; busy() and stop_unit() must both see it.
+        self.assertIn("cg_holds_work", installer_functions("busy"))
+        stop = installer_functions("stop_unit")
+        self.assertLess(stop.index("cg_holds_work"), stop.index("cgroup.kill"))
+        self.assertIn('stat -c %u "/proc/$pid"', installer_functions("cg_holds_work"))
+
+    def test_subid_lookup_survives_a_missing_file(self) -> None:
+        body = installer_functions("in_subid_range")
+        self.assertNotIn("cat ", body)
+        self.assertIn("/etc/subuid /etc/subgid 2>/dev/null", body)
+
     @unittest.skipIf(os.name == "nt" or BASH is None, "ps and cgroupfs: Linux")
     def test_helpers_run(self) -> None:
         src = installer_functions("procs_of_uid", "cg_empty")

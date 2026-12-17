@@ -176,15 +176,25 @@ as_user_yn() {
   if [ "$rc" = 0 ] && { [ "$ans" = yes ] || [ "$ans" = no ]; }; then echo "$ans"; else echo unknown; fi
 }
 
-# busy <svc>: the unit's cgroup holds a Runner.Worker (a job is running).
+# busy <svc>: the unit's cgroup holds a Runner.Worker (a job is running) or
+# any root process -- a `sudo deploy.sh` outlives its job by design (a
+# cancelled job leaves its rollback running, KillMode=process), and the
+# cgroup.kill in stop_unit would end it mid-roll.
 busy() {
-  local cg pid
+  local cg
   cg=$(systemctl show -p ControlGroup --value "$(unit_of "$1")" 2>/dev/null || true)
-  [ -n "$cg" ] && [ -r "/sys/fs/cgroup$cg/cgroup.procs" ] || return 1
+  [ -n "$cg" ] && [ -n "$(cg_holds_work "$cg")" ]
+}
+
+# cg_holds_work <cgroup>: prints the first Runner.Worker or root process in it.
+cg_holds_work() {
+  local pid
+  [ -r "/sys/fs/cgroup$1/cgroup.procs" ] || return 0
   while read -r pid; do
-    [ "$(cat "/proc/$pid/comm" 2>/dev/null || true)" = Runner.Worker ] && return 0
-  done < "/sys/fs/cgroup$cg/cgroup.procs"
-  return 1
+    if [ "$(cat "/proc/$pid/comm" 2>/dev/null || true)" = Runner.Worker ] || [ "$(stat -c %u "/proc/$pid" 2>/dev/null || true)" = 0 ]; then
+      echo "$pid $(cat "/proc/$pid/comm" 2>/dev/null || true)"; return 0
+    fi
+  done < "/sys/fs/cgroup$1/cgroup.procs"
 }
 
 # procs_of_uid <uid>: pids whose real or effective uid is <uid>, in any
@@ -194,7 +204,9 @@ procs_of_uid() { ps -e -o pid=,ruid=,euid= | awk -v u="$1" '$2 == u || $3 == u {
 # in_subid_range <id>: /etc/subuid or /etc/subgid maps a range holding <id>
 # (a rootless container's processes run as such ids).
 in_subid_range() {
-  cat /etc/subuid /etc/subgid 2>/dev/null | awk -F: -v i="$1" 'NF == 3 && i >= $2 && i < $2 + $3 {f = 1} END {exit !f}'
+  # awk reads the files itself: a missing one must not decide the answer
+  # (under pipefail a failing `cat` would).
+  awk -F: -v i="$1" 'NF == 3 && i >= $2 && i < $2 + $3 {f = 1} END {exit !f}' /etc/subuid /etc/subgid 2>/dev/null
 }
 
 # uid_free <id>: no account, no group, no process and no subordinate range
@@ -234,6 +246,10 @@ stop_unit() {
   local unit cg
   unit=$(unit_of "$1")
   cg=$(systemctl show -p ControlGroup --value "$unit" 2>/dev/null || true)
+  local work
+  if [ -n "$cg" ] && work=$(cg_holds_work "$cg") && [ -n "$work" ]; then
+    echo "$unit is running a job or a root deploy.sh ($work); re-run when it is idle"; return 1
+  fi
   systemctl stop "$unit" 2>/dev/null || true
   if [ -n "$cg" ] && [ -e "/sys/fs/cgroup$cg/cgroup.kill" ]; then echo 1 > "/sys/fs/cgroup$cg/cgroup.kill" 2>/dev/null || true; fi
   for _ in $(seq 1 20); do
@@ -256,33 +272,36 @@ stop_runner() {
 
 # ensure_user <svc>: the runner user exists with uid = gid = uid_of <svc>. An
 # account made with another uid (an earlier install's useradd pick) is
-# re-created at the fixed one and the files it owned in its own two trees are
-# handed over; usermod -u cannot be used, since it refuses while any process
-# holds the OLD uid -- which a container may. The unit must be stopped first.
+# re-created at the fixed one; usermod -u cannot be used, since it refuses
+# while any process holds the OLD uid -- which a container may. Everything that
+# can refuse is checked BEFORE the old account goes. Then, on every run (so a
+# run that died half-way is finished by the next), every file in the user's
+# two trees owned by neither root nor the user is handed to the user: only
+# root and the runner user ever own files there.
 ensure_user() {
-  local svc=$1 u h d want have oldg why
+  local svc=$1 u h d want why t
   u=$(user_of "$svc"); h="$HOMES/$svc"; d=$(dir_of "$svc"); want=$(uid_of "$svc")
-  if id "$u" >/dev/null 2>&1; then
-    have=$(id -u "$u"); oldg=$(id -g "$u")
-    [ "$have" = "$want" ] && [ "$oldg" = "$want" ] && return 0
-    say "$svc: moving $u from uid $have gid $oldg to $want (a fixed uid; see uid_of)"
+  if id "$u" >/dev/null 2>&1 && { [ "$(id -u "$u")" != "$want" ] || [ "$(id -g "$u")" != "$want" ]; }; then
+    say "$svc: moving $u from uid $(id -u "$u") gid $(id -g "$u") to $want (a fixed uid; see uid_of)"
+    why=$(uid_free "$want") || fail "$svc: cannot move $u to uid $want: $why (nothing changed)"
     # stop_unit, not stop_runner: other processes at the OLD uid are the very
     # collision this move ends, and they are left alone.
     why=$(stop_unit "$svc") || fail "$svc: $why"
     userdel -f "$u" >/dev/null 2>&1 || fail "$svc: userdel $u failed"
+  fi
+  if ! id "$u" >/dev/null 2>&1; then
+    # A group left by a run that died after userdel, or by userdel itself
+    # (USERGROUPS_ENAB keeps a group that has other members): re-made below.
     if getent group "$u" >/dev/null; then groupdel "$u" || fail "$svc: groupdel $u failed"; fi
+    why=$(uid_free "$want") || fail "$svc: cannot create $u at uid $want: $why"
+    groupadd --system --gid "$want" "$u"
+    useradd --system --uid "$want" --gid "$want" --no-create-home --home-dir "$h" --shell /usr/sbin/nologin "$u"
   fi
-  why=$(uid_free "$want") || fail "$svc: cannot create $u at uid $want: $why"
-  groupadd --system --gid "$want" "$u"
-  useradd --system --uid "$want" --gid "$want" --no-create-home --home-dir "$h" --shell /usr/sbin/nologin "$u"
-  if [ -n "${have:-}" ]; then
-    local t
-    for t in "$d" "$h"; do
-      [ -d "$t" ] || continue
-      find "$t" -xdev -uid "$have" -exec chown -h "$want" {} +
-      find "$t" -xdev -gid "$oldg" -exec chgrp -h "$want" {} +
-    done
-  fi
+  for t in "$d" "$h"; do
+    [ -d "$t" ] || continue
+    find "$t" -xdev ! -uid 0 ! -uid "$want" -exec chown -h "$want" {} +
+    find "$t" -xdev ! -gid 0 ! -gid "$want" -exec chgrp -h "$want" {} +
+  done
 }
 
 # guard_ok <svc>: the hook, .env, .path and the runner dir are as this script
