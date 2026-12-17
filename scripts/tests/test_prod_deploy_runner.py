@@ -15,6 +15,8 @@ Plan 2026-12-15-production-moves-off-aws-onto-nilan-by-dump-and-restore, Phase 4
   actions.runner.* (the CI memory guard would gate production deploys); the
   installer's root_safe runs for real, while guard_ok, its as-user probes and
   the token's environment cut are checked as text only (they need root);
+* the runner users get a FIXED uid outside useradd's system range, and no kill
+  selects by uid (a container sharing the uid would be hit);
 * deploy.sh's exit codes (0 deployed, 3 moved and put back healthy, 1 unknown,
   2 refused/nothing changed), its SIGTERM rollback and its image retention,
   run against stub docker/curl so no daemon is needed (Linux only).
@@ -297,6 +299,64 @@ class Unit(unittest.TestCase):
         self.assertIn('run chown -R root:root "$OPT.new"', text)
         self.assertIn('run chmod -R go-w "$OPT.new"', text)
         self.assertIn('deploy-runner/install-deploy-runner.sh" --check', text)
+
+
+def installer_functions(*names: str) -> str:
+    """The installer's own definitions of the named one-level shell functions."""
+    text = INSTALLER.read_text(encoding="utf-8")
+    out = []
+    for n in names:
+        m = re.search(rf"(?ms)^{n}\(\) \{{.*?^\}}$|^{n}\(\) \{{[^\n]*\}}$", text)
+        assert m, n
+        out.append(m.group(0))
+    return "\n".join(out)
+
+
+class RunnerUser(unittest.TestCase):
+    """The runner users' uid, and that no kill selects by uid.
+
+    Nilan 2026-12-17: `useradd --system` gave qontinui-deploy-coord uid 999, the
+    uid the redis and postgres images run as, and `pkill -KILL -u 999` killed
+    production redis and the CI test database.
+    """
+
+    TEXT = INSTALLER.read_text(encoding="utf-8")
+
+    def test_no_kill_selects_by_uid(self) -> None:
+        self.assertNotRegex(self.TEXT, r"(?m)^[^#]*\bpkill\b")
+        self.assertNotRegex(self.TEXT, r"(?m)^[^#]*\bpgrep\b")
+        self.assertNotRegex(self.TEXT, r"(?m)^[^#]*\bkill(all)?\b.*-u\b")
+        self.assertIn('/cgroup.kill"', self.TEXT)
+
+    def test_users_are_created_at_the_fixed_uid(self) -> None:
+        self.assertIn('useradd --system --uid "$want" --gid "$want"', self.TEXT)
+        self.assertNotIn("--user-group", self.TEXT)
+        self.assertIn('ensure_user "$svc"', self.TEXT)
+
+    def test_fixed_uids_avoid_the_system_and_subordinate_ranges(self) -> None:
+        uids = [int(u) for u in re.findall(r"(?:coord|web)\) echo (\d+) ;;", installer_functions("uid_of"))]
+        self.assertEqual(len(uids), 2)
+        self.assertEqual(len(set(uids)), 2)
+        for u in uids:
+            self.assertGreater(u, 60000, "above login.defs UID_MAX, out of useradd's reach")
+            self.assertLess(u, 100000, "below every /etc/subuid range (100000..)")
+            self.assertNotIn(u, (65534, 65535), "nobody, and the invalid uid")
+
+    def test_migration_does_not_use_usermod_u(self) -> None:
+        # usermod -u refuses while any process holds the OLD uid, and a
+        # container's may: the account is re-created instead.
+        self.assertNotRegex(self.TEXT, r"(?m)^[^#\n]*\busermod\b[^#\n]*\s-u\b")
+        self.assertIn('userdel -f "$u"', installer_functions("ensure_user"))
+
+    @unittest.skipIf(os.name == "nt" or BASH is None, "ps and cgroupfs: Linux")
+    def test_helpers_run(self) -> None:
+        src = installer_functions("procs_of_uid", "cg_empty")
+        script = src + "\nprocs_of_uid \"$1\"; cg_empty /no-such-cgroup && echo EMPTY\n"
+        r = bash(["-c", script, "_", str(os.getuid())])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        pids = r.stdout.split()
+        self.assertIn("EMPTY", pids)
+        self.assertTrue(any(p.isdigit() for p in pids), "this test's own processes run as its uid")
 
 
 class DeployHeader(unittest.TestCase):
