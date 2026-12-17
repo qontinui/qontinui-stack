@@ -68,9 +68,15 @@ Terraform destroys a resource that has left the config with the arguments in
 STATE, so the RDS instance would still be destroyed with deletion protection
 on (refused) and with a final snapshot (`skip_final_snapshot = false`), and its
 automated backups kept (`delete_automated_backups = false`). Delete it out of
-band first; the apply's refresh then drops it from state:
+band first; the apply's refresh then drops it from state.
+
+Step 0, before anything below (none of it can be undone): on Nilan,
+`pgbackrest --stanza=qontinui info` shows a full repo1 backup dated on or after
+2026-12-17 21:03Z with status ok (gate `370dd6bd`).
 
 ```bash
+# Let a `stopping` instance settle first: start-db-instance refuses it.
+aws rds wait db-instance-stopped --region us-east-1 --db-instance-identifier qontinui-staging
 # A stopped instance may refuse modify-db-instance: start it first if so, and wait.
 aws rds start-db-instance --region us-east-1 --db-instance-identifier qontinui-staging   # only if needed
 aws rds wait db-instance-available --region us-east-1 --db-instance-identifier qontinui-staging
