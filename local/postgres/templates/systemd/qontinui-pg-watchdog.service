@@ -11,6 +11,10 @@ Group=postgres
 Environment=QONTINUI_PG_CONFIG={config_path}
 Environment=PYTHONDONTWRITEBYTECODE=1
 ExecStart=/usr/local/bin/qontinui-pg watchdog run
+# The notice dedupe falls back here (tmpfs) while the state file cannot be saved.
+RuntimeDirectory=qontinui-pg-watchdog
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=full

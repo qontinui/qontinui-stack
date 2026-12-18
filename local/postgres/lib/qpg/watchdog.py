@@ -153,6 +153,14 @@ RUNNING_BACKUP_GRACE_HOURS = hostcfg.BACKUP_LOCK_WAIT_SECS // 3600 + 12
 _HEAD_BYTES = 256
 
 
+def _safe_log(kind: str, message: str, **fields) -> None:
+    """log() where the log itself may be what failed (a closed stderr)."""
+    try:
+        log(kind, message, **fields)
+    except Exception:  # noqa: BLE001,S110 -- nowhere left to say it
+        pass
+
+
 def _finite(v) -> bool:
     """A finite number within int64, as JSON gave it (a JSON int may have any length)."""
     return (isinstance(v, int) and not isinstance(v, bool) and -2**63 < v < 2**63) or (
@@ -426,7 +434,7 @@ class Watchdog:
         writable = True
         try:
             state = self._state()
-        except OSError as exc:
+        except Exception as exc:  # noqa: BLE001 -- as _guard
             # The file may be intact: work from an empty state (every log is then
             # re-read from its start, which finds any drop again) and leave it alone.
             state, writable = {}, False
@@ -454,9 +462,9 @@ class Watchdog:
             units = self._backup_units(repo.index, state)
             try:
                 summaries[repo.index] = self._repo_info(stanza, repo.index, state)
-            except self._ERRORS as exc:
+            except Exception as exc:  # noqa: BLE001 -- as _guard
                 summaries[repo.index] = None
-                checks.append(Check(name, "UNKNOWN", f"could not read pgbackrest info: {exc}"))
+                checks.append(Check(name, "UNKNOWN", f"could not read pgbackrest info: {type(exc).__name__}: {exc}"))
                 continue
             checks.append(self._guard(name, lambda r=repo, u=units: self._repo_check(
                 r.index, summaries[r.index], state, last_completed, u)))
@@ -557,7 +565,7 @@ class Watchdog:
         try:
             units = {kind: self._unit_result(f"qontinui-pg-backup-{kind}-repo{index}.service")
                      for kind in ("full", "diff")}
-        except self._ERRORS as exc:
+        except Exception as exc:  # noqa: BLE001 -- judged in the repository's check
             return exc
         running = sorted(kind for kind, (_, active) in units.items() if active)
         table = state.setdefault("backup_running", {})  # a malformed one was dropped by _discard_malformed
@@ -922,8 +930,8 @@ class Watchdog:
         try:
             with open(path, "rb") as fh:  # one kept copy per distinct corrupt content
                 data = fh.read()
-        except OSError:
-            data = None  # missing: nothing to keep
+        except FileNotFoundError:
+            data = None  # missing: nothing to keep (any other OSError is raised, as from the first read)
         try:
             if data is not None:  # the file's content is kept before it is written over
                 aside = f"{path}.corrupt-{hashlib.sha256(data).hexdigest()[:16]}"
@@ -1041,39 +1049,43 @@ class Watchdog:
         """Every check, and a notice for each that is not OK. Nothing a check,
         the state file or the notifier raises may end the run silently: it
         becomes one UNKNOWN ``watchdog`` check, noticed at most once per
-        ``renotify_minutes`` (deduped in a sidecar, since the state may be
-        what failed)."""
+        ``renotify_minutes`` while it keeps failing (deduped in a sidecar,
+        since the state may be what failed); after a good run, a recurrence
+        is noticed at once."""
         try:
             checks = self._run()
         except Exception as exc:  # noqa: BLE001 -- the last line of defence: a dead watchdog alerts nobody
             return self._failed(exc)
-        try:
-            os.remove(self._state_path() + ".failed")  # a recurrence after this is noticed at once
-        except OSError:
-            pass
+        if os.path.exists(self._state_path()):  # else the sidecar still says the state may be lost
+            try:
+                os.remove(self._state_path() + ".failed")
+            except OSError:
+                pass
         return checks
 
     def _renotify(self) -> int:
         try:
-            return self.cfg.getint("watchdog", "renotify_minutes", 60) * 60
+            minutes = self.cfg.getint("watchdog", "renotify_minutes", 60)
         except (ConfigError, ValueError) as exc:
-            log("watchdog-config", f"renotify_minutes unreadable ({exc}); using 60")
+            _safe_log("watchdog-config", f"renotify_minutes unreadable ({exc}); using 60")
             return 3600
+        if minutes < 1:  # 0 or less would notice every bad check every minute
+            _safe_log("watchdog-config", f"renotify_minutes = {minutes} is below 1; using 60")
+            return 3600
+        return minutes * 60
 
     def _failed(self, exc: Exception) -> list[Check]:
-        why = f"{type(exc).__name__}: {exc}"[:300]
+        full = f"{type(exc).__name__}: {exc}"
+        why = full[:300]
         check = Check("watchdog", "UNKNOWN", f"the watchdog run failed ({why}): its checks were not all "
                       f"reported. If the state file {self._state_path()} is the cause, move it aside: the next "
                       "run then reports an earlier dropped WAL as possibly forgotten")
-        try:
-            log("watchdog-check", f"{check.name} {check.status}", detail=check.message)
-        except Exception:  # noqa: BLE001,S110 -- the log itself may be what failed; the notice still goes
-            pass
+        _safe_log("watchdog-check", f"{check.name} {check.status}", detail=check.message)
         sidecar = self._state_path() + ".failed"
         now = self.clock()
         renotify = self._renotify()
         # Deduped on the error's shape: numbers and addresses in its text vary run to run.
-        key = re.sub(r"0x[0-9a-fA-F]+|\d+", "#", why)
+        key = re.sub(r"0x[0-9a-fA-F]+|\d+", "#", full)[:300]
         try:
             with open(sidecar, encoding="utf-8") as fh:
                 prior = json.loads(fh.read(4096))
@@ -1081,20 +1093,23 @@ class Watchdog:
             if prior.get("key") == key and _finite(at) and 0 <= now - at < renotify:
                 return [check]
         except Exception as err:  # noqa: BLE001 -- no sidecar, or an unreadable one: notice
-            log("watchdog-failed-sidecar", f"{type(err).__name__}: {err}"[:300])
+            if not isinstance(err, FileNotFoundError):
+                _safe_log("watchdog-failed-sidecar", f"{type(err).__name__}: {err}"[:300])
         noticed = None  # the sidecar is written either way: it marks the state as possibly lost
         try:
-            self.notifier.notice(f"local/postgres watchdog {check.status}: {check.name}", check.message,
-                                 {"check": check.name, "status": check.status, "role": self.role})
-            noticed = now
+            posted = self.notifier.notice(f"local/postgres watchdog {check.status}: {check.name}",
+                                          check.message,
+                                          {"check": check.name, "status": check.status, "role": self.role})
+            if posted or not self.notifier.enabled:  # a refused post is tried again next run
+                noticed = now
         except Exception as err:  # noqa: BLE001 -- a failed notice must not hide the check
-            log("watchdog-failed-notice", f"{type(err).__name__}: {err}"[:300])
+            _safe_log("watchdog-failed-notice", f"{type(err).__name__}: {err}"[:300])
         try:
             with open(sidecar + ".tmp", "w", encoding="utf-8") as fh:
                 fh.write(json.dumps({"key": key, "message": check.message, "at": noticed}))
             os.replace(sidecar + ".tmp", sidecar)
         except Exception as err:  # noqa: BLE001 -- as above
-            log("watchdog-failed-sidecar", f"{type(err).__name__}: {err}"[:300])
+            _safe_log("watchdog-failed-sidecar", f"{type(err).__name__}: {err}"[:300])
         return [check]
 
     def _run(self) -> list[Check]:
@@ -1118,11 +1133,12 @@ class Watchdog:
         bad = [c for c in checks if c.status in ("ALERT", "UNKNOWN")]
         try:
             state = self._state()
-        except OSError:
-            state = None  # unreadable right now: notice everything, overwrite nothing
+        except Exception:  # noqa: BLE001 -- unreadable right now: overwrite nothing
+            state = None
         sent = (state or {}).get("sent", {})
         if not isinstance(sent, dict):
             sent = {}  # malformed: notice everything again rather than crash before any notice
+        sent = self._with_fallback_sent(sent)
         renotify = self._renotify()
         now = self.clock()
         fresh = {}
@@ -1138,19 +1154,67 @@ class Watchdog:
             try:
                 # The RDS line belongs to the subscriber era; a primary has no RDS.
                 body = f"{c.message}\n{self.allocated_storage()}" if subscriber else c.message
-                self.notifier.notice(f"local/postgres watchdog {c.status}: {c.name}", body,
-                                     {"check": c.name, "status": c.status, "role": self.role})
+                posted = self.notifier.notice(f"local/postgres watchdog {c.status}: {c.name}", body,
+                                              {"check": c.name, "status": c.status, "role": self.role})
             except Exception as exc:  # noqa: BLE001 -- one failed notice must not stop the others
                 unsent.append(f"{c.name} ({type(exc).__name__}: {exc})"[:200])
                 continue  # not recorded as sent: tried again next run
+            if self.notifier.enabled and not posted:  # a relay refusal is returned, not raised
+                unsent.append(f"{c.name} (not posted; see the notice-post-failed log)")
+                continue
             fresh[key] = {"message": c.message, "at": now}
         if unsent:
             checks = [*checks, Check("watchdog.notify", "UNKNOWN", "these notices could not be sent and are "
                                      "retried next run: " + "; ".join(unsent))]
+        saved = False
         if state is not None:
             state["sent"] = fresh
             try:
                 self._save_state(state)
+                saved = True
             except OSError as exc:  # the checks above already said so; never lose them for it
                 log("watchdog-state-unsaved", str(exc))
+        self._keep_fallback_sent(None if saved else fresh)
         return checks
+
+    def _fallback_sent_path(self) -> str:
+        """Where the notice dedupe is kept while the state cannot be saved: on
+        another filesystem (the unit's RuntimeDirectory), so a full or
+        unwritable state directory does not repeat every notice each minute."""
+        return self.cfg.get("watchdog", "sent_fallback_file",
+                            fallback="/run/qontinui-pg-watchdog/sent.json") or ""
+
+    def _with_fallback_sent(self, sent: dict) -> dict:
+        path = self._fallback_sent_path()
+        try:
+            with open(path, encoding="utf-8") as fh:
+                extra = json.loads(fh.read(1 << 20))
+        except Exception:  # noqa: BLE001 -- absent (the usual case) or unreadable: the state's own copy
+            return sent
+        if not isinstance(extra, dict):
+            return sent
+        merged = dict(sent)
+        for key, entry in extra.items():
+            mine = merged.get(key)
+            if (isinstance(entry, dict) and _finite(entry.get("at"))
+                    and not (isinstance(mine, dict) and _finite(mine.get("at")) and mine["at"] >= entry["at"])):
+                merged[key] = entry
+        return merged
+
+    def _keep_fallback_sent(self, fresh: dict | None) -> None:
+        path = self._fallback_sent_path()
+        if not path:
+            return
+        if fresh is None:  # the state holds it again
+            try:
+                os.remove(path)
+            except OSError:
+                pass  # absent: the usual case
+            return
+        try:
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            with open(path + ".tmp", "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(fresh))
+            os.replace(path + ".tmp", path)
+        except Exception as exc:  # noqa: BLE001 -- best effort: the notices themselves already went
+            _safe_log("watchdog-sent-fallback", f"{type(exc).__name__}: {exc}"[:300])

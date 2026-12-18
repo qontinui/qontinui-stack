@@ -12,6 +12,7 @@ so every alert path is shown to fire and to clear.
 from __future__ import annotations
 
 import configparser
+import glob
 import json
 import os
 import shutil
@@ -122,6 +123,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
         values = {
             ("watchdog", "role"): "primary",
             ("watchdog", "state_file"): os.path.join(self.tmp, "state.json"),
+            ("watchdog", "sent_fallback_file"): os.path.join(self.tmp, "run", "sent.json"),
             ("watchdog", "pgbackrest_log_dir"): self.logs,
             ("cluster", "data_directory"): self.tmp,
             ("watchdog", "free_space_floor_gb"): "0",
@@ -1451,6 +1453,125 @@ class PrimaryWatchdogTest(unittest.TestCase):
             sent.append(len(w.notifier.sent))
             self.now += 60
         self.assertEqual(sent, [1, 0])
+
+    def refusing(self, w):
+        """The notifier enabled, with the relay refusing every post (returned, not raised)."""
+        w.notifier.enabled = True
+        real = w.notifier.notice
+
+        def notice(*a):
+            real(*a)
+            return False
+        w.notifier.notice = notice
+        return w
+
+    def test_50g8d2_a_state_too_deep_to_parse_is_set_aside_as_corrupt(self):
+        with open(os.path.join(self.tmp, "state.json"), "w", encoding="utf-8") as fh:
+            fh.write("[" * 200000 + "]" * 200000)
+        c = self.run_checks()["archiver.dropped_wal"]
+        self.assertEqual(c.status, "UNKNOWN", c.message)
+        self.assertIn("unreadable", c.message)
+        self.assertTrue(glob.glob(os.path.join(self.tmp, "state.json.corrupt-*")))
+
+    def test_50g8e_a_refused_post_is_retried_and_named(self):
+        self.drop("2027-01-15 08:00:00")
+        w = self.refusing(self.watchdog())
+        checks = {c.name: c for c in w.run()}
+        self.assertIn("archiver.dropped_wal", checks["watchdog.notify"].message)
+        self.now += 60
+        w = self.watchdog()  # the relay is back
+        w.run()
+        self.assertIn("archiver.dropped_wal", json.dumps(w.notifier.sent))
+
+    def test_50g8f_a_refused_failure_notice_is_retried(self):
+        notices = []
+        for minute, refuse in ((0, True), (1, False), (2, False)):
+            self.now = NOW + minute * 60
+            w = self.watchdog()
+            if refuse:
+                self.refusing(w)
+            w._run = lambda: (_ for _ in ()).throw(MemoryError("cannot allocate"))
+            w.run()
+            notices.append(len(w.notifier.sent))
+        self.assertEqual(notices, [1, 1, 0])
+
+    def test_50g8g_an_unsaveable_state_does_not_repeat_notices_every_minute(self):
+        self.drop("2027-01-15 08:00:00")
+        self.run_checks()  # saved: the state's dedupe is older than the fallback's below
+        self.now += 3660
+        sent = []
+        for _ in range(3):
+            w = self.watchdog()
+            w._save_state = lambda state: (_ for _ in ()).throw(OSError(28, "No space left on device"))
+            checks = {c.name: c for c in w.run()}
+            self.assertEqual(checks["archiver.state"].status, "UNKNOWN")
+            sent.append(sorted(n["artifact_refs"]["check"] for n in w.notifier.sent))
+            self.now += 60
+        self.assertEqual(sent[1:], [[], []], sent)
+        fallback = os.path.join(self.tmp, "run", "sent.json")
+        self.assertTrue(os.path.exists(fallback))
+        self.run_checks()  # saved again: the state holds the dedupe, the fallback goes
+        self.assertFalse(os.path.exists(fallback))
+
+    def test_50g8h_long_varying_failure_text_dedupes(self):
+        notices = []
+        for minute, digits in ((0, 3), (1, 6)):
+            self.now = NOW + minute * 60
+            w = self.watchdog()
+            w._run = lambda d=digits: (_ for _ in ()).throw(MemoryError("9" * d + " " + "x" * 400))
+            w.run()
+            notices.append(len(w.notifier.sent))
+        self.assertEqual(notices, [1, 0])
+
+    def test_50g8i_failure_path_survives_a_broken_log_and_an_unencodable_state(self):
+        from qpg import watchdog as wd_module
+        w = self.watchdog()
+        with self.assertRaises(OSError):
+            w._save_state({"sent": {1, 2}})
+        w._run = lambda: (_ for _ in ()).throw(MemoryError("boom"))
+        real_log = wd_module.log
+        wd_module.log = lambda *a, **k: (_ for _ in ()).throw(BrokenPipeError("stderr closed"))
+        try:
+            checks = w.run()
+        finally:
+            wd_module.log = real_log
+        self.assertEqual([c.name for c in checks], ["watchdog"])
+        self.assertEqual(len(w.notifier.sent), 1)
+        self.assertTrue(os.path.exists(os.path.join(self.tmp, "state.json.failed")))
+
+    def test_50g8j_a_good_run_that_cannot_save_keeps_the_failure_sidecar(self):
+        w = self.watchdog()
+        w._run = lambda: (_ for _ in ()).throw(MemoryError("boom"))
+        w.run()
+        w = self.watchdog()
+        w._save_state = lambda state: (_ for _ in ()).throw(OSError(28, "No space left on device"))
+        w.run()
+        self.assertTrue(os.path.exists(os.path.join(self.tmp, "state.json.failed")))
+        self.now += 60
+        c = self.run_checks()["archiver.dropped_wal"]
+        self.assertEqual(c.status, "UNKNOWN", c.message)
+
+    def test_50g8k_renotify_below_one_minute_still_dedupes(self):
+        self.write_config({("watchdog", "renotify_minutes"): "0"})
+        self.drop("2027-01-15 08:00:00")
+        sent = []
+        for _ in range(2):
+            w = self.watchdog()
+            w.run()
+            sent.append(len(w.notifier.sent))
+            self.now += 60
+        self.assertEqual(sent, [1, 0])
+
+    def test_50g8l_a_repository_read_that_raises_anything_keeps_the_family(self):
+        self.drop("2027-01-15 08:00:00")
+        w = self.watchdog()
+        w._repo_info = lambda *a: (_ for _ in ()).throw(RuntimeError("info went away"))
+        w._unit_result = lambda *a: (_ for _ in ()).throw(RuntimeError("bus went away"))
+        checks = {c.name: c for c in w.run()}
+        self.assertEqual(checks["archiver.repo1"].status, "UNKNOWN")
+        self.assertIn("RuntimeError", checks["archiver.repo1"].message)
+        self.assertEqual(checks["archiver.dropped_wal"].status, "ALERT")
+        self.assertNotIn("could not read", checks["archiver"].message)  # pg_stat_archiver, not the family
 
     def test_50g9_a_corrupt_time_on_a_drop_line_still_records_the_drop(self):
         with open(self.push_log, "a", encoding="utf-8") as fh:
