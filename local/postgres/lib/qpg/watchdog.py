@@ -241,6 +241,9 @@ class Check:
     name: str
     status: str  # OK | INFO | ALERT | UNKNOWN (INFO is reported, never noticed, never fails the run)
     message: str
+    # What a repeat notice is compared on, when the message carries a value that
+    # moves every run (a timestamp, a free-space figure); empty: the message.
+    dedupe: str = ""
 
 
 def replica_identity_offenders(pub, publication: str) -> list[str]:
@@ -417,7 +420,8 @@ class Watchdog:
         floor = float(self.cfg.get("watchdog", "free_space_floor_gb", fallback="30") or 30)
         free = shutil.disk_usage(path).free / 1e9
         text = f"{path}: {free:.1f} GB free (floor {floor:.0f} GB)"
-        return Check("free_space", "ALERT" if free < floor else "OK", text)
+        return Check("free_space", "ALERT" if free < floor else "OK", text,
+                     dedupe=f"{path}: below the floor of {floor:.0f} GB")
 
     def check_archiver(self) -> list[Check]:
         """Archiving and backups (Phase 3 of plan
@@ -505,7 +509,8 @@ class Watchdog:
         failed, last_failed, last_ok, failing = rows[0]
         if failing == "true":
             return Check("archiver", "ALERT", f"WAL archiving is failing (last failure {last_failed}, last success "
-                         f"{last_ok or 'never'}); PITR is accumulating a gap")
+                         f"{last_ok or 'never'}); PITR is accumulating a gap",
+                         dedupe=f"WAL archiving is failing (last success {last_ok or 'never'})")
         return Check("archiver", "OK", f"failed_count={failed}, last success {last_ok or 'never'}")
 
     def _repo_info(self, stanza: str, index: int, state: dict) -> dict:
@@ -1100,7 +1105,8 @@ class Watchdog:
             posted = self.notifier.notice(f"local/postgres watchdog {check.status}: {check.name}",
                                           check.message,
                                           {"check": check.name, "status": check.status, "role": self.role})
-            if posted or not self.notifier.enabled:  # a refused post is tried again next run
+            if posted or not (self.notifier.enabled or getattr(self.notifier, "forced_dry_run", False)):
+                # a refused post is tried again next run, and a forced dry run posted nothing
                 noticed = now
         except Exception as err:  # noqa: BLE001 -- a failed notice must not hide the check
             _safe_log("watchdog-failed-notice", f"{type(err).__name__}: {err}"[:300])
@@ -1135,6 +1141,9 @@ class Watchdog:
             state = self._state()
         except Exception:  # noqa: BLE001 -- unreadable right now: overwrite nothing
             state = None
+        dry = getattr(self.notifier, "forced_dry_run", False)
+        if dry:
+            state = None  # a forced dry run posts nothing, so it records nothing as sent
         sent = (state or {}).get("sent", {})
         if not isinstance(sent, dict):
             sent = {}  # malformed: notice everything again rather than crash before any notice
@@ -1147,7 +1156,8 @@ class Watchdog:
             key = f"{c.name}:{c.status}"
             prior = sent.get(key)
             at = prior.get("at") if isinstance(prior, dict) else None
-            if (_finite(at) and prior.get("message") == c.message
+            same = c.dedupe or c.message
+            if (_finite(at) and prior.get("dedupe", prior.get("message")) == same
                     and 0 <= now - at < renotify):
                 fresh[key] = prior
                 continue
@@ -1162,10 +1172,12 @@ class Watchdog:
             if self.notifier.enabled and not posted:  # a relay refusal is returned, not raised
                 unsent.append(f"{c.name} (not posted; see the notice-post-failed log)")
                 continue
-            fresh[key] = {"message": c.message, "at": now}
+            fresh[key] = {"message": c.message, "dedupe": same, "at": now}
         if unsent:
-            checks = [*checks, Check("watchdog.notify", "UNKNOWN", "these notices could not be sent and are "
-                                     "retried next run: " + "; ".join(unsent))]
+            notify = Check("watchdog.notify", "UNKNOWN", "these notices could not be sent and are retried next "
+                           "run: " + "; ".join(unsent))
+            _safe_log("watchdog-check", f"{notify.name} {notify.status}", detail=notify.message)
+            checks = [*checks, notify]
         saved = False
         if state is not None:
             state["sent"] = fresh
@@ -1174,7 +1186,8 @@ class Watchdog:
                 saved = True
             except OSError as exc:  # the checks above already said so; never lose them for it
                 log("watchdog-state-unsaved", str(exc))
-        self._keep_fallback_sent(None if saved else fresh)
+        if not dry:
+            self._keep_fallback_sent(None if saved else fresh)
         return checks
 
     def _fallback_sent_path(self) -> str:

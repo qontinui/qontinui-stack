@@ -142,7 +142,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
 
     def watchdog(self) -> Watchdog:
         cfg = qconfig.load(self.conf)
-        w = Watchdog(cfg, Notifier(cfg, force_dry_run=True), runner=self.host, clock=lambda: self.now)
+        w = Watchdog(cfg, Notifier(cfg), runner=self.host, clock=lambda: self.now)  # [notify] enabled = false
         w.admin = self.cluster
         return w
 
@@ -1572,6 +1572,67 @@ class PrimaryWatchdogTest(unittest.TestCase):
         self.assertIn("RuntimeError", checks["archiver.repo1"].message)
         self.assertEqual(checks["archiver.dropped_wal"].status, "ALERT")
         self.assertNotIn("could not read", checks["archiver"].message)  # pg_stat_archiver, not the family
+
+    def test_50g8m_a_forced_dry_run_does_not_use_up_a_notice(self):
+        self.drop("2027-01-15 08:00:00")
+        cfg = qconfig.load(self.conf)
+        dry = Watchdog(cfg, Notifier(cfg, force_dry_run=True), runner=self.host, clock=lambda: self.now)
+        dry.admin = self.cluster
+        dry.run()
+        self.assertIn("archiver.dropped_wal", json.dumps(dry.notifier.sent))
+        self.now += 60
+        w = self.watchdog()  # the timer's real run: the dry run held nothing back
+        w.run()
+        self.assertIn("archiver.dropped_wal", json.dumps(w.notifier.sent))
+        dry._run = lambda: (_ for _ in ()).throw(MemoryError("boom"))
+        dry.run()
+        w = self.watchdog()
+        w._run = lambda: (_ for _ in ()).throw(MemoryError("boom"))
+        w.run()
+        self.assertEqual(len(w.notifier.sent), 1)
+
+    def test_50g8n_a_moving_figure_in_a_message_does_not_defeat_the_dedupe(self):
+        self.write_config({("watchdog", "free_space_floor_gb"): "1000000"})
+        sent = []
+        from qpg import watchdog as wd_module
+        real_usage = wd_module.shutil.disk_usage
+        self.addCleanup(setattr, wd_module.shutil, "disk_usage", real_usage)
+        for minute in range(3):
+            self.cluster.archiver = ["7", f"2027-01-15 08:0{minute}:00+00", "2027-01-15 07:00:00+00", "true"]
+            wd_module.shutil.disk_usage = lambda path, m=minute: shutil._ntuple_diskusage(10**12, 0, 10**11 - m * 10**9)
+            w = self.watchdog()
+            checks = {c.name: c for c in w.run()}
+            self.assertEqual(checks["archiver"].status, "ALERT")
+            self.assertEqual(checks["free_space"].status, "ALERT")
+            sent.append(sorted(n["artifact_refs"]["check"] for n in w.notifier.sent
+                               if n["artifact_refs"]["check"] in ("archiver", "free_space")))
+            self.now += 60
+        self.assertEqual(sent, [["archiver", "free_space"], [], []])
+        self.cluster.archiver = ["7", "2027-01-15 08:05:00+00", "2027-01-15 08:04:00+00", "true"]
+        w = self.watchdog()  # a success in between is news
+        w.run()
+        self.assertIn('"archiver"', json.dumps([n["artifact_refs"] for n in w.notifier.sent]))
+
+    def test_50g8o_a_state_read_that_raises_anything_still_checks_and_notices(self):
+        self.drop("2027-01-15 08:00:00")
+        w = self.watchdog()
+        w._state = lambda: (_ for _ in ()).throw(RuntimeError("state went away"))
+        checks = {c.name: c for c in w.run()}
+        self.assertEqual(checks["archiver.state"].status, "UNKNOWN")
+        self.assertEqual(checks["archiver.dropped_wal"].status, "ALERT")
+        self.assertNotIn("watchdog", checks)
+        self.assertIn("archiver.dropped_wal", json.dumps(w.notifier.sent))
+
+    def test_50g8p_a_broken_stderr_does_not_stop_a_notice(self):
+        from qpg import notify as notify_module
+        real = notify_module.log
+        notify_module.log = lambda *a, **k: (_ for _ in ()).throw(BrokenPipeError("stderr closed"))
+        try:
+            n = Notifier(None)
+            self.assertFalse(n.notice("title", "body"))
+        finally:
+            notify_module.log = real
+        self.assertEqual(len(n.sent), 1)
 
     def test_50g9_a_corrupt_time_on_a_drop_line_still_records_the_drop(self):
         with open(self.push_log, "a", encoding="utf-8") as fh:
