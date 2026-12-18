@@ -810,6 +810,46 @@ class MainPostFailureTests(unittest.TestCase):
         self.assertEqual(seen, [("POST", "/coord/infra/plan-drift")])
         self.assertIn("rejected the post: 302", err.getvalue())
 
+    def test_the_post_names_its_own_user_agent_not_urllibs_default(self):
+        # Cloudflare's Browser Integrity Check answers urllib's default
+        # ``Python-urllib/3.x`` agent with 403 error code 1010, so every post was
+        # refused at the edge. Read the header as it crosses the wire.
+        import http.server
+        import threading
+
+        agents = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                agents.append(self.headers.get("User-Agent"))
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                body = b'{"accepted":0}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as d, mock.patch.object(
+                tpd.subprocess, "run", side_effect=_FakeTerraform()
+            ), mock.patch.dict(os.environ, {"COORD_INGEST_TOKEN": "test-token", "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}), contextlib.redirect_stderr(
+                io.StringIO()
+            ), contextlib.redirect_stdout(io.StringIO()):
+                code = tpd.main(["--chdir", d, "--coord-url", f"http://127.0.0.1:{server.server_port}"])
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertEqual(code, 0)
+        self.assertEqual(len(agents), 1)
+        self.assertFalse(agents[0].startswith("Python-urllib"), agents[0])
+        self.assertEqual(agents, [tpd.USER_AGENT])
+
     def test_a_failed_read_of_an_accepted_reply_is_still_posted(self):
         # Review round 5 A2: coord answered 2xx, then the reply body read fails.
         for exc in (TimeoutError("read timed out after 2xx"), http.client.IncompleteRead(b"partial")):

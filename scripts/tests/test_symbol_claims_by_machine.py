@@ -507,6 +507,44 @@ class FetchHoldersAuthTests(unittest.TestCase):
         )
         self.assertNotIn("x-coord-mcp-proxy-key", _req_headers_lower(fallback))
 
+    def test_request_names_its_own_user_agent_not_urllibs_default(self) -> None:
+        # Cloudflare's Browser Integrity Check answers urllib's default
+        # ``Python-urllib/3.x`` agent with 403 error code 1010. Read the header
+        # as it crosses the wire, on a real loopback server.
+        import http.server
+        import threading
+
+        agents: list = []
+        payload = json.dumps(self._PAYLOAD).encode()
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                agents.append(self.headers.get("User-Agent"))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            # Loopback must not be routed through an ambient HTTP_PROXY.
+            with mock.patch.dict(os.environ, {"NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}):
+                holders = scbm.fetch_holders(
+                    "r", "f.rs", coord_url=f"http://127.0.0.1:{server.server_port}", auth=None
+                )
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertEqual(len(holders), 1)
+        self.assertEqual(len(agents), 1)
+        self.assertFalse(agents[0].startswith("Python-urllib"), agents[0])
+        self.assertEqual(agents, [scbm.USER_AGENT])
+
     def test_both_attempts_failing_raises(self) -> None:
         auth = scbm.ClaimsAuth(
             mode="proxy",

@@ -727,6 +727,12 @@ def _open_no_redirect(req: urllib.request.Request, timeout: float):
     return urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout)
 
 
+# coord sits behind Cloudflare, whose Browser Integrity Check refuses urllib's
+# default ``Python-urllib/3.x`` agent with ``403 error code: 1010`` before the
+# request reaches coord (coord finding 1ad8d5c8). Name the client explicitly.
+USER_AGENT = "qontinui-terraform-plan-drift/1 (+https://github.com/qontinui/qontinui-stack)"
+
+
 class CoordUrlRefused(ValueError):
     """The coord base URL would send the ingest token in cleartext."""
 
@@ -751,6 +757,7 @@ def post_to_coord(base_url: str, token: str, records: list[dict[str, Any]], cove
         headers={
             "Content-Type": "application/json",
             "Authorization": f"Bearer {token}",
+            "User-Agent": USER_AGENT,
         },
         method="POST",
     )

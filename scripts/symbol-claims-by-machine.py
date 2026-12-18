@@ -116,6 +116,12 @@ from typing import Any
 # ---------------------------------------------------------------------------
 
 
+# coord sits behind Cloudflare, whose Browser Integrity Check refuses urllib's
+# default ``Python-urllib/3.x`` agent with ``403 error code: 1010``. Name the
+# client explicitly on every request.
+USER_AGENT = "qontinui-symbol-claims/1 (+https://github.com/qontinui/qontinui-stack)"
+
+
 def _coord_url() -> str:
     # coord's 9870 is a fleet port: once QONTINUI_FLEET_BIND is set it listens
     # only on that address, so the default follows it
@@ -323,6 +329,7 @@ def _scope_files(cwd: Path) -> tuple[Path | None, list[str]]:
 def _request_holders(url: str, headers: dict[str, str]) -> list[dict[str, Any]]:
     """Single GET → parsed ``holders`` list. RuntimeError on any failure."""
     req = urllib.request.Request(url, method="GET")
+    req.add_header("User-Agent", USER_AGENT)
     for key, value in headers.items():
         req.add_header(key, value)
     try:
