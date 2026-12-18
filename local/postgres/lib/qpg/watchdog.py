@@ -442,6 +442,9 @@ class Watchdog:
                 continue
             checks.append(self._guard(name, lambda r=repo, u=units: self._repo_check(
                 r.index, summaries[r.index], state, last_completed, u)))
+        flags = state.get("backup_running")
+        if isinstance(flags, dict):
+            state["backup_running"] = {k: v for k, v in flags.items() if k in {str(r.index) for r in repos}}
         checks.append(self._guard("archiver.dropped_wal",
                                   lambda: self._dropped_wal(stanza, summaries, state, last_completed)))
         if writable:
@@ -529,26 +532,27 @@ class Watchdog:
 
     def _backup_units(self, index: int, state: dict) -> dict | Exception:
         """Each backup unit's (problem, running) for one repository, read before
-        its ``pgbackrest info``: when a backup that was running at the last run
-        has ended, the cached summary predates it and is read again -- else the
-        grace below ends with the run while the cache still lacks the backup.
-        A failed read is returned, and raised where the check is judged."""
+        its ``pgbackrest info``: when a backup kind that was running at the last
+        run has ended, the cached summary predates it and is read again -- else
+        its grace ends with the run while the cache still lacks the backup.
+        A failed read is returned, and judged in the repository's check."""
         try:
             units = {kind: self._unit_result(f"qontinui-pg-backup-{kind}-repo{index}.service")
                      for kind in ("full", "diff")}
         except self._ERRORS as exc:
             return exc
-        running = any(active for _, active in units.values())
-        table = state.setdefault("backup_running", {})
-        if table.get(str(index)) and not running:
-            state.get("repo_info", {}).pop(str(index), None)
+        running = sorted(kind for kind, (_, active) in units.items() if active)
+        table = state.setdefault("backup_running", {})  # a malformed one was dropped by _discard_malformed
+        before = table.get(str(index), [])
+        if set(before) - set(running):
+            cache = state.get("repo_info")
+            if isinstance(cache, dict):
+                cache.pop(str(index), None)
         table[str(index)] = running
         return units
 
     def _repo_check(self, index: int, summary: dict, state: dict, last_completed: list,
                     units: dict | Exception) -> Check:
-        if isinstance(units, Exception):
-            raise units
         now = self.clock()
         problems = []
         if summary["status_code"] != 0:
@@ -584,12 +588,15 @@ class Watchdog:
         if last is not None and last > now + 300:
             problems.append(f"the newest backup is stamped {_iso(last)}, ahead of the clock: its age, and whether "
                             "it covers a dropped WAL, cannot be judged")
+        unread = units if isinstance(units, Exception) else None
         running = []
-        for kind, (bad, active) in units.items():
+        for kind, (bad, active) in ({} if unread else units).items():
             if bad:
                 problems.append(bad)
             if active:
                 running.append(kind)
+        if unread:
+            running = ["full", "diff"]  # unread: judge the ages with the widest grace, so only a sure ALERT is raised
         # A backup still running is not in `pgbackrest info` yet, so the newest
         # listed one ages through it: a Sunday full of over two hours would
         # otherwise pass the limit every week. While one runs the limit grows by
@@ -599,11 +606,18 @@ class Watchdog:
         age_limit_h = hours + (grace if running else 0)
         if last is None or now - last > age_limit_h * 3600:
             problems.append(f"last backup {_iso(last) if last else 'never'} is older than {age_limit_h} h"
-                            + (f" though a {' and '.join(running)} backup is running" if running else ""))
+                            + (f" though a {' and '.join(running)} backup is running" if running and not unread
+                               else ""))
         full_grace = "full" in running
         if full is None or now - full > days * 86400 + (grace * 3600 if full_grace else 0):
             problems.append(f"last full backup {_iso(full) if full else 'never'} is older than {days} d"
-                            + (f" and {grace} h though a full backup is running" if full_grace else ""))
+                            + (f" and {grace} h" if full_grace else "")
+                            + (" though a full backup is running" if full_grace and not unread else ""))
+        if unread:
+            note = f"the backup units could not be read ({unread})"
+            if problems:
+                return Check(f"archiver.repo{index}", "ALERT", f"repo{index}: " + "; ".join(problems) + f"; {note}")
+            return Check(f"archiver.repo{index}", "UNKNOWN", f"repo{index}: {note}")
         if problems:
             return Check(f"archiver.repo{index}", "ALERT", f"repo{index}: " + "; ".join(problems))
         return Check(f"archiver.repo{index}", "OK",
@@ -929,8 +943,12 @@ class Watchdog:
             state.pop("backup_seen")
             lost.append("a malformed backup_seen")
         flags = state.get("backup_running")
-        if flags is not None and not (isinstance(flags, dict) and all(isinstance(v, bool) for v in flags.values())):
-            state.pop("backup_running")  # forgetting it costs at most one cached `info` read
+        if "backup_running" in state and not (isinstance(flags, dict) and all(
+                isinstance(v, list) and set(v) <= {"full", "diff"} for v in flags.values())):
+            # Forgetting it can judge a backup that has just ended on a cached
+            # `info` from before it, for up to repo_check_minutes: a false age
+            # ALERT at worst, never a hidden one.
+            state.pop("backup_running")
         for key, field in (("archive_waiting", "since"), ("repo_info", "at")):
             table = state.get(key)
             if table is not None and not isinstance(table, dict):

@@ -371,7 +371,15 @@ MUTATIONS = {
     # predates it -- the weekly false age alert comes back for a few minutes.
     "watchdog-backup-end-keeps-cached-info": (
         "lib/qpg/watchdog.py",
-        '            state.get("repo_info", {}).pop(str(index), None)\n',
+        "                cache.pop(str(index), None)\n",
+        "                pass\n",
+        ["test_watchdog_primary.PrimaryWatchdogTest"],
+    ),
+    # Phase 3: backup units that cannot be read are taken as fine -- the
+    # repository reads OK while its units are unknown.
+    "watchdog-unread-units-read-ok": (
+        "lib/qpg/watchdog.py",
+        '            return Check(f"archiver.repo{index}", "UNKNOWN", f"repo{index}: {note}")\n',
         "            pass\n",
         ["test_watchdog_primary.PrimaryWatchdogTest"],
     ),
