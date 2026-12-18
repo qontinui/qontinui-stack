@@ -280,7 +280,7 @@ class Watchdog:
         self._absence_armed = False  # the missing-live-log clock started or moved in this run
 
     _ERRORS = (PgError, OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, ConfigError,
-               subprocess.SubprocessError)
+               subprocess.SubprocessError, ArithmeticError, RecursionError)
 
     def _guard(self, name: str, fn) -> Check:
         try:
@@ -426,9 +426,12 @@ class Watchdog:
         try:
             lost = self._discard_malformed(state, self.clock())
         except self._ERRORS as exc:
-            # A shape the validation itself cannot read: start the archiver
-            # state afresh (saved below, so it heals) and say a drop may be lost.
-            state = {}
+            # A shape the validation itself cannot read: start the archiver's
+            # own keys afresh (saved below, so it heals; the logs are re-read
+            # from their start) and say a drop may be lost. Keys other checks
+            # own are kept.
+            for key in self._ARCHIVER_KEYS:
+                state.pop(key, None)
             lost = f"an entry the validation could not read ({type(exc).__name__}: {exc})"
         if lost:
             self._note_drop(state, self.clock(), f"the watchdog state held {lost}; an earlier dropped WAL may "
@@ -582,20 +585,25 @@ class Watchdog:
         waiting = behind.get(str(index))
         if isinstance(waiting, dict) and newest is not None and newest >= waiting.get("segment", ""):
             waiting = None  # met: re-arm on the current target below if still behind
+        missing = None
         if target is None:
-            pass  # the lag clock is left as it stands until the target can be read
+            # The clock is left as it stands until the target can be read, but
+            # one already running is still judged: it needs no target.
+            if isinstance(waiting, dict):
+                missing = waiting
         elif newest is None or newest < target:
             if not isinstance(waiting, dict) or waiting["since"] > now:  # first seen, or the clock stepped back
                 waiting = {"segment": target, "since": now}
                 self._lag_armed.add(str(index))
             behind[str(index)] = waiting
-            # Judged on when `info` was READ, not now: a summary cached from
-            # before the limit passed cannot say the segment is still missing.
-            if summary.get("read_at", now) - waiting["since"] > lag_limit:
-                problems.append(f"newest archived WAL is {newest or 'none'}; segment {waiting['segment']}, "
-                                f"completed by {_iso(waiting['since'])}, is still missing after {lag_limit // 60} min")
+            missing = waiting
         else:
             behind.pop(str(index), None)
+        # Judged on when `info` was READ, not now: a summary cached from
+        # before the limit passed cannot say the segment is still missing.
+        if missing is not None and summary.get("read_at", now) - missing["since"] > lag_limit:
+            problems.append(f"newest archived WAL is {newest or 'none'}; segment {missing['segment']}, "
+                            f"completed by {_iso(missing['since'])}, is still missing after {lag_limit // 60} min")
         hours = self.cfg.getint("watchdog", "backup_max_age_hours", 26)
         days = self.cfg.getint("watchdog", "full_backup_max_age_days", 8)
         last, full = summary["last_backup"], summary["last_full"]
@@ -894,8 +902,8 @@ class Watchdog:
             why = "not a JSON object"
         except FileNotFoundError:
             return {}, None
-        except ValueError as exc:
-            why = str(exc)
+        except (ValueError, RecursionError) as exc:  # RecursionError: nesting too deep to parse
+            why = str(exc) or type(exc).__name__
         state = {}
         self._note_drop(state, self.clock(), f"the watchdog state was unreadable ({why}); an earlier dropped WAL "
                         "may have been forgotten", unknown=True)
@@ -922,9 +930,10 @@ class Watchdog:
         """Drop archiver entries a hand edit or a partial write left malformed,
         so a bad value cannot wedge a check at UNKNOWN for good. Returns why
         when a dropped entry could have held a drop (a log mark, the drop)."""
-        def num(v, low=None) -> bool:
-            return (isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
-                    and (low is None or v >= low))
+        def num(v, low=None) -> bool:  # a finite number within int64 (a JSON int may have any length)
+            ok = (isinstance(v, int) and not isinstance(v, bool) and -2**63 < v < 2**63) or (
+                isinstance(v, float) and math.isfinite(v) and abs(v) < 2.0**63)
+            return ok and (low is None or v >= low)
 
         def when(v) -> bool:  # a timestamp this host could have written: not before 1970, not past tomorrow
             return num(v, 0) and v <= now + 86400
@@ -999,6 +1008,10 @@ class Watchdog:
             return f"RDS AllocatedStorage: UNKNOWN (reader exited {out.returncode})"
         return f"RDS AllocatedStorage: {out.stdout.strip()}"
 
+    # Every key check_archiver keeps in the watchdog state.
+    _ARCHIVER_KEYS = ("dropped_wal", "dropped_wal_cleared_through", "pgbackrest_log_marks", "live_log_absent",
+                      "backup_seen", "backup_running", "archive_waiting", "repo_info")
+
     def _archiver_checks(self) -> list[Check]:
         try:
             return self.check_archiver()
@@ -1029,13 +1042,17 @@ class Watchdog:
         except OSError:
             state = None  # unreadable right now: notice everything, overwrite nothing
         sent = (state or {}).get("sent", {})
+        if not isinstance(sent, dict):
+            sent = {}  # malformed: notice everything again rather than crash before any notice
         renotify = self.cfg.getint("watchdog", "renotify_minutes", 60) * 60
         now = self.clock()
         fresh = {}
         for c in bad:
             key = f"{c.name}:{c.status}"
             prior = sent.get(key)
-            if prior and prior.get("message") == c.message and now - prior.get("at", 0) < renotify:
+            at = prior.get("at") if isinstance(prior, dict) else None
+            if (isinstance(at, (int, float)) and not isinstance(at, bool) and prior.get("message") == c.message
+                    and 0 <= now - at < renotify):
                 fresh[key] = prior
                 continue
             fresh[key] = {"message": c.message, "at": now}

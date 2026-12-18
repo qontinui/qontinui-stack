@@ -347,8 +347,8 @@ MUTATIONS = {
     # Phase 3: a repository missing completed WAL never alerts.
     "watchdog-repo-behind-silent": (
         "lib/qpg/watchdog.py",
-        '            if summary.get("read_at", now) - waiting["since"] > lag_limit:\n',
-        "            if False:\n",
+        '        if missing is not None and summary.get("read_at", now) - missing["since"] > lag_limit:\n',
+        "        if False:\n",
         ["test_watchdog_primary.PrimaryWatchdogTest"],
     ),
     # Phase 3: the dropped-WAL watermark takes the NEWEST repository's backup,
