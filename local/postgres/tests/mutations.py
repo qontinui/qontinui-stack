@@ -383,6 +383,14 @@ MUTATIONS = {
         "            pass\n",
         ["test_watchdog_primary.PrimaryWatchdogTest"],
     ),
+    # Phase 3: an exception out of the run ends the watchdog with no notice.
+    "watchdog-run-dies-silently": (
+        "lib/qpg/watchdog.py",
+        "        except Exception as exc:  # noqa: BLE001 -- the last line of defence: a dead watchdog alerts nobody\n"
+        "            return self._failed(exc)\n",
+        "        except ZeroDivisionError as exc:\n            return self._failed(exc)\n",
+        ["test_watchdog_primary.PrimaryWatchdogTest"],
+    ),
     # Phase 3: the primary still opens the subscriber-era publisher connection.
     "watchdog-primary-reads-publisher": (
         "lib/qpg/watchdog.py",

@@ -153,6 +153,12 @@ RUNNING_BACKUP_GRACE_HOURS = hostcfg.BACKUP_LOCK_WAIT_SECS // 3600 + 12
 _HEAD_BYTES = 256
 
 
+def _finite(v) -> bool:
+    """A finite number within int64, as JSON gave it (a JSON int may have any length)."""
+    return (isinstance(v, int) and not isinstance(v, bool) and -2**63 < v < 2**63) or (
+        isinstance(v, float) and math.isfinite(v) and abs(v) < 2.0**63)
+
+
 def _head_digest(fh, size: int) -> str:
     fh.seek(0)
     return hashlib.sha256(fh.read(size)).hexdigest()
@@ -210,7 +216,10 @@ def dropped_wal_lines(path: str, marks: dict) -> tuple[list[tuple[float | None, 
                 continue
             line = raw.decode("utf-8", "replace").strip()
             m = _LOG_TIME.match(line)
-            at = time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")) if m else None
+            try:
+                at = time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")) if m else None
+            except (ValueError, OverflowError):
+                at = None  # a corrupt time: the drop is still recorded, at the time it is read
             found.append((at, line[:300]))
         head_len = min(end, _HEAD_BYTES)
         head = _head_digest(fh, head_len)
@@ -580,8 +589,9 @@ class Watchdog:
             target = self._last_completed_wal(last_completed)
         except self._ERRORS as exc:
             target = None
-            unknowns.append(f"the last completed WAL segment could not be read ({exc}), so the archive lag "
-                            "was not judged")
+            unknowns.append(f"the last completed WAL segment could not be read ({exc}), so "
+                            + ("no new lag clock could be started" if isinstance(behind.get(str(index)), dict)
+                               else "the archive lag was not judged"))
         waiting = behind.get(str(index))
         if isinstance(waiting, dict) and newest is not None and newest >= waiting.get("segment", ""):
             waiting = None  # met: re-arm on the current target below if still behind
@@ -930,10 +940,8 @@ class Watchdog:
         """Drop archiver entries a hand edit or a partial write left malformed,
         so a bad value cannot wedge a check at UNKNOWN for good. Returns why
         when a dropped entry could have held a drop (a log mark, the drop)."""
-        def num(v, low=None) -> bool:  # a finite number within int64 (a JSON int may have any length)
-            ok = (isinstance(v, int) and not isinstance(v, bool) and -2**63 < v < 2**63) or (
-                isinstance(v, float) and math.isfinite(v) and abs(v) < 2.0**63)
-            return ok and (low is None or v >= low)
+        def num(v, low=None) -> bool:
+            return _finite(v) and (low is None or v >= low)
 
         def when(v) -> bool:  # a timestamp this host could have written: not before 1970, not past tomorrow
             return num(v, 0) and v <= now + 86400
@@ -949,7 +957,8 @@ class Watchdog:
             lost.append("malformed pgbackrest_log_marks")
         for ino, mark in list((state.get("pgbackrest_log_marks") or {}).items()):
             if not (isinstance(mark, dict) and num(mark.get("offset"), 0) and num(mark.get("ino"))
-                    and num(mark.get("head_len", 0), 0) and isinstance(mark.get("head", ""), str)
+                    and num(mark.get("head_len", 0), 0) and mark.get("head_len", 0) <= _HEAD_BYTES
+                    and isinstance(mark.get("head", ""), str) and isinstance(mark.get("name"), str)
                     and num(mark.get("idle", 0), 0) and num(mark.get("size", 0), 0)):
                 del state["pgbackrest_log_marks"][ino]
                 lost.append(f"a malformed log mark ({ino})")
@@ -989,8 +998,9 @@ class Watchdog:
         path = self._state_path()
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         tmp = path + ".tmp"
+        text = json.dumps(state)  # the C encoder: no recursion limit on what json.load accepted
         with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(state, fh)
+            fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, path)
@@ -1019,6 +1029,46 @@ class Watchdog:
             return [Check("archiver", "UNKNOWN", f"could not read: {exc}")]
 
     def run(self) -> list[Check]:
+        """Every check, and a notice for each that is not OK. Nothing a check,
+        the state file or the notifier raises may end the run silently: it
+        becomes one UNKNOWN ``watchdog`` check, noticed at most once per
+        ``renotify_minutes`` (deduped in a sidecar, since the state may be
+        what failed)."""
+        try:
+            return self._run()
+        except Exception as exc:  # noqa: BLE001 -- the last line of defence: a dead watchdog alerts nobody
+            return self._failed(exc)
+
+    def _failed(self, exc: Exception) -> list[Check]:
+        why = f"{type(exc).__name__}: {exc}"[:300]
+        check = Check("watchdog", "UNKNOWN", f"the watchdog run failed ({why}); no check result is known. If "
+                      f"the state file {self._state_path()} is the cause, move it aside: the next run then "
+                      "reports an earlier dropped WAL as possibly forgotten")
+        log("watchdog-check", f"{check.name} {check.status}", detail=check.message)
+        sidecar = self._state_path() + ".failed"
+        now = self.clock()
+        renotify = 3600
+        try:
+            renotify = self.cfg.getint("watchdog", "renotify_minutes", 60) * 60
+            with open(sidecar, encoding="utf-8") as fh:
+                prior = json.loads(fh.read(4096))
+            at = prior.get("at")
+            if (prior.get("message") == check.message and type(at) in (int, float)
+                    and math.isfinite(at) and 0 <= now - at < renotify):
+                return [check]
+        except Exception as err:  # noqa: BLE001 -- no sidecar, or an unreadable one: notice
+            log("watchdog-failed-sidecar", f"{type(err).__name__}: {err}"[:300])
+        try:
+            self.notifier.notice(f"local/postgres watchdog {check.status}: {check.name}", check.message,
+                                 {"check": check.name, "status": check.status, "role": self.role})
+            with open(sidecar + ".tmp", "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"message": check.message, "at": now}))
+            os.replace(sidecar + ".tmp", sidecar)
+        except Exception as err:  # noqa: BLE001 -- a failed notice must not hide the check
+            log("watchdog-failed-notice", f"{type(err).__name__}: {err}"[:300])
+        return [check]
+
+    def _run(self) -> list[Check]:
         subscriber = self.role == "subscriber"
         checks = []
         if subscriber:
@@ -1051,7 +1101,7 @@ class Watchdog:
             key = f"{c.name}:{c.status}"
             prior = sent.get(key)
             at = prior.get("at") if isinstance(prior, dict) else None
-            if (isinstance(at, (int, float)) and not isinstance(at, bool) and prior.get("message") == c.message
+            if (_finite(at) and prior.get("message") == c.message
                     and 0 <= now - at < renotify):
                 fresh[key] = prior
                 continue

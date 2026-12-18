@@ -1294,6 +1294,109 @@ class PrimaryWatchdogTest(unittest.TestCase):
         self.assertNotIn("9", saved.get("archive_waiting", {}))
         self.assertIn("validation could not read", json.dumps(saved["dropped_wal"]))
 
+    def edit_state(self, change):
+        path = os.path.join(self.tmp, "state.json")
+        with open(path, encoding="utf-8") as fh:
+            state = json.load(fh)
+        change(state)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(state))
+
+    def test_50g5_hand_edited_marks_and_sent_times_never_silence_the_watchdog(self):
+        self.drop("2027-01-15 08:00:00")
+        self.run_checks()
+
+        def huge_head(state):
+            for mark in state["pgbackrest_log_marks"].values():
+                mark["head_len"] = 10**18
+
+        def nameless(state):
+            for mark in state["pgbackrest_log_marks"].values():
+                del mark["name"]
+
+        def huge_at(state):
+            for entry in state["sent"].values():
+                entry["at"] = 10**400
+
+        def deep(state):
+            nest = []
+            for _ in range(3000):
+                nest = [nest]
+            state["disabled_since"] = {"sub": nest}
+        for change in (huge_head, nameless, huge_at, deep):
+            with self.subTest(change=change.__name__):
+                self.edit_state(change)
+                self.now += 60
+                w = self.watchdog()
+                checks = {c.name: c for c in w.run()}
+                self.assertIn("free_space", checks)
+                self.assertIn("archiver.repo1", checks)
+                self.assertNotEqual(checks["archiver.dropped_wal"].status, "OK")
+                self.assertNotIn("could not read", checks["archiver.dropped_wal"].message)
+
+    def test_50g5b_a_nameless_mark_whose_file_is_gone_is_a_possible_drop(self):
+        self.run_checks()
+        self.edit_state(lambda state: [m.pop("name") for m in state["pgbackrest_log_marks"].values()])
+        os.remove(self.push_log)  # rotated and compressed away within the minute
+        with open(self.push_log, "w", encoding="utf-8") as fh:
+            fh.write("2027-01-15 07:00:00.000 P00   INFO: archive-push:async command begin\n")
+        self.now += 60
+        c = self.run_checks()["archiver.dropped_wal"]
+        self.assertEqual(c.status, "UNKNOWN", c.message)
+        self.assertNotIn("could not read", c.message)
+
+    def test_50g6_a_sent_time_ahead_of_the_clock_notices_again(self):
+        self.drop("2027-01-15 08:00:00")
+        self.run_checks()
+        self.edit_state(lambda state: [e.update(at=self.now + 3600) for e in state["sent"].values()])
+        self.now += 60
+        w = self.watchdog()
+        w.run()
+        self.assertIn("archiver.dropped_wal", json.dumps(w.notifier.sent))
+
+    def test_50g7_a_check_that_recurses_too_deep_is_unknown_and_the_family_reports(self):
+        wd = self.watchdog()
+        wd._dropped_wal = lambda *a: (_ for _ in ()).throw(RecursionError("maximum recursion depth exceeded"))
+        checks = {c.name: c for c in wd.run()}
+        self.assertEqual(checks["archiver.dropped_wal"].status, "UNKNOWN")
+        self.assertEqual(checks["archiver.repo1"].status, "OK")
+
+    def test_50g8_a_failed_run_is_one_unknown_noticed_once_per_renotify(self):
+        def boom():
+            raise MemoryError("cannot allocate")
+        notices = []
+        for minutes in (0, 1, 61):
+            self.now = NOW + minutes * 60
+            w = self.watchdog()
+            w._run = boom
+            checks = w.run()
+            self.assertEqual([(c.name, c.status) for c in checks], [("watchdog", "UNKNOWN")])
+            self.assertIn("MemoryError", checks[0].message)
+            notices.append(len(w.notifier.sent))
+        self.assertEqual(notices, [1, 0, 1])
+
+    def test_50g9_a_corrupt_time_on_a_drop_line_still_records_the_drop(self):
+        with open(self.push_log, "a", encoding="utf-8") as fh:
+            fh.write("2027-13-45 07:00:00.123 P00   WARN: dropped WAL file '000000010000000A000000F0' because "
+                     "archive queue exceeded 20GB\n")
+        c = self.run_checks()["archiver.dropped_wal"]
+        self.assertEqual(c.status, "ALERT", c.message)
+
+    def test_50g10_the_archiver_writes_only_the_keys_its_reset_knows(self):
+        self.drop("2027-01-15 08:00:00")
+        self.host.info[2] = info_json(max_wal="000000010000000A000000E0")
+        self.host.active["qontinui-pg-backup-diff-repo1.service"] = "activating"
+        self.run_checks()
+        os.replace(self.push_log, self.push_log + ".1")
+        self.cluster.last_completed = "000000010000000A000000FF"
+        for _ in range(3):
+            self.now += 60
+            self.run_checks()
+        with open(os.path.join(self.tmp, "state.json"), encoding="utf-8") as fh:
+            keys = set(json.load(fh)) - {"sent"}
+        self.assertLessEqual(keys, set(Watchdog._ARCHIVER_KEYS))
+        self.assertIn("live_log_absent", keys)
+
     def test_50g_a_malformed_backup_running_breaks_nothing(self):
         path = os.path.join(self.tmp, "state.json")
         for bad in (None, [], {"1": True}, {"1": ["weekly"]}, {"1": [["full"]]}, {"1": [{}]}):
