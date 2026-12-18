@@ -1194,6 +1194,10 @@ class PrimaryWatchdogTest(unittest.TestCase):
         c = self.run_checks()["archiver.repo1"]
         self.assertEqual(c.status, "UNKNOWN", c.message)  # a backup may be running: no age ALERT yet
         self.assertIn("backup units could not be read", c.message)
+        self.host.info[1] = info_json(backups=[("full", NOW - 8 * 86400 - 6 * HOUR), ("diff", NOW - HOUR)])
+        self.now += 4 * 60  # a full past 8 d but inside the widest grace: a full may be running
+        c = self.run_checks()["archiver.repo1"]
+        self.assertEqual(c.status, "UNKNOWN", c.message)
         self.host.info[1] = info_json(code=2)  # a bad stanza is still reported
         self.now += 4 * 60
         c = self.run_checks()["archiver.repo1"]
@@ -1204,9 +1208,35 @@ class PrimaryWatchdogTest(unittest.TestCase):
         self.assertEqual(c.status, "ALERT", c.message)
         self.assertIn("last backup", c.message)
 
+    def test_50f2_an_unreadable_wal_target_keeps_the_other_problems(self):
+        self.host.info[1] = info_json(code=2)
+        wd = self.watchdog()
+        wd._last_completed_wal = lambda memo: (_ for _ in ()).throw(ValueError("no admin connection"))
+        c = {c.name: c for c in wd.run()}["archiver.repo1"]
+        self.assertEqual(c.status, "ALERT", c.message)
+        self.assertIn("stanza status", c.message)
+        self.assertIn("archive lag was not judged", c.message)
+        self.host.info[1] = info_json()
+        self.now += 4 * 60
+        wd = self.watchdog()
+        wd._last_completed_wal = lambda memo: (_ for _ in ()).throw(ValueError("no admin connection"))
+        c = {c.name: c for c in wd.run()}["archiver.repo1"]
+        self.assertEqual(c.status, "UNKNOWN", c.message)
+
+    def test_50g2_a_state_the_validation_cannot_read_is_started_afresh(self):
+        self.drop("2027-01-15 08:00:00")
+        self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "ALERT")
+        self.now += 60
+        wd = self.watchdog()
+        wd._discard_malformed = lambda state, now: (_ for _ in ()).throw(TypeError("unhashable type: 'list'"))
+        checks = {c.name: c for c in wd.run()}
+        self.assertIn("archiver.repo1", checks)  # the family still reports, one check per signal
+        self.assertNotEqual(checks["archiver.dropped_wal"].status, "OK", checks["archiver.dropped_wal"].message)
+        self.assertIn("validation could not read", checks["archiver.dropped_wal"].message)
+
     def test_50g_a_malformed_backup_running_breaks_nothing(self):
         path = os.path.join(self.tmp, "state.json")
-        for bad in (None, [], {"1": True}, {"1": ["weekly"]}):
+        for bad in (None, [], {"1": True}, {"1": ["weekly"]}, {"1": [["full"]]}, {"1": [{}]}):
             with self.subTest(bad=bad):
                 self.run_checks()
                 with open(path, encoding="utf-8") as fh:
@@ -1219,6 +1249,8 @@ class PrimaryWatchdogTest(unittest.TestCase):
                 checks = self.run_checks()
                 self.assertIn("archiver.repo1", checks)
                 self.assertEqual(checks["archiver.dropped_wal"].status, "ALERT", checks["archiver.dropped_wal"].message)
+                # Only the bad key is dropped, not the whole state.
+                self.assertNotIn("validation could not read", checks["archiver.dropped_wal"].message)
                 with open(path, encoding="utf-8") as fh:
                     self.assertIsInstance(json.load(fh)["backup_running"], dict)
 
