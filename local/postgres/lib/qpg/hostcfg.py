@@ -67,11 +67,32 @@ def _template(name: str) -> str:
         return fh.read()
 
 
+def _positive_int(section: str, key: str, value: str) -> str:
+    """ASCII digits only: ``str.isdigit()`` also accepts ``²`` and ``٣``, which
+    ``int()`` then refuses (or reads) where nothing catches it."""
+    if not re.fullmatch(r"[0-9]+", value) or int(value) < 1:
+        raise ConfigError(f"[{section}] {key} = {value} is not a positive integer")
+    return value
+
+
+STANZA_RE = r"[A-Za-z0-9_-]+"
+
+
+def pgbackrest_stanza(cfg: Config, allow_placeholders: bool = False) -> str:
+    """The stanza reaches archive_command, the [stanza] header of pgbackrest.conf
+    and every backup unit's ExecStart, so it is one word: a newline or a space
+    in it would inject a line or an argument into each of them."""
+    stanza = _value(cfg, "pgbackrest", "stanza", allow_placeholders, "qontinui")
+    if not re.fullmatch(STANZA_RE, stanza):
+        raise ConfigError(f"[pgbackrest] stanza = {stanza!r}: only letters, digits, _ and -")
+    return stanza
+
+
 def render(cfg: Config, allow_placeholders: bool = False) -> list[Managed]:
     v = lambda s, k, d=None: _value(cfg, s, k, allow_placeholders, d)  # noqa: E731
     version, name = cluster(cfg)
     pgb = cfg.getbool("pgbackrest", "enabled", False)
-    stanza = cfg.get("pgbackrest", "stanza", fallback="qontinui") or "qontinui"
+    stanza = pgbackrest_stanza(cfg, allow_placeholders)
     values = {
         "marker": MARKER,
         "version": version,
@@ -151,8 +172,15 @@ VERIFY_TLS_KEYS = ("storage-verify-tls", "s3-verify-tls", "s3-verify-ssl", "azur
 # `accept-new` (trust on first use) -- the operator seeds known_hosts.
 SFTP_CHECK_TYPES = ("strict", "fingerprint")
 # Backups to different repositories of one stanza run one at a time: every
-# backup unit takes this lock (flock waits) before it starts pgBackRest.
-BACKUP_LOCK = "/run/lock/qontinui-pg-backup.lock"
+# backup unit takes this lock (flock waits) before it starts pgBackRest. It lives
+# in the units' own RuntimeDirectory (postgres-owned, 0700), not in the
+# world-writable /run/lock, where any local user could create or hold it first.
+BACKUP_LOCK_DIR = "qontinui-pg-backup"
+BACKUP_LOCK = f"/run/{BACKUP_LOCK_DIR}/backup.lock"
+# How long a backup waits for a sibling repository's run before its unit fails:
+# above the longest measured full backup (repo2, 10 h 27 min), so a slow run
+# queues the next one rather than failing it.
+BACKUP_LOCK_WAIT_SECS = 43200
 CONF_D = "/etc/pgbackrest/conf.d"
 
 
@@ -249,13 +277,10 @@ def pgbackrest_repos(cfg: Config, allow_placeholders: bool = False) -> list[Repo
                                   f"{' or '.join(SFTP_CHECK_TYPES)} (the host key is pinned, never trusted on use)")
             if check == "fingerprint" and "sftp-host-fingerprint" not in keys:
                 raise ConfigError(f"[{section}] sftp-host-key-check-type = fingerprint needs sftp-host-fingerprint")
-        process_max = v("process_max", cfg.get("pgbackrest", "process_max", fallback="4") or "4")
-        if not process_max.isdigit() or int(process_max) < 1:
-            raise ConfigError(f"[{section}] process_max = {process_max} is not a positive integer")
-        retention = v("retention_full_days",
-                      cfg.get("pgbackrest", "retention_full_days", fallback="35") or "35")
-        if not retention.isdigit() or int(retention) < 1:
-            raise ConfigError(f"[{section}] retention_full_days = {retention} is not a positive integer")
+        process_max = _positive_int(section, "process_max", v(
+            "process_max", cfg.get("pgbackrest", "process_max", fallback="4") or "4"))
+        retention = _positive_int(section, "retention_full_days", v(
+            "retention_full_days", cfg.get("pgbackrest", "retention_full_days", fallback="35") or "35"))
         repos.append(Repo(
             index=index, type=rtype, path=v("path"), options=options, process_max=process_max,
             full_on_calendar=v("full_on_calendar", cfg.get("pgbackrest", "full_on_calendar",
@@ -289,7 +314,7 @@ def render_pgbackrest(cfg: Config, values: dict, repos: list[Repo], allow_placeh
         "archive-async=y",
         f"archive-push-queue-max={v('archive_push_queue_max', '20GiB')}",
         "spool-path=/var/spool/pgbackrest",
-        f"process-max={v('process_max', '4')}",
+        f"process-max={_positive_int('pgbackrest', 'process_max', v('process_max', '4'))}",
         "compress-type=zst",
         "start-fast=y",
         "log-level-file=detail",
@@ -307,7 +332,8 @@ def _backup_units(repo: Repo, values: dict) -> list[Managed]:
     out = []
     for kind in ("full", "diff"):
         unit_values = dict(values, repo=repo.index, repo_type=repo.type, process_max=repo.process_max,
-                           backup_lock=BACKUP_LOCK,
+                           backup_lock=BACKUP_LOCK, backup_lock_dir=BACKUP_LOCK_DIR,
+                           backup_lock_wait=BACKUP_LOCK_WAIT_SECS,
                            oncalendar=repo.full_on_calendar if kind == "full" else repo.diff_on_calendar)
         for ext in ("service", "timer"):
             out.append(Managed(f"/etc/systemd/system/qontinui-pg-backup-{kind}-repo{repo.index}.{ext}",
@@ -348,13 +374,25 @@ def _secret_file_checks(path: str, want_keys: list[str], root: str) -> list[tupl
     return out
 
 
-def _indexed_repo_options(text: str) -> list[tuple[int, str]]:
+def _indexed_repo_options(text: str) -> list[tuple[int, str, str]]:
+    """(index, full option name, value) for every repoN-* line of a pgBackRest file."""
     found = []
     for raw in text.splitlines():
-        m = re.match(r"^\s*(repo([0-9]+)-[A-Za-z0-9-]+)\s*=", raw)
+        m = re.match(r"^\s*(repo([0-9]+)-[A-Za-z0-9-]+)\s*=\s*(.*?)\s*$", raw)
         if m:
-            found.append((int(m.group(2)), m.group(1)))
+            found.append((int(m.group(2)), m.group(1), m.group(3)))
     return found
+
+
+def _weakened(name: str, value: str) -> str | None:
+    """Why a repoN-* option turns a certificate or host-key check off, or None.
+    The validator's rule, applied to what pgBackRest will actually read."""
+    key = name.split("-", 1)[1]
+    if key in VERIFY_TLS_KEYS and value != "y":
+        return f"{name}={value} (only y: the store's TLS certificate is always verified)"
+    if key == "sftp-host-key-check-type" and value not in SFTP_CHECK_TYPES:
+        return f"{name}={value} (only {' or '.join(SFTP_CHECK_TYPES)}: the host key is pinned)"
+    return None
 
 
 def check_pgbackrest(cfg: Config, root: str, allow_placeholders: bool) -> list[tuple[bool, str]]:
@@ -393,16 +431,24 @@ def check_pgbackrest(cfg: Config, root: str, allow_placeholders: bool) -> list[t
     seen: dict[str, str] = {}
     stray: list[str] = []
     twice: list[str] = []
+    weak: list[str] = []
     for label, text in sources:
-        for index, key in _indexed_repo_options(text):
+        for index, key, value in _indexed_repo_options(text):
             if index not in enabled:
                 stray.append(f"{key} in {label}")
             if key in seen:
                 twice.append(f"{key} in {seen[key]} and {label}")
             seen[key] = label
+            why = _weakened(key, value)
+            if why:
+                weak.append(f"{why} in {label}")
     out.append((not stray, "no pgBackRest option names a repository that is not enabled"
                 + (f" — {', '.join(stray)} (move a retired repository's files out of {CONF_D})" if stray else "")))
     out.append((not twice, "no pgBackRest repository option is set twice" + (f" — {', '.join(twice)}" if twice else "")))
+    # Whoever wrote the file: a conf.d file the installer does not render is read
+    # by pgBackRest exactly like pgbackrest.conf.
+    out.append((not weak, "no pgBackRest file turns TLS verification or SFTP host-key checking off"
+                + (f" — {', '.join(weak)}" if weak else "")))
     return out
 
 

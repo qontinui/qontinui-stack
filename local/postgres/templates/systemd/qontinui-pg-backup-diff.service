@@ -10,7 +10,14 @@ User=postgres
 Group=postgres
 # One repository per run (pgBackRest backs up to one repository per invocation).
 # flock serialises the backups of every repository: they share one stanza, and a
-# slow repository's run must queue the next one, not fail it.
-ExecStart=/usr/bin/flock {backup_lock} /usr/bin/pgbackrest --stanza={stanza} --repo={repo} --process-max={process_max} --type=diff backup
+# slow repository's run must queue the next one, not fail it (the wait is bounded
+# above the longest full backup; a run that times out fails and the watchdog
+# reports it). The lock is in this unit's own runtime directory, which every
+# backup unit shares and none removes on stop (Preserve), so one unit ending
+# never unlinks the lock under a sibling that is still running.
+RuntimeDirectory={backup_lock_dir}
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+ExecStart=/usr/bin/flock -w {backup_lock_wait} {backup_lock} /usr/bin/pgbackrest --stanza={stanza} --repo={repo} --process-max={process_max} --type=diff backup
 NoNewPrivileges=yes
 PrivateTmp=yes

@@ -1,0 +1,332 @@
+"""The watchdog on a primary: archiving and backups are loud (plan
+2026-12-17-nilan-production-hardening-after-the-cutover, Phase 3).
+
+In the 2026-12-17 window every archive-push failed while a repository was over
+its storage cap and nothing alerted; worse, with archive-async a queue-max drop
+is reported to PostgreSQL as ARCHIVED, so pg_stat_archiver looks healthy while
+segments are lost. These tests drive ``Watchdog`` with a fake local cluster, a
+fake ``pgbackrest``/``systemctl`` and a fake clock -- no database, no root --
+so every alert path is shown to fire and to clear.
+"""
+
+from __future__ import annotations
+
+import configparser
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SRC = os.environ.get("QPG_SRC", os.path.dirname(HERE))
+sys.path.insert(0, os.path.join(SRC, "lib"))
+
+from qpg import config as qconfig  # noqa: E402
+from qpg.notify import Notifier  # noqa: E402
+from qpg.watchdog import Watchdog, dropped_wal_lines, repo_summary  # noqa: E402
+
+EXAMPLE = os.path.join(SRC, "qontinui-pg.conf.example")
+NOW = 1_800_000_000.0  # a fixed "now" (2027-01-15)
+HOUR = 3600
+SUBSCRIBER_ONLY = {"slot", "orphan_sync_slots", "apply_lag", "follower", "replica_identity", "reverse"}
+CURRENT_DONE = "000000010000000A000000FE"  # the last completed segment the fake cluster reports
+
+
+class FakeCluster:
+    """The local cluster's admin connection: pg_stat_archiver and the WAL position."""
+
+    def __init__(self):
+        self.archiver = ["0", "", "2027-01-15 07:59:00+00", "false"]
+        self.last_completed = CURRENT_DONE
+        self.queries: list[str] = []
+
+    def rows(self, sql: str, canonical: bool = False):
+        self.queries.append(sql)
+        if "pg_stat_archiver" in sql:
+            return [list(self.archiver)]
+        raise AssertionError(f"unexpected query: {sql}")
+
+    def scalar(self, sql: str):
+        self.queries.append(sql)
+        if "pg_walfile_name" in sql:
+            return self.last_completed
+        raise AssertionError(f"unexpected scalar: {sql}")
+
+
+def info_json(stanza="qontinui", max_wal=CURRENT_DONE, backups=None, code=0):
+    if backups is None:
+        backups = [("full", NOW - 2 * 86400), ("diff", NOW - 2 * HOUR)]
+    return json.dumps([{
+        "name": stanza,
+        "status": {"code": code, "message": "ok" if code == 0 else "error"},
+        "archive": [{"id": "16-1", "min": "000000010000000100000001", "max": max_wal}],
+        "backup": [{"type": t, "label": f"b{i}", "timestamp": {"start": int(stop - 600), "stop": int(stop)}}
+                   for i, (t, stop) in enumerate(backups)],
+    }])
+
+
+class FakeHost:
+    """``pgbackrest info`` and ``systemctl show`` as the watchdog runs them."""
+
+    def __init__(self):
+        self.info = {1: info_json(), 2: info_json()}
+        self.info_rc = {1: 0, 2: 0}
+        self.results = {}  # unit -> Result
+        self.calls: list[list[str]] = []
+
+    def __call__(self, argv):
+        self.calls.append(argv)
+        if argv[0] == "pgbackrest":
+            repo = int(next(a for a in argv if a.startswith("--repo="))[len("--repo="):])
+            return subprocess.CompletedProcess(argv, self.info_rc[repo], self.info[repo], "repo unreachable")
+        if argv[0] == "systemctl":
+            unit = argv[-1]
+            result = self.results.get(unit, "success")
+            load = "not-found" if result == "missing" else "loaded"
+            return subprocess.CompletedProcess(argv, 0, f"LoadState={load}\nResult={result}\n", "")
+        raise AssertionError(f"unexpected command {argv}")
+
+    def info_calls(self) -> int:
+        return sum(1 for a in self.calls if a[0] == "pgbackrest")
+
+
+class PrimaryWatchdogTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="qpg-watchdog-")
+        self.logs = os.path.join(self.tmp, "pgbackrest-log")
+        os.makedirs(self.logs)
+        self.push_log = os.path.join(self.logs, "qontinui-archive-push-async.log")
+        with open(self.push_log, "w", encoding="utf-8") as fh:
+            fh.write("2027-01-15 06:00:00.000 P00   INFO: archive-push:async command begin\n")
+        self.now = NOW
+        self.cluster = FakeCluster()
+        self.host = FakeHost()
+        self.conf = os.path.join(self.tmp, "qontinui-pg.conf")
+        self.write_config({})
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def write_config(self, overrides: dict):
+        p = configparser.ConfigParser(interpolation=None)
+        p.optionxform = str
+        p.read(EXAMPLE, encoding="utf-8")
+        values = {
+            ("watchdog", "role"): "primary",
+            ("watchdog", "state_file"): os.path.join(self.tmp, "state.json"),
+            ("watchdog", "pgbackrest_log_dir"): self.logs,
+            ("cluster", "data_directory"): self.tmp,
+            ("watchdog", "free_space_floor_gb"): "0",
+            ("pgbackrest", "enabled"): "true",
+            ("pgbackrest.repo1", "sftp-host"): "10.0.0.1",
+            ("pgbackrest.repo2", "sftp-host"): "100.64.0.20",
+        }
+        values.update(overrides)
+        for (section, key), value in values.items():
+            if value is None:
+                p.remove_option(section, key)
+            else:
+                p.set(section, key, value)
+        with open(self.conf, "w", encoding="utf-8") as fh:
+            p.write(fh)
+
+    def watchdog(self) -> Watchdog:
+        cfg = qconfig.load(self.conf)
+        w = Watchdog(cfg, Notifier(cfg, force_dry_run=True), runner=self.host, clock=lambda: self.now)
+        w.admin = self.cluster
+        return w
+
+    def run_checks(self) -> dict:
+        return {c.name: c for c in self.watchdog().run()}
+
+    def drop(self, when: str):
+        with open(self.push_log, "a", encoding="utf-8") as fh:
+            fh.write(f"{when}.123 P00   WARN: dropped WAL file '000000010000000A000000F0' because archive "
+                     "queue exceeded 20GB\n")
+
+    # -- role -------------------------------------------------------------------
+    def test_01_primary_opens_no_publisher_and_skips_subscriber_checks(self):
+        # The example's [publisher] dsn still holds REPLACE_ME: reading it would raise.
+        w = self.watchdog()
+        self.assertIsNone(w.pub)
+        names = {c.name for c in w.run()}
+        self.assertFalse(names & SUBSCRIBER_ONLY, names)
+        self.assertEqual(names, {"free_space", "archiver", "archiver.repo1", "archiver.repo2",
+                                 "archiver.dropped_wal"})
+
+    def test_02_subscriber_is_still_the_default(self):
+        self.write_config({("watchdog", "role"): None})
+        with self.assertRaises(qconfig.ConfigError) as ctx:
+            Watchdog(qconfig.load(self.conf), Notifier(force_dry_run=True))
+        self.assertIn("[publisher] dsn", str(ctx.exception))
+
+    def test_03_an_unknown_role_is_refused(self):
+        self.write_config({("watchdog", "role"): "replica"})
+        with self.assertRaises(qconfig.ConfigError):
+            self.watchdog()
+
+    # -- healthy ------------------------------------------------------------------
+    def test_10_healthy_is_all_ok_and_notices_nothing(self):
+        w = self.watchdog()
+        checks = {c.name: c for c in w.run()}
+        for name, c in checks.items():
+            self.assertEqual(c.status, "OK", f"{name}: {c.message}")
+        self.assertEqual(w.notifier.sent, [])
+
+    def test_11_pgbackrest_not_enabled_is_one_ok(self):
+        self.write_config({("pgbackrest", "enabled"): "false"})
+        checks = self.run_checks()
+        self.assertEqual(checks["archiver"].status, "OK")
+        self.assertNotIn("archiver.repo1", checks)
+        self.assertEqual(self.host.calls, [])
+
+    # -- (a) pg_stat_archiver -----------------------------------------------------------
+    def test_20_archive_failure_newer_than_success_alerts(self):
+        self.cluster.archiver = ["7", "2027-01-15 08:00:00+00", "2027-01-15 07:00:00+00", "true"]
+        self.assertEqual(self.run_checks()["archiver"].status, "ALERT")
+
+    # -- (b) dropped WAL ----------------------------------------------------------------
+    def test_30_a_dropped_wal_alerts_until_every_repo_has_a_newer_backup(self):
+        self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "OK")
+        drop_at = time.localtime(NOW - HOUR)  # after both repositories' last backup began
+        self.drop(time.strftime("%Y-%m-%d %H:%M:%S", drop_at))
+        w = self.watchdog()
+        c = {c.name: c for c in w.run()}["archiver.dropped_wal"]
+        self.assertEqual(c.status, "ALERT", c.message)
+        self.assertIn("repo1, repo2", c.message)
+        self.assertIn("000000010000000A000000F0", c.message)
+        self.assertTrue([n for n in w.notifier.sent if "dropped_wal" in n["title"]], "no notice was sent")
+        # Sticky: no new log line, still an alert (pg_stat_archiver says all is well).
+        self.now += 5 * 60
+        self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "ALERT")
+        # repo1 takes a backup begun after the drop; repo2 has not.
+        self.host.info[1] = info_json(backups=[("full", NOW - 2 * 86400), ("diff", NOW - HOUR + 900)])
+        self.now += 4 * 60  # past repo_check_minutes, so info is read again
+        c = self.run_checks()["archiver.dropped_wal"]
+        self.assertEqual(c.status, "ALERT")
+        self.assertIn("repo2", c.message)
+        self.assertNotIn("repo1", c.message.split("completes on", 1)[1])
+        self.host.info[2] = info_json(backups=[("full", NOW - 2 * 86400), ("diff", NOW - HOUR + 900)])
+        self.now += 4 * 60
+        self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "OK")
+        self.now += 4 * 60
+        self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "OK", "a cleared drop came back")
+
+    def test_31_a_drop_already_behind_a_newer_backup_does_not_alert(self):
+        old = time.localtime(NOW - 30 * 86400)
+        self.drop(time.strftime("%Y-%m-%d %H:%M:%S", old))
+        self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "OK")
+
+    def test_32_a_rotated_log_is_read_from_its_start(self):
+        # Long enough that the new file passes the old offset: only the inode tells.
+        with open(self.push_log, "a", encoding="utf-8") as fh:
+            fh.write("2027-01-15 06:00:01.000 P00   INFO: pushed WAL file '000000010000000A000000E1'\n" * 3)
+        self.run_checks()
+        os.replace(self.push_log, self.push_log + ".1")
+        with open(self.push_log, "w", encoding="utf-8") as fh:
+            fh.write("2027-01-15 06:00:00.000 P00   INFO: archive-push:async command begin\n" * 2)
+        self.drop(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(NOW - 60)))
+        self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "ALERT")
+
+    def test_33_no_archive_push_log_is_unknown(self):
+        os.remove(self.push_log)
+        self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "UNKNOWN")
+
+    # -- (c) archive freshness per repository -------------------------------------------
+    def test_40_a_repo_missing_completed_segments_alerts_after_the_limit(self):
+        self.host.info[2] = info_json(max_wal="000000010000000A000000E0")
+        checks = self.run_checks()
+        self.assertEqual(checks["archiver.repo2"].status, "OK", "under the 10 min limit")
+        self.assertEqual(checks["archiver.repo1"].status, "OK")
+        self.now += 11 * 60
+        checks = self.run_checks()
+        self.assertEqual(checks["archiver.repo2"].status, "ALERT", checks["archiver.repo2"].message)
+        self.assertIn("000000010000000A000000E0", checks["archiver.repo2"].message)
+        self.assertEqual(checks["archiver.repo1"].status, "OK")
+        # Archiving catches up: the alert clears and the clock resets.
+        self.host.info[2] = info_json()
+        self.now += 4 * 60
+        self.assertEqual(self.run_checks()["archiver.repo2"].status, "OK")
+
+    def test_41_an_idle_database_never_alerts(self):
+        # No segment completed since the repository's newest: nothing is missing.
+        self.cluster.last_completed = CURRENT_DONE
+        for _ in range(5):
+            self.now += 30 * 60
+            self.assertEqual(self.run_checks()["archiver.repo1"].status, "OK")
+
+    def test_42_info_is_read_at_most_every_repo_check_minutes(self):
+        self.run_checks()
+        self.assertEqual(self.host.info_calls(), 2)
+        self.now += 60
+        self.run_checks()
+        self.assertEqual(self.host.info_calls(), 2, "info was re-read inside repo_check_minutes")
+        self.now += 3 * 60
+        self.run_checks()
+        self.assertEqual(self.host.info_calls(), 4)
+
+    def test_43_unreadable_info_is_unknown_for_that_repo_only(self):
+        self.host.info_rc[2] = 1
+        checks = self.run_checks()
+        self.assertEqual(checks["archiver.repo2"].status, "UNKNOWN")
+        self.assertIn("repo unreachable", checks["archiver.repo2"].message)
+        self.assertEqual(checks["archiver.repo1"].status, "OK")
+
+    def test_44_a_bad_stanza_status_alerts(self):
+        self.host.info[1] = info_json(code=2)
+        self.assertEqual(self.run_checks()["archiver.repo1"].status, "ALERT")
+
+    # -- (d) backups -----------------------------------------------------------------------
+    def test_50_an_old_backup_alerts(self):
+        self.host.info[1] = info_json(backups=[("full", NOW - 2 * 86400), ("diff", NOW - 27 * HOUR)])
+        c = self.run_checks()["archiver.repo1"]
+        self.assertEqual(c.status, "ALERT")
+        self.assertIn("older than 26 h", c.message)
+
+    def test_51_an_old_full_alerts(self):
+        self.host.info[1] = info_json(backups=[("full", NOW - 9 * 86400), ("diff", NOW - HOUR)])
+        c = self.run_checks()["archiver.repo1"]
+        self.assertEqual(c.status, "ALERT")
+        self.assertIn("last full backup", c.message)
+        self.host.info[2] = info_json(backups=[])
+        self.now += 4 * 60  # past repo_check_minutes
+        c = self.run_checks()["archiver.repo2"]
+        self.assertIn("last backup never", c.message)
+
+    def test_52_a_failed_backup_unit_alerts(self):
+        self.host.results["qontinui-pg-backup-diff-repo2.service"] = "exit-code"
+        c = self.run_checks()["archiver.repo2"]
+        self.assertEqual(c.status, "ALERT")
+        self.assertIn("qontinui-pg-backup-diff-repo2.service last run Result=exit-code", c.message)
+        self.host.results["qontinui-pg-backup-full-repo1.service"] = "missing"
+        self.assertIn("is not installed", self.run_checks()["archiver.repo1"].message)
+
+
+class ParsingTest(unittest.TestCase):
+    def test_repo_summary(self):
+        s = repo_summary("qontinui", info_json(backups=[("full", 100), ("diff", 300), ("incr", 200)]))
+        self.assertEqual(s["last_backup"], 300)
+        self.assertEqual(s["last_backup_start"], 300 - 600)
+        self.assertEqual(s["last_full"], 100)
+        self.assertEqual(s["max_wal"], CURRENT_DONE)
+        with self.assertRaises(ValueError):
+            repo_summary("other", info_json())
+
+    def test_dropped_wal_lines_reads_from_the_offset(self):
+        with tempfile.NamedTemporaryFile("w", delete=False, suffix=".log") as fh:
+            fh.write("2027-01-15 06:00:00.000 P00   WARN: dropped WAL file 'A' because archive queue exceeded 1GB\n")
+        try:
+            found, mark = dropped_wal_lines(fh.name, None)
+            self.assertEqual(len(found), 1)
+            self.assertIsNotNone(found[0][0])
+            self.assertEqual(dropped_wal_lines(fh.name, mark), ([], mark))
+        finally:
+            os.unlink(fh.name)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -18,15 +18,26 @@
 #                                     and fstab entries, and mount it at /data/prod.
 #                                     Idempotent; refuses if /data is not mounted.
 #   install.sh --check                read-only verdict; exit 1 on any FAIL. It
+#                                     prints the commit $OPT was installed from
+#                                     ($OPT/INSTALLED_FROM) and
 #                                     includes the production-deploy runners
 #                                     (deploy-runner/install-deploy-runner.sh
 #                                     --check), reported as INFO until installed.
 #                                     Those rows need root: without it they
 #                                     read UNKNOWN and --check exits 1.
+#   install.sh --check --expect-commit <sha>
+#                                     also FAIL unless $OPT was installed from
+#                                     exactly <sha> (clean) and its local/prod and
+#                                     object-store equal `git archive <sha>`, naming
+#                                     every differing file. Run it before anything
+#                                     from $OPT (local/prod/README.md). A <sha> this
+#                                     clone does not have is exit 2: UNKNOWN, never
+#                                     a pass -- fetch it first.
 #   install.sh --uninstall [--dry-run] remove the units and /opt/qontinui-prod;
 #                                     never touches /data/prod, the volume or data
 #
-# Exit codes: 0 ok; 1 --check found a failure; 2 usage/precondition refused.
+# Exit codes: 0 ok; 1 --check found a failure; 2 usage/precondition refused
+# (including an --expect-commit this clone cannot resolve).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -49,21 +60,36 @@ VOL_MAP=qontinui-prod
 VOL_MNT=/data/prod
 PASS_FILE=/root/qontinui-prod-luks-offline-passphrase.txt
 
-MODE=install DRY=0 ENABLE=0 VOL_GB=1500
+MODE=install DRY=0 ENABLE=0 VOL_GB=1500 EXPECT=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) DRY=1 ;;
     --enable) ENABLE=1 ;;
     --check) MODE=check ;;
+    --expect-commit) [ -n "${2:-}" ] || { echo "install.sh: --expect-commit needs a sha" >&2; exit 2; }; EXPECT="$2"; shift ;;
     --uninstall) MODE=uninstall ;;
     --prepare-volume) MODE=volume; if [ "${2:-}" ] && [ "${2#-}" = "$2" ]; then VOL_GB="$2"; shift; fi ;;
-    -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,40p' "$0"; exit 0 ;;
     *) echo "install.sh: unknown argument $1" >&2; exit 2 ;;
   esac
   shift
 done
 
 die() { echo "install.sh: $*" >&2; exit 2; }
+[ -z "$EXPECT" ] || [ "$MODE" = check ] || die "--expect-commit is a --check option"
+# Tests point --check at a staged tree; nothing else reads this variable.
+if [ "$MODE" = check ]; then OPT="${QONTINUI_PROD_OPT:-$OPT}"; fi
+# The clone may belong to the operator while this runs as root: name it safe
+# for this one call instead of tripping git's ownership check.
+git_repo() { git -c safe.directory="$REPO" -C "$REPO" "$@"; }
+# What INSTALLED_FROM records: the commit, plus " dirty" when the two copied
+# trees differ from it (a modified or untracked file in either).
+installed_from() {
+  local head
+  head="$(git_repo rev-parse HEAD 2>/dev/null)" || { echo unknown; return; }
+  if [ -n "$(git_repo status --porcelain -- local/prod object-store 2>/dev/null)" ]; then echo "$head dirty"
+  else echo "$head"; fi
+}
 say() { echo "==> $*"; }
 run() { if [ "$DRY" = 1 ]; then echo "+ (dry-run) $*"; else "$@"; fi; }
 on_crypt() { local src; src="$(findmnt -no SOURCE -T "$1" 2>/dev/null | head -1)"; [ -n "$src" ] && lsblk -nso TYPE "$src" 2>/dev/null | grep -qx crypt; }
@@ -121,6 +147,12 @@ install_all() {
   # clone's group-writable bits are dropped right after.
   run cp -a --no-preserve=ownership "$HERE" "$OPT.new/local/prod"
   run cp -a --no-preserve=ownership "$REPO/object-store" "$OPT.new/object-store"
+  # Which commit this is, so `--check --expect-commit` can tell a stale install
+  # from the one a rehearsal was signed off on.
+  local from; from="$(installed_from)"
+  say "installed from $from"
+  if [ "$DRY" = 1 ]; then echo "+ (dry-run) write $OPT.new/INSTALLED_FROM: $from"
+  else echo "$from" > "$OPT.new/INSTALLED_FROM"; fi
   run chown -R root:root "$OPT.new"
   run chmod -R go-w "$OPT.new"
   run rm -rf "$OPT.old"
@@ -194,8 +226,14 @@ check() {
     eq "$(docker network inspect -f '{{range .IPAM.Config}}{{.Subnet}}{{end}}' "$NET" 2>/dev/null)" "$SUBNET"
   verdict "$VOL_MNT/secrets is 0700" "$VOL_MNT/secrets missing or not 0700" \
     eq "$(stat -c %a "$VOL_MNT/secrets" 2>/dev/null)" 700
-  verdict "$OPT matches this checkout" "$OPT differs from this checkout (re-run install.sh)" \
+  if [ -s "$OPT/INSTALLED_FROM" ]; then echo "INFO $OPT installed from $(head -1 "$OPT/INSTALLED_FROM")"
+  else echo "INFO $OPT has no INSTALLED_FROM (installed before it was recorded): its commit is UNKNOWN"; fi
+  # Both trees install_all copies, not only local/prod.
+  verdict "$OPT/local/prod matches this checkout" "$OPT/local/prod differs from this checkout (re-run install.sh)" \
     diff -rq "$HERE" "$OPT/local/prod"
+  verdict "$OPT/object-store matches this checkout" "$OPT/object-store differs from this checkout (re-run install.sh)" \
+    diff -rq "$REPO/object-store" "$OPT/object-store"
+  if [ -n "$EXPECT" ]; then expect_commit; fi
   if [ -s "$VOL_MNT/secrets/compose.env" ]; then
     verdict "compose config resolves with compose.env" "compose config does not resolve" \
       docker compose -f "$OPT/local/prod/docker-compose.yml" --env-file "$VOL_MNT/secrets/compose.env" config -q
@@ -215,6 +253,26 @@ check() {
   return "$rc"
 }
 
+# --expect-commit: $OPT against the commit itself, not against whatever this
+# checkout's working tree holds. Called from check(), so ok/bad are its own.
+expect_commit() {
+  local tmp stamp line t n=0
+  tmp="$(mktemp -d)"
+  if ! git_repo archive "$SHA" local/prod object-store | tar -x -C "$tmp"; then
+    rm -rf "$tmp"; bad "cannot extract local/prod and object-store at $SHA"; return
+  fi
+  stamp="$(head -1 "$OPT/INSTALLED_FROM" 2>/dev/null || true)"
+  if [ "$stamp" = "$SHA" ]; then ok "$OPT was installed from $SHA"
+  else bad "$OPT was installed from ${stamp:-an unrecorded commit}, not $SHA"; fi
+  for t in local/prod object-store; do
+    while IFS= read -r line; do bad "$line"; n=$((n + 1)); done \
+      < <(diff -rq "$tmp/$t" "$OPT/$t" 2>&1 | sed "s#$tmp/#${SHA:0:12}:#g")
+  done
+  rm -rf "$tmp"
+  if [ "$n" = 0 ]; then ok "$OPT/local/prod and $OPT/object-store equal $SHA"
+  else bad "$n file(s) under $OPT differ from $SHA (listed above)"; fi
+}
+
 uninstall() {
   for u in qontinui-prod-logical-dump.timer qontinui-prod.service; do run systemctl disable --now "$u" 2>/dev/null || true; done
   for u in "${UNITS[@]}"; do run rm -f "/etc/systemd/system/$u"; done
@@ -222,6 +280,13 @@ uninstall() {
   run rm -rf "$OPT"
   say "uninstalled; $VOL_MNT, the volume, the docker network and all data are untouched"
 }
+
+# Resolved before any check runs: a sha this clone lacks is UNKNOWN (exit 2).
+SHA=""
+if [ -n "$EXPECT" ]; then
+  SHA="$(git_repo rev-parse --verify --quiet "$EXPECT^{commit}")" ||
+    die "--expect-commit $EXPECT: no such commit in $REPO (UNKNOWN, not a pass: git fetch, then re-run)"
+fi
 
 case "$MODE" in
   volume) prepare_volume ;;

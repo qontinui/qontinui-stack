@@ -83,6 +83,10 @@ window_hours = 24
 reverse_dsn =
 
 [watchdog]
+# subscriber: the logical-replication era (slot, lag, follower, replica identity
+# and reverse read the [publisher]). primary: production is served from this
+# host; only free space and archiving/backups are watched, no publisher is read.
+role = subscriber
 retained_wal_alert_bytes = 2147483648
 lag_alert_seconds = 1800
 follower_lag_alert_seconds = 1800
@@ -94,6 +98,17 @@ allocated_storage_cmd =
 # A6: the reverse subscription on RDS during D8's window.
 reverse_dsn =
 reverse_subscription =
+# Archiving and backups, per enabled [pgbackrest.repoN] (with [pgbackrest]
+# enabled): a completed WAL segment missing from a repository this long, its last
+# backup this old, its last full this old.
+archive_max_lag_minutes = 10
+backup_max_age_hours = 26
+full_backup_max_age_days = 8
+# `pgbackrest info` per repository is an SFTP round trip: read this often.
+repo_check_minutes = 3
+# Where pgBackRest writes <stanza>-archive-push*.log (a queue-max drop is logged
+# there, while PostgreSQL is told the segment was archived).
+pgbackrest_log_dir = /var/log/pgbackrest
 
 [partitions]
 # D9: on once lane D's conversion has replayed here; off again at cutover.

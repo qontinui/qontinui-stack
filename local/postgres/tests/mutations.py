@@ -314,6 +314,50 @@ MUTATIONS = {
         "",
         ["test_installer.PgBackRestReposTest"],
     ),
+    # 2026-12-17 hardening, Phase 1: --check stops reading option VALUES, so a
+    # planted conf.d file can turn TLS verification off unseen.
+    "check-ignores-tls-off": (
+        "lib/qpg/hostcfg.py",
+        '    if key in VERIFY_TLS_KEYS and value != "y":\n',
+        "    if False:\n",
+        ["test_installer.PgBackRestReposTest.test_15_a_planted_conf_d_file_that_turns_checks_off_fails_check"],
+    ),
+    # Phase 1: a stanza with a newline reaches archive_command and the units.
+    "stanza-unvalidated": (
+        "lib/qpg/hostcfg.py",
+        "    if not re.fullmatch(STANZA_RE, stanza):\n",
+        "    if False:\n",
+        ["test_installer.PgBackRestReposTest.test_05e_stanza_is_one_word"],
+    ),
+    # Phase 1: str.isdigit() back, which accepts "²" and "٣".
+    "isdigit-numbers": (
+        "lib/qpg/hostcfg.py",
+        'if not re.fullmatch(r"[0-9]+", value) or int(value) < 1:',
+        "if not value.isdigit() or int(value) < 1:",
+        ["test_installer.PgBackRestReposTest.test_05c_retention_days_must_be_a_positive_integer"],
+    ),
+    # Phase 3: the watchdog stops reading pgBackRest's dropped-WAL warning, the
+    # one signal of a queue-max drop (pg_stat_archiver calls it archived).
+    "watchdog-ignores-dropped-wal": (
+        "lib/qpg/watchdog.py",
+        "            if DROPPED_WAL.encode() not in raw:\n",
+        "            if True:\n",
+        ["test_watchdog_primary.PrimaryWatchdogTest"],
+    ),
+    # Phase 3: a repository missing completed WAL never alerts.
+    "watchdog-repo-behind-silent": (
+        "lib/qpg/watchdog.py",
+        "            if now - since > limit:\n",
+        "            if False:\n",
+        ["test_watchdog_primary.PrimaryWatchdogTest"],
+    ),
+    # Phase 3: the primary still opens the subscriber-era publisher connection.
+    "watchdog-primary-reads-publisher": (
+        "lib/qpg/watchdog.py",
+        'self.pub = cfg.publisher("qontinui-pg-watchdog") if self.role == "subscriber" else None',
+        'self.pub = cfg.publisher("qontinui-pg-watchdog")',
+        ["test_watchdog_primary.PrimaryWatchdogTest"],
+    ),
     # D6: a NULL read becomes a zero instead of an error.
     "seqsync-null-is-zero": (
         "lib/qpg/seqsync.py",
