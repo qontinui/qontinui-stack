@@ -108,6 +108,18 @@ MAX_RANK = 64
 _ISO_TIME = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
 
 
+def _shape(text: str) -> str:
+    """An error's text with its numbers and addresses masked: what a repeat notice
+    of a read failure is compared on (psql's "Failed on request of size N")."""
+    return re.sub(r"0x[0-9a-fA-F]+|\d+", "#", text)[:300]
+
+
+def _unreadable(name: str, exc: BaseException, what: str = "could not read") -> Check:
+    """The UNKNOWN for a value that could not be read, deduped on the error's shape."""
+    text = f"{what}: {type(exc).__name__}: {exc}"
+    return Check(name, "UNKNOWN", text[:600], dedupe=_shape(text))
+
+
 def _stable(text: str) -> str:
     """A message with its WAL segment names and times taken out: what a repeat
     notice is compared on when only the progress inside it moved."""
@@ -324,7 +336,7 @@ class Watchdog:
         try:
             return fn()
         except Exception as exc:  # noqa: BLE001 -- one check's failure must never take another's result
-            return Check(name, "UNKNOWN", f"could not read: {type(exc).__name__}: {exc}"[:600])
+            return _unreadable(name, exc)
 
     # -- the checks ------------------------------------------------------------
     def check_slot(self) -> Check:
@@ -461,7 +473,7 @@ class Watchdog:
             stanza = hostcfg.pgbackrest_stanza(self.cfg)
             repos = hostcfg.pgbackrest_repos(self.cfg)
         except ConfigError as exc:
-            return checks + [Check("archiver.repos", "UNKNOWN", f"cannot list the repositories: {exc}")]
+            return checks + [_unreadable("archiver.repos", exc, "cannot list the repositories")]
         writable = True
         try:
             state = self._state()
@@ -469,8 +481,9 @@ class Watchdog:
             # The file may be intact: work from an empty state (every log is then
             # re-read from its start, which finds any drop again) and leave it alone.
             state, writable = {}, False
-            checks.append(Check("archiver.state", "UNKNOWN", f"cannot read the watchdog state ({exc}); "
-                                "the archive checks ran without it and it was left untouched"))
+            text = (f"cannot read the watchdog state ({exc}); "
+                    "the archive checks ran without it and it was left untouched")
+            checks.append(Check("archiver.state", "UNKNOWN", text, dedupe=_shape(text)))
         try:
             lost = self._discard_malformed(state, self.clock())
         except self._ERRORS as exc:
@@ -495,7 +508,7 @@ class Watchdog:
                 summaries[repo.index] = self._repo_info(stanza, repo.index, state)
             except Exception as exc:  # noqa: BLE001 -- as _guard
                 summaries[repo.index] = None
-                checks.append(Check(name, "UNKNOWN", f"could not read pgbackrest info: {type(exc).__name__}: {exc}"))
+                checks.append(_unreadable(name, exc, "could not read pgbackrest info"))
                 continue
             checks.append(self._guard(name, lambda r=repo, u=units: self._repo_check(
                 r.index, summaries[r.index], state, last_completed, u)))
@@ -509,21 +522,26 @@ class Watchdog:
                 self._save_state(state)
             except OSError as exc:
                 writable = False
-                checks.append(Check("archiver.state", "UNKNOWN", f"cannot save the watchdog state ({exc}): a "
-                                    "dropped WAL seen now is not remembered past this run"))
+                text = (f"cannot save the watchdog state ({exc}): a "
+                        "dropped WAL seen now is not remembered past this run")
+                checks.append(Check("archiver.state", "UNKNOWN", text, dedupe=_shape(text)))
         if not writable:
             # The lag clock lives in the state: a repository whose clock started in
             # this run restarts it every run while the state is not kept, so it
             # could never alert. A clock loaded from disk is still running.
             prefix = "archiver.repo"
+            # Compared without the OK message before it, which names the moving newest WAL.
             checks = [Check(c.name, "UNKNOWN", f"{c.message}; behind, and the lag clock cannot be kept without "
-                            "the watchdog state")
+                            "the watchdog state",
+                            dedupe=f"{c.name}: behind, and the lag clock cannot be kept without the watchdog state")
                       if c.name.startswith(prefix) and c.status == "OK" and c.name[len(prefix):] in self._lag_armed
                       else c for c in checks]
             # Likewise the missing-live-log clock: restarted every run, it could
             # never see WAL pushed unlogged.
             checks = [Check(c.name, "UNKNOWN", f"{c.message}; the live log is missing, and whether WAL is pushed "
-                            "unlogged cannot be followed without the watchdog state")
+                            "unlogged cannot be followed without the watchdog state",
+                            dedupe=f"{c.name}: the live log is missing, and whether WAL is pushed unlogged cannot "
+                            "be followed without the watchdog state")
                       if c.name == "archiver.dropped_wal" and c.status == "OK" and self._absence_armed else c
                       for c in checks]
         return checks
@@ -624,16 +642,17 @@ class Watchdog:
         behind = state.setdefault("archive_waiting", {})
         lag_limit = self.cfg.getint("watchdog", "archive_max_lag_minutes", 10) * 60
         newest = summary["max_wal"]
-        unknowns = []  # what could not be read: never OK, an ALERT when anything else is wrong
-        unknown_tags = []  # the same, without the error text, which may differ every run
+        # What could not be read: never OK, an ALERT when anything else is wrong.
+        # Each is (tag, text): compared on the tag, as the error text may differ every run.
+        unknowns: list[tuple[str, str]] = []
         try:
             target = self._last_completed_wal(last_completed)
         except self._ERRORS as exc:
             target = None
-            unknown_tags.append("unknown: the last completed WAL segment")
-            unknowns.append(f"the last completed WAL segment could not be read ({exc}), so "
-                            + ("no new lag clock could be started" if isinstance(behind.get(str(index)), dict)
-                               else "the archive lag was not judged"))
+            unknowns.append(("unknown: the last completed WAL segment",
+                             f"the last completed WAL segment could not be read ({exc}), so "
+                             + ("no new lag clock could be started" if isinstance(behind.get(str(index)), dict)
+                                else "the archive lag was not judged")))
         waiting = behind.get(str(index))
         if isinstance(waiting, dict) and newest is not None and newest >= waiting.get("segment", ""):
             waiting = None  # met: re-arm on the current target below if still behind
@@ -664,8 +683,7 @@ class Watchdog:
                             "it covers a dropped WAL, cannot be judged")
         unread = units if isinstance(units, Exception) else None
         if unread:
-            unknown_tags.append("unknown: the backup units")
-            unknowns.append(f"the backup units could not be read ({unread})")
+            unknowns.append(("unknown: the backup units", f"the backup units could not be read ({unread})"))
         running = []
         for kind, (bad, active) in ({} if unread else units).items():
             if bad:
@@ -695,7 +713,8 @@ class Watchdog:
         # one notice per window; a problem not yet noticed is news.
         clauses = tuple(_stable(p) for p in problems)
         if unknowns:
-            note = "; ".join(unknowns)
+            unknown_tags = [tag for tag, _ in unknowns]
+            note = "; ".join(text for _, text in unknowns)
             if problems:
                 text = f"repo{index}: " + "; ".join(problems) + f"; {note}"
                 return Check(f"archiver.repo{index}", "ALERT", text, dedupe=f"repo{index}",
@@ -1092,7 +1111,7 @@ class Watchdog:
         try:
             return self.check_archiver()
         except Exception as exc:  # noqa: BLE001 -- as _guard: the other checks still report
-            return [Check("archiver", "UNKNOWN", f"could not read: {type(exc).__name__}: {exc}"[:600])]
+            return [_unreadable("archiver", exc)]
 
     def run(self) -> list[Check]:
         """Every check, and a notice for each that is not OK. Nothing a check,
@@ -1134,7 +1153,7 @@ class Watchdog:
         now = self.clock()
         renotify = self._renotify()
         # Deduped on the error's shape: numbers and addresses in its text vary run to run.
-        key = re.sub(r"0x[0-9a-fA-F]+|\d+", "#", full)[:300]
+        key = _shape(full)
         dry = getattr(self.notifier, "forced_dry_run", False)
         try:
             with open(sidecar, encoding="utf-8") as fh:
