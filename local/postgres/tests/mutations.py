@@ -392,6 +392,25 @@ MUTATIONS = {
         "        except ZeroDivisionError as exc:\n            return self._failed(exc)\n",
         ["test_watchdog_primary.PrimaryWatchdogTest"],
     ),
+    # A notice's dedupe: a figure that moves every run must not make each run news.
+    "watchdog-unknown-clause-keeps-error-text": (
+        "lib/qpg/watchdog.py",
+        "                             clauses=(*clauses, *unknown_tags))\n",
+        "                             clauses=(*clauses, *(text for _, text in unknowns)))\n",
+        ["test_watchdog_primary.PrimaryWatchdogTest"],
+    ),
+    "watchdog-held-problem-never-expires": (
+        "lib/qpg/watchdog.py",
+        "            held = ({k: t for k, t in held.items() if _finite(t) and 0 <= now - t < renotify}\n",
+        "            held = ({k: t for k, t in held.items() if _finite(t)}\n",
+        ["test_watchdog_primary.PrimaryWatchdogTest"],
+    ),
+    "watchdog-read-failure-keeps-error-text": (
+        "lib/qpg/watchdog.py",
+        "    return Check(name, \"UNKNOWN\", text[:600], dedupe=_shape(text))\n",
+        "    return Check(name, \"UNKNOWN\", text[:600])\n",
+        ["test_watchdog_primary.PrimaryWatchdogTest"],
+    ),
     # Phase 3: the primary still opens the subscriber-era publisher connection.
     "watchdog-primary-reads-publisher": (
         "lib/qpg/watchdog.py",

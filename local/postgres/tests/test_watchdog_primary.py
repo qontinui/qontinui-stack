@@ -28,6 +28,7 @@ sys.path.insert(0, os.path.join(SRC, "lib"))
 
 from qpg import config as qconfig  # noqa: E402
 from qpg.notify import Notifier  # noqa: E402
+from qpg.pg import PgError  # noqa: E402
 from qpg.watchdog import Watchdog, dropped_wal_lines, repo_summary  # noqa: E402
 
 EXAMPLE = os.path.join(SRC, "qontinui-pg.conf.example")
@@ -1845,6 +1846,71 @@ class PrimaryWatchdogTest(unittest.TestCase):
                 "exit-code" if 40 <= minute < 45 else "success")
         sent = self.repo1_notices(80, step)
         self.assertEqual([m for m, n in enumerate(sent) if n], [0, 40, 70], sent)
+
+    def notices_for(self, name, minutes, step):
+        sent, checks = [], {}
+        for minute in range(minutes):
+            self.now += 60
+            w = self.watchdog()
+            step(minute, w)
+            checks = {c.name: c for c in w.run()}
+            sent.append(sum(1 for n in w.notifier.sent if n["artifact_refs"]["check"] == name))
+        return sent, checks
+
+    def test_50g8q12_a_read_failure_whose_text_varies_is_noticed_once_per_window(self):
+        self.write_config({("watchdog", "repo_check_minutes"): "1"})
+        oom = "psql: ERROR:  out of memory\nDETAIL:  Failed on request of size {} in memory context 0x{:x}."
+
+        def archiver(minute, w):
+            w._archiver_stats = lambda n=minute: (_ for _ in ()).throw(
+                PgError("pg_stat_archiver", 1, oom.format(8192 + n, 0x55aa00 + n)))
+        sent, checks = self.notices_for("archiver", 10, archiver)
+        self.assertEqual(checks["archiver"].status, "UNKNOWN", checks["archiver"].message)
+        self.assertIn("Failed on request of size", checks["archiver"].message)
+        self.assertEqual(sent, [1] + [0] * 9)
+
+        def info(minute, w):
+            w._repo_info = lambda stanza, index, state, n=minute: (_ for _ in ()).throw(
+                ValueError(f"Expecting value: line 1 column {n + 2} (char {n + 1})"))
+        sent, checks = self.notices_for("archiver.repo1", 10, info)
+        self.assertEqual(checks["archiver.repo1"].status, "UNKNOWN", checks["archiver.repo1"].message)
+        self.assertEqual(sent, [1] + [0] * 9)
+
+        def whole(minute, w):
+            w.check_archiver = lambda n=minute: (_ for _ in ()).throw(OSError(f"fd {n + 3} went away"))
+        self.now += 2 * HOUR  # the first window has passed
+        sent, checks = self.notices_for("archiver", 10, whole)
+        self.assertEqual(sent, [1] + [0] * 9)
+
+        def state(minute, w):
+            w._state = lambda n=minute: (_ for _ in ()).throw(ValueError(f"bad byte at offset {n + 9}"))
+        sent, checks = self.notices_for("archiver.state", 10, state)
+        self.assertIn("cannot read the watchdog state", checks["archiver.state"].message)
+        self.assertEqual(sent, [1] + [0] * 9)
+
+    def test_50g8q13_an_unkept_lag_clock_is_noticed_once_while_wal_moves(self):
+        self.write_config({("watchdog", "repo_check_minutes"): "1"})
+
+        def step(minute, w):
+            w._save_state = lambda state: (_ for _ in ()).throw(OSError(28, "No space left on device"))
+            self.cluster.last_completed = f"000000010000000A000000{0x20 + minute:02X}"
+            self.host.info[1] = info_json(max_wal=f"000000010000000A000000{0x1F + minute:02X}")
+        sent, checks = self.notices_for("archiver.repo1", 10, step)
+        self.assertEqual(checks["archiver.repo1"].status, "UNKNOWN", checks["archiver.repo1"].message)
+        self.assertIn("the lag clock cannot be kept", checks["archiver.repo1"].message)
+        self.assertEqual(sent, [1] + [0] * 9)
+
+    def test_50g8q13b_an_unfollowed_live_log_is_noticed_once_while_wal_moves(self):
+        self.run_checks()
+        os.replace(self.push_log, self.push_log + ".1")  # rotated without `create`
+
+        def step(minute, w):
+            w._save_state = lambda state: (_ for _ in ()).throw(OSError(28, "No space left on device"))
+            self.cluster.last_completed = f"000000010000000A000000{0x20 + minute:02X}"
+        sent, checks = self.notices_for("archiver.dropped_wal", 10, step)
+        self.assertEqual(checks["archiver.dropped_wal"].status, "UNKNOWN", checks["archiver.dropped_wal"].message)
+        self.assertIn("cannot be followed without the watchdog state", checks["archiver.dropped_wal"].message)
+        self.assertEqual(sent, [1] + [0] * 9)
 
     def test_50g8q5_a_broken_stderr_with_an_unsaveable_state_keeps_every_check(self):
         from qpg import notify as notify_module
