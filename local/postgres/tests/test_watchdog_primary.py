@@ -76,6 +76,7 @@ class FakeHost:
         self.info = {1: info_json(), 2: info_json()}
         self.info_rc = {1: 0, 2: 0}
         self.results = {}  # unit -> Result
+        self.active = {}  # unit -> ActiveState (inactive when absent)
         self.calls: list[list[str]] = []
 
     def __call__(self, argv):
@@ -87,7 +88,8 @@ class FakeHost:
             unit = argv[-1]
             result = self.results.get(unit, "success")
             load = "not-found" if result == "missing" else "loaded"
-            return subprocess.CompletedProcess(argv, 0, f"LoadState={load}\nResult={result}\n", "")
+            state = self.active.get(unit, "inactive")
+            return subprocess.CompletedProcess(argv, 0, f"LoadState={load}\nResult={result}\nActiveState={state}\n", "")
         raise AssertionError(f"unexpected command {argv}")
 
     def info_calls(self) -> int:
@@ -709,6 +711,21 @@ class PrimaryWatchdogTest(unittest.TestCase):
             statuses.append({c.name: c for c in w.run()}["archiver.dropped_wal"].status)
         self.assertNotIn("OK", statuses)
 
+    def test_33o_a_rotated_copy_that_grew_at_its_last_read_and_vanished_is_a_possible_drop(self):
+        self.run_checks()
+        os.replace(self.push_log, self.push_log + ".1")
+        with open(self.push_log, "w", encoding="utf-8") as fh:
+            fh.write("2027-01-15 07:00:00.000 P00   INFO: archive-push:async command begin\n")
+        for _ in range(3):
+            with open(self.push_log + ".1", "a", encoding="utf-8") as fh:  # a writer still holds it open
+                fh.write("2027-01-15 07:00:00.000 P00   INFO: pushed\n")
+            self.now += 60
+            self.run_checks()
+        os.remove(self.push_log + ".1")  # compressed after a line we may not have read
+        self.now += 60
+        c = self.run_checks()["archiver.dropped_wal"]
+        self.assertEqual(c.status, "UNKNOWN", c.message)
+
     def test_33k_a_daily_rotation_with_compression_and_no_create_stays_ok(self):
         self.run_checks()
         os.replace(self.push_log, self.push_log + ".1")
@@ -1117,6 +1134,19 @@ class PrimaryWatchdogTest(unittest.TestCase):
         c = self.run_checks()["archiver.repo1"]
         self.assertEqual(c.status, "ALERT")
         self.assertIn("older than 26 h", c.message)
+
+    def test_50b_a_backup_still_running_stretches_the_age_limit(self):
+        # Sunday: Saturday's diff stopped 27 h ago and the full has run for hours.
+        self.host.info[2] = info_json(backups=[("full", NOW - 7 * 86400 - HOUR), ("diff", NOW - 27 * HOUR)])
+        self.host.active["qontinui-pg-backup-full-repo2.service"] = "activating"
+        c = self.run_checks()["archiver.repo2"]
+        self.assertEqual(c.status, "OK", c.message)
+        self.assertIn("full backup is running", c.message)
+        self.host.info[2] = info_json(backups=[("full", NOW - 9 * 86400), ("diff", NOW - 51 * HOUR)])
+        self.now += 4 * 60  # a run hung far past the longest full still alerts
+        c = self.run_checks()["archiver.repo2"]
+        self.assertEqual(c.status, "ALERT", c.message)
+        self.assertIn("though a full backup is running", c.message)
 
     def test_51_an_old_full_alerts(self):
         self.host.info[1] = info_json(backups=[("full", NOW - 9 * 86400), ("diff", NOW - HOUR)])
