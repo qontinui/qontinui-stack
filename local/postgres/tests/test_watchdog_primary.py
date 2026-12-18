@@ -1859,11 +1859,11 @@ class PrimaryWatchdogTest(unittest.TestCase):
 
     def test_50g8q12_a_read_failure_whose_text_varies_is_noticed_once_per_window(self):
         self.write_config({("watchdog", "repo_check_minutes"): "1"})
-        oom = "psql: ERROR:  out of memory\nDETAIL:  Failed on request of size {} in memory context 0x{:x}."
+        oom = "psql: ERROR:  out of memory\nDETAIL:  Failed on request of size {} in memory context \"ExecutorState\"."
 
         def archiver(minute, w):
             w._archiver_stats = lambda n=minute: (_ for _ in ()).throw(
-                PgError("pg_stat_archiver", 1, oom.format(8192 + n, 0x55aa00 + n)))
+                PgError("pg_stat_archiver", 1, oom.format(8192 + n)))
         sent, checks = self.notices_for("archiver", 10, archiver)
         self.assertEqual(checks["archiver"].status, "UNKNOWN", checks["archiver"].message)
         self.assertIn("Failed on request of size", checks["archiver"].message)
@@ -1888,6 +1888,13 @@ class PrimaryWatchdogTest(unittest.TestCase):
         self.assertIn("cannot read the watchdog state", checks["archiver.state"].message)
         self.assertEqual(sent, [1] + [0] * 9)
 
+        def save(minute, w):
+            w._save_state = lambda st, n=minute: (_ for _ in ()).throw(OSError(f"short write: {n + 40} of 512 bytes"))
+        self.now += 2 * HOUR
+        sent, checks = self.notices_for("archiver.state", 10, save)
+        self.assertIn("cannot save the watchdog state", checks["archiver.state"].message)
+        self.assertEqual(sent, [1] + [0] * 9)
+
     def test_50g8q13_an_unkept_lag_clock_is_noticed_once_while_wal_moves(self):
         self.write_config({("watchdog", "repo_check_minutes"): "1"})
 
@@ -1910,6 +1917,19 @@ class PrimaryWatchdogTest(unittest.TestCase):
         sent, checks = self.notices_for("archiver.dropped_wal", 10, step)
         self.assertEqual(checks["archiver.dropped_wal"].status, "UNKNOWN", checks["archiver.dropped_wal"].message)
         self.assertIn("cannot be followed without the watchdog state", checks["archiver.dropped_wal"].message)
+        self.assertEqual(sent, [1] + [0] * 9)
+
+    def test_50g8q13c_a_missing_live_log_with_an_unreadable_wal_is_noticed_once(self):
+        self.run_checks()
+        os.replace(self.push_log, self.push_log + ".1")  # rotated without `create`
+        oom = "psql: ERROR:  out of memory\nDETAIL:  Failed on request of size {} in memory context \"ExecutorState\"."
+
+        def step(minute, w):
+            w._last_completed_wal = lambda memo, n=minute: (_ for _ in ()).throw(
+                PgError("last completed WAL", 1, oom.format(8192 + n)))
+        sent, checks = self.notices_for("archiver.dropped_wal", 10, step)
+        self.assertEqual(checks["archiver.dropped_wal"].status, "UNKNOWN", checks["archiver.dropped_wal"].message)
+        self.assertIn("Failed on request of size", checks["archiver.dropped_wal"].message)
         self.assertEqual(sent, [1] + [0] * 9)
 
     def test_50g8q5_a_broken_stderr_with_an_unsaveable_state_keeps_every_check(self):
