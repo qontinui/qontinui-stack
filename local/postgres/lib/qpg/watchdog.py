@@ -5,9 +5,10 @@ UNKNOWN is a check that could not read its signal and alerts like an ALERT —
 an unread signal never passes as healthy.
 
 ``[watchdog] role``: ``subscriber`` (the default; the logical-replication era)
-runs every check below. ``primary`` (production served from this host, no
-publisher) runs only ``free_space`` and the ``archiver`` checks and opens no
-publisher connection: the subscriber-only checks read RDS, which is gone.
+runs every check below except ``postgres``. ``primary`` (production served
+from this host, no publisher) runs only ``postgres``, ``free_space`` and the
+``archiver`` checks and opens no publisher connection: the subscriber-only
+checks read RDS, which is gone.
 
 Checks:
 
@@ -28,6 +29,10 @@ Checks:
 * ``follower``      — halted, an in-progress step older than
                       ``follower_lag_alert_seconds``, or the publisher's head
                       differing from the subscriber's for longer than that.
+* ``postgres``      — primary only: the cluster does not answer (UNKNOWN), or
+                      answers in recovery, refusing every write (ALERT; a
+                      restore paused at its target, a stray standby.signal).
+                      The other primary checks may read nothing from it.
 * ``free_space``    — the data directory's filesystem under
                       ``free_space_floor_gb`` (30 GB): a full subscriber disk
                       is the likeliest way to stop apply long enough to lose
@@ -449,8 +454,15 @@ class Watchdog:
         """The primary answers at all. Its other checks may read nothing from it
         (free space is the filesystem's; with pgBackRest off the archiver reads
         nothing), so without this a down primary could read all-OK."""
-        self.admin.scalar("SELECT 1")
-        return Check("postgres", "OK", "the cluster answers")
+        try:
+            in_recovery = self.admin.scalar("SELECT pg_is_in_recovery()")
+        except Exception as exc:  # noqa: BLE001 -- one notice per outage, whatever psql says on the way
+            c = _unreadable("postgres", exc, "the cluster does not answer")
+            return Check(c.name, c.status, c.message, dedupe="the cluster does not answer")
+        if in_recovery == "t":
+            return Check("postgres", "ALERT", "the primary is in recovery and refuses every write (a restore "
+                         "paused at its target, or a standby.signal): promote it or remove the signal")
+        return Check("postgres", "OK", "the cluster answers and is not in recovery")
 
     def check_free_space(self) -> Check:
         path = self.cfg.require("cluster", "data_directory")

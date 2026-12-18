@@ -240,7 +240,12 @@ cluster, not a reload) and renders `/etc/pgbackrest/pgbackrest.conf` from one
   timer, running `pgbackrest --repo=N --process-max=<that repo's> backup`.
   They share one `flock`, so a slow repository's backup queues the next
   one instead of colliding with it. A repository disabled later has its units
-  removed by the next install.
+  removed by the next install. The units are ordered after the cluster but do
+  not require it, so a backup whose timer fires while the cluster is stopped
+  on purpose fails rather than starting it. The watchdog's `archiver.repoN`
+  then alerts on that unit's failed `Result` until the next backup of that
+  kind succeeds. After the maintenance, run the missed unit by hand
+  (`systemctl start qontinui-pg-backup-full-repoN.service`).
 - **Archiving with one repository down.** With several repositories,
   `archive-push` pushes each WAL segment to all of them. When one cannot be
   reached, the others still receive WAL, but only with `archive-async=y`.

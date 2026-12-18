@@ -2,8 +2,8 @@
 [Unit]
 Description=qontinui local/postgres partition maintenance (plan D9)
 # Ordered after the cluster, never requiring it: with Requires= this unit's timer
-# would start a cluster stopped on purpose (a restore, maintenance), and a cluster
-# that fails to start would fail each run as a dependency, unrecorded in Result.
+# would start a cluster stopped on purpose (a restore, maintenance). Against a
+# down cluster a run fails; the watchdog's postgres check is what reports that.
 After=postgresql@{version}-{cluster}.service
 
 [Service]

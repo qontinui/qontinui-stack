@@ -46,6 +46,8 @@ class FakeCluster:
         self.last_completed = CURRENT_DONE
         self.queries: list[str] = []
         self.down = False  # the cluster does not answer
+        self.in_recovery = "f"
+        self.raise_text = None
 
     def rows(self, sql: str, canonical: bool = False):
         self.queries.append(sql)
@@ -60,8 +62,10 @@ class FakeCluster:
         if self.down:
             raise PgError("admin", 2, 'psql: error: connection to server on socket "/run/postgresql/.s.PGSQL.5432" '
                           "failed: No such file or directory")
-        if sql == "SELECT 1":
-            return "1"
+        if self.raise_text:
+            raise PgError("admin", 2, self.raise_text)
+        if sql == "SELECT pg_is_in_recovery()":
+            return self.in_recovery
         if "pg_walfile_name" in sql:
             return self.last_completed
         raise AssertionError(f"unexpected scalar: {sql}")
@@ -1952,8 +1956,26 @@ class PrimaryWatchdogTest(unittest.TestCase):
                 self.assertEqual(checks["postgres"].status, "UNKNOWN", checks["postgres"].message)
                 self.assertIn("connection to server", checks["postgres"].message)
                 self.assertEqual(sent, [1, 0, 0, 0, 0])
+                # what psql says changes over one outage (starting up, recovering): still one notice
+                self.cluster.down = False
+                self.cluster.raise_text = "FATAL:  the database system is starting up"
+                sent, checks = self.notices_for("postgres", 3, lambda minute, w: None)
+                self.assertEqual(checks["postgres"].status, "UNKNOWN")
+                self.assertIn("starting up", checks["postgres"].message)
+                self.assertEqual(sent, [0, 0, 0])
+                self.cluster.raise_text = None
                 if enabled == "false":
                     self.assertEqual(checks["archiver"].status, "OK")  # it reads nothing: postgres is the signal
+
+    def test_50g8q15_a_primary_in_recovery_alerts(self):
+        self.write_config({("pgbackrest", "enabled"): "false"})
+        self.cluster.in_recovery = "t"
+        sent, checks = self.notices_for("postgres", 3, lambda minute, w: None)
+        self.assertEqual(checks["postgres"].status, "ALERT", checks["postgres"].message)
+        self.assertIn("in recovery", checks["postgres"].message)
+        self.assertEqual(sent, [1, 0, 0])
+        self.cluster.in_recovery = "f"
+        self.assertEqual(self.run_checks()["postgres"].status, "OK")
 
     def test_50g8q5_a_broken_stderr_with_an_unsaveable_state_keeps_every_check(self):
         from qpg import notify as notify_module

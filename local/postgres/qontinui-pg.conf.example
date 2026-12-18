@@ -85,7 +85,8 @@ reverse_dsn =
 [watchdog]
 # subscriber: the logical-replication era (slot, lag, follower, replica identity
 # and reverse read the [publisher]). primary: production is served from this
-# host; only free space and archiving/backups are watched, no publisher is read.
+# host; only that the cluster answers (and is not in recovery), free space and
+# archiving/backups are watched, no publisher is read.
 role = subscriber
 retained_wal_alert_bytes = 2147483648
 lag_alert_seconds = 1800
