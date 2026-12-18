@@ -77,6 +77,7 @@ class FakeHost:
         self.info_rc = {1: 0, 2: 0}
         self.results = {}  # unit -> Result
         self.active = {}  # unit -> ActiveState (inactive when absent)
+        self.systemctl_rc = 0
         self.calls: list[list[str]] = []
 
     def __call__(self, argv):
@@ -89,7 +90,8 @@ class FakeHost:
             result = self.results.get(unit, "success")
             load = "not-found" if result == "missing" else "loaded"
             state = self.active.get(unit, "inactive")
-            return subprocess.CompletedProcess(argv, 0, f"LoadState={load}\nResult={result}\nActiveState={state}\n", "")
+            return subprocess.CompletedProcess(argv, self.systemctl_rc,
+                                               f"LoadState={load}\nResult={result}\nActiveState={state}\n", "")
         raise AssertionError(f"unexpected command {argv}")
 
     def info_calls(self) -> int:
@@ -1149,8 +1151,9 @@ class PrimaryWatchdogTest(unittest.TestCase):
         self.assertIn("though a full backup is running", c.message)
 
     def test_50c_the_grace_covers_a_full_of_the_measured_length(self):
-        # Saturday's diff stopped 36 h ago; the Sunday full has queued and run 12 h.
-        self.host.info[2] = info_json(backups=[("full", NOW - 8 * 86400 - 2 * HOUR), ("diff", NOW - 36 * HOUR)])
+        # Saturday's diff stopped 46.5 h ago: the Sunday full waited out the
+        # 12 h lock and has run for the 10 h 27 min measured.
+        self.host.info[2] = info_json(backups=[("full", NOW - 8 * 86400 - 2 * HOUR), ("diff", NOW - 46.5 * HOUR)])
         self.host.active["qontinui-pg-backup-full-repo2.service"] = "activating"
         c = self.run_checks()["archiver.repo2"]
         self.assertEqual(c.status, "OK", c.message)  # the full stretch covers the full limit too
@@ -1172,6 +1175,65 @@ class PrimaryWatchdogTest(unittest.TestCase):
         self.now += 60  # well inside repo_check_minutes: the cached summary lacks the new full
         c = self.run_checks()["archiver.repo2"]
         self.assertEqual(c.status, "OK", c.message)
+
+    def test_50e_a_full_that_ends_while_the_diff_waits_re_reads_info(self):
+        self.host.info[2] = info_json(backups=[("full", NOW - 8 * 86400 - 2 * HOUR), ("diff", NOW - 30 * HOUR)])
+        self.host.active["qontinui-pg-backup-full-repo2.service"] = "activating"
+        self.host.active["qontinui-pg-backup-diff-repo2.service"] = "activating"  # queued on the lock
+        self.assertEqual(self.run_checks()["archiver.repo2"].status, "OK")
+        self.host.active.pop("qontinui-pg-backup-full-repo2.service")
+        self.host.info[2] = info_json(backups=[("full", NOW - 8 * 86400 - 2 * HOUR), ("diff", NOW - 30 * HOUR),
+                                               ("full", NOW + 30)])
+        self.now += 60
+        c = self.run_checks()["archiver.repo2"]
+        self.assertEqual(c.status, "OK", c.message)
+
+    def test_50f_unreadable_units_are_unknown_and_never_hide_an_alert(self):
+        self.host.systemctl_rc = 1
+        self.host.info[1] = info_json(backups=[("full", NOW - 2 * 86400), ("diff", NOW - 30 * HOUR)])
+        c = self.run_checks()["archiver.repo1"]
+        self.assertEqual(c.status, "UNKNOWN", c.message)  # a backup may be running: no age ALERT yet
+        self.assertIn("backup units could not be read", c.message)
+        self.host.info[1] = info_json(code=2)  # a bad stanza is still reported
+        self.now += 4 * 60
+        c = self.run_checks()["archiver.repo1"]
+        self.assertEqual(c.status, "ALERT", c.message)
+        self.host.info[1] = info_json(backups=[("full", NOW - 20 * 86400), ("diff", NOW - 60 * HOUR)])
+        self.now += 4 * 60  # older than the widest grace: an ALERT even with the units unread
+        c = self.run_checks()["archiver.repo1"]
+        self.assertEqual(c.status, "ALERT", c.message)
+        self.assertIn("last backup", c.message)
+
+    def test_50g_a_malformed_backup_running_breaks_nothing(self):
+        path = os.path.join(self.tmp, "state.json")
+        for bad in (None, [], {"1": True}, {"1": ["weekly"]}):
+            with self.subTest(bad=bad):
+                self.run_checks()
+                with open(path, encoding="utf-8") as fh:
+                    state = json.load(fh)
+                state["backup_running"] = bad
+                with open(path, "w", encoding="utf-8") as fh:
+                    json.dump(state, fh)
+                self.drop("2027-01-15 08:00:00")
+                self.now += 60
+                checks = self.run_checks()
+                self.assertIn("archiver.repo1", checks)
+                self.assertEqual(checks["archiver.dropped_wal"].status, "ALERT", checks["archiver.dropped_wal"].message)
+                with open(path, encoding="utf-8") as fh:
+                    self.assertIsInstance(json.load(fh)["backup_running"], dict)
+
+    def test_50h_unconfigured_repositories_are_pruned_from_backup_running(self):
+        self.run_checks()
+        path = os.path.join(self.tmp, "state.json")
+        with open(path, encoding="utf-8") as fh:
+            state = json.load(fh)
+        state["backup_running"]["9"] = ["full"]
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(state, fh)
+        self.now += 60
+        self.run_checks()
+        with open(path, encoding="utf-8") as fh:
+            self.assertEqual(set(json.load(fh)["backup_running"]), {"1", "2"})
 
     def test_51_an_old_full_alerts(self):
         self.host.info[1] = info_json(backups=[("full", NOW - 9 * 86400), ("diff", NOW - HOUR)])
