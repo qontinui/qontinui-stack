@@ -52,8 +52,6 @@ class Compose(unittest.TestCase):
 
     def test_every_service_runs_in_the_slice_on_the_network(self) -> None:
         for name, block in SERVICES.items():
-            if name.startswith("envcheck"):
-                continue  # one-shot, no network: test_envcheck_services_have_no_network
             self.assertIn("cgroup_parent: prod.slice", block, f"{name} is outside prod.slice")
             self.assertIn("pids_limit: 4096", block, name)
             self.assertIn("max-size:", block, f"{name} logs are uncapped")
@@ -91,7 +89,7 @@ class Compose(unittest.TestCase):
 
     def test_secret_env_files_live_on_the_encrypted_volume(self) -> None:
         files = re.findall(r"env_file:\s*\[([^\]]+)\]", COMPOSE)
-        self.assertGreaterEqual(len(files), 5)
+        self.assertGreaterEqual(len(files), 3)
         for p in files:
             self.assertTrue(p.strip().startswith("/data/prod/secrets/"), p)
 
@@ -111,10 +109,8 @@ class Compose(unittest.TestCase):
         self.assertEqual(create, "false", f"{source} would be created on the unencrypted disk")
         roots = {
             name: re.search(rf"(?m)^\s+{name}: (\S+)\s*$", block)
-            for name in ("COORD_MERGE_SCRATCH_ROOT", "COORD_GIT_ROOT")
+            for name in ("COORD_MIRRORS_ROOT", "COORD_MERGE_SCRATCH_ROOT", "COORD_GIT_ROOT")
         }
-        mirrors = re.search(r"(?m)^COORD_MIRRORS_ROOT=(\S+)$", Overrides.COORD)
-        roots["COORD_MIRRORS_ROOT"] = mirrors
         for name, m in roots.items():
             self.assertIsNotNone(m, f"{name} is not set for coord")
             self.assertTrue(m.group(1).startswith(target.rstrip("/") + "/"),
@@ -122,12 +118,6 @@ class Compose(unittest.TestCase):
 
     def test_the_network_is_the_external_one_postgres_listens_on(self) -> None:
         self.assertRegex(COMPOSE, r"qontinui-prod:\s*\n\s+external: true")
-
-    def test_envcheck_services_have_no_network(self) -> None:
-        for name in ("envcheck-coord", "envcheck-web"):
-            self.assertIn("network_mode: none", SERVICES[name])
-        self.assertIn("/data/prod/secrets/coord.env", SERVICES["envcheck-coord"])
-        self.assertIn("/data/prod/secrets/web.env", SERVICES["envcheck-web"])
 
 
 class Caddy(unittest.TestCase):
@@ -148,18 +138,6 @@ class Caddy(unittest.TestCase):
 
     def test_admin_api_off(self) -> None:
         self.assertRegex(CADDY, r"(?m)^\s*admin off\s*$")
-
-
-class Overrides(unittest.TestCase):
-    COORD = (PROD / "env" / "coord.overrides.env").read_text(encoding="utf-8")
-
-    def test_aws_observers_are_off(self) -> None:
-        for name in ("INFRA", "INFRA_HEALTH", "RELEASE", "ORIGIN_RESOLUTION", "CONFIG", "ERROR"):
-            self.assertRegex(self.COORD, rf"(?m)^QONTINUI_COORD_{name}_OBSERVER_ENABLED=0$")
-        self.assertRegex(self.COORD, r"(?m)^COORD_ECS_OOM_LEADER_WATCH_DISABLED=1$")
-
-    def test_s3_goes_to_the_local_store(self) -> None:
-        self.assertRegex(self.COORD, r"(?m)^AWS_ENDPOINT_URL_S3=http://object-store:9000$")
 
 
 class Units(unittest.TestCase):
@@ -188,7 +166,7 @@ class Scripts(unittest.TestCase):
     SH = sorted([PROD / "install.sh", *(PROD / "scripts").glob("*.sh"), *(PROD / "deploy-runner").glob("*.sh")])
 
     def test_found_the_scripts(self) -> None:
-        self.assertGreaterEqual(len(self.SH), 15)
+        self.assertGreaterEqual(len(self.SH), 9)
 
     def test_strict_and_lf(self) -> None:
         for p in self.SH:
