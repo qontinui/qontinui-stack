@@ -423,7 +423,13 @@ class Watchdog:
             state, writable = {}, False
             checks.append(Check("archiver.state", "UNKNOWN", f"cannot read the watchdog state ({exc}); "
                                 "the archive checks ran without it and it was left untouched"))
-        lost = self._discard_malformed(state, self.clock())
+        try:
+            lost = self._discard_malformed(state, self.clock())
+        except self._ERRORS as exc:
+            # A shape the validation itself cannot read: start the archiver
+            # state afresh (saved below, so it heals) and say a drop may be lost.
+            state = {}
+            lost = f"an entry the validation could not read ({type(exc).__name__}: {exc})"
         if lost:
             self._note_drop(state, self.clock(), f"the watchdog state held {lost}; an earlier dropped WAL may "
                             "have been forgotten", unknown=True)
@@ -566,11 +572,19 @@ class Watchdog:
         behind = state.setdefault("archive_waiting", {})
         lag_limit = self.cfg.getint("watchdog", "archive_max_lag_minutes", 10) * 60
         newest = summary["max_wal"]
-        target = self._last_completed_wal(last_completed)
+        unknowns = []  # what could not be read: never OK, an ALERT when anything else is wrong
+        try:
+            target = self._last_completed_wal(last_completed)
+        except self._ERRORS as exc:
+            target = None
+            unknowns.append(f"the last completed WAL segment could not be read ({exc}), so the archive lag "
+                            "was not judged")
         waiting = behind.get(str(index))
         if isinstance(waiting, dict) and newest is not None and newest >= waiting.get("segment", ""):
             waiting = None  # met: re-arm on the current target below if still behind
-        if newest is None or newest < target:
+        if target is None:
+            pass  # the lag clock is left as it stands until the target can be read
+        elif newest is None or newest < target:
             if not isinstance(waiting, dict) or waiting["since"] > now:  # first seen, or the clock stepped back
                 waiting = {"segment": target, "since": now}
                 self._lag_armed.add(str(index))
@@ -589,6 +603,8 @@ class Watchdog:
             problems.append(f"the newest backup is stamped {_iso(last)}, ahead of the clock: its age, and whether "
                             "it covers a dropped WAL, cannot be judged")
         unread = units if isinstance(units, Exception) else None
+        if unread:
+            unknowns.append(f"the backup units could not be read ({unread})")
         running = []
         for kind, (bad, active) in ({} if unread else units).items():
             if bad:
@@ -613,8 +629,8 @@ class Watchdog:
             problems.append(f"last full backup {_iso(full) if full else 'never'} is older than {days} d"
                             + (f" and {grace} h" if full_grace else "")
                             + (" though a full backup is running" if full_grace and not unread else ""))
-        if unread:
-            note = f"the backup units could not be read ({unread})"
+        if unknowns:
+            note = "; ".join(unknowns)
             if problems:
                 return Check(f"archiver.repo{index}", "ALERT", f"repo{index}: " + "; ".join(problems) + f"; {note}")
             return Check(f"archiver.repo{index}", "UNKNOWN", f"repo{index}: {note}")
@@ -944,7 +960,7 @@ class Watchdog:
             lost.append("a malformed backup_seen")
         flags = state.get("backup_running")
         if "backup_running" in state and not (isinstance(flags, dict) and all(
-                isinstance(v, list) and set(v) <= {"full", "diff"} for v in flags.values())):
+                isinstance(v, list) and all(k in ("full", "diff") for k in v) for v in flags.values())):
             # Forgetting it can judge a backup that has just ended on a cached
             # `info` from before it, for up to repo_check_minutes: a false age
             # ALERT at worst, never a hidden one.
