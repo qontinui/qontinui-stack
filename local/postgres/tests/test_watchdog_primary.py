@@ -1143,10 +1143,35 @@ class PrimaryWatchdogTest(unittest.TestCase):
         self.assertEqual(c.status, "OK", c.message)
         self.assertIn("full backup is running", c.message)
         self.host.info[2] = info_json(backups=[("full", NOW - 9 * 86400), ("diff", NOW - 51 * HOUR)])
-        self.now += 4 * 60  # a run hung far past the longest full still alerts
+        self.now += 4 * 60  # a run hung past the grace still alerts
         c = self.run_checks()["archiver.repo2"]
         self.assertEqual(c.status, "ALERT", c.message)
         self.assertIn("though a full backup is running", c.message)
+
+    def test_50c_the_grace_covers_a_full_of_the_measured_length(self):
+        # Saturday's diff stopped 36 h ago; the Sunday full has queued and run 12 h.
+        self.host.info[2] = info_json(backups=[("full", NOW - 8 * 86400 - 2 * HOUR), ("diff", NOW - 36 * HOUR)])
+        self.host.active["qontinui-pg-backup-full-repo2.service"] = "activating"
+        c = self.run_checks()["archiver.repo2"]
+        self.assertEqual(c.status, "OK", c.message)  # the full stretch covers the full limit too
+        self.host.active["qontinui-pg-backup-full-repo2.service"] = "active"  # RemainAfterExit: not running
+        self.now += 4 * 60
+        c = self.run_checks()["archiver.repo2"]
+        self.assertEqual(c.status, "ALERT", c.message)
+        self.assertIn("last full backup", c.message)
+        self.assertNotIn("running", c.message)
+
+    def test_50d_a_backup_that_just_ended_is_read_again_not_judged_on_the_cache(self):
+        before = info_json(backups=[("full", NOW - 7 * 86400 - HOUR), ("diff", NOW - 30 * HOUR)])
+        self.host.info[2] = before
+        self.host.active["qontinui-pg-backup-full-repo2.service"] = "activating"
+        self.assertEqual(self.run_checks()["archiver.repo2"].status, "OK")
+        self.host.active.pop("qontinui-pg-backup-full-repo2.service")  # it ended a minute later
+        self.host.info[2] = info_json(backups=[("full", NOW - 7 * 86400 - HOUR), ("diff", NOW - 30 * HOUR),
+                                               ("full", NOW + 30)])
+        self.now += 60  # well inside repo_check_minutes: the cached summary lacks the new full
+        c = self.run_checks()["archiver.repo2"]
+        self.assertEqual(c.status, "OK", c.message)
 
     def test_51_an_old_full_alerts(self):
         self.host.info[1] = info_json(backups=[("full", NOW - 9 * 86400), ("diff", NOW - HOUR)])

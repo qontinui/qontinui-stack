@@ -146,7 +146,8 @@ def _fsync_dir(path: str) -> None:
 
 # How much longer the backup-age limits stretch while a backup of that
 # repository is running: the lock wait it may spend queued behind a sibling
-# (hostcfg.BACKUP_LOCK_WAIT_SECS) plus the longest measured full run.
+# (hostcfg.BACKUP_LOCK_WAIT_SECS) plus the longest measured full run (10 h
+# 27 min), rounded up. Not a maximum: nothing bounds a run's length.
 RUNNING_BACKUP_GRACE_HOURS = hostcfg.BACKUP_LOCK_WAIT_SECS // 3600 + 12
 
 _HEAD_BYTES = 256
@@ -432,14 +433,15 @@ class Watchdog:
         summaries: dict[int, dict | None] = {}
         for repo in repos:
             name = f"archiver.repo{repo.index}"
+            units = self._backup_units(repo.index, state)
             try:
                 summaries[repo.index] = self._repo_info(stanza, repo.index, state)
             except self._ERRORS as exc:
                 summaries[repo.index] = None
                 checks.append(Check(name, "UNKNOWN", f"could not read pgbackrest info: {exc}"))
                 continue
-            checks.append(self._guard(name, lambda r=repo: self._repo_check(
-                r.index, summaries[r.index], state, last_completed)))
+            checks.append(self._guard(name, lambda r=repo, u=units: self._repo_check(
+                r.index, summaries[r.index], state, last_completed, u)))
         checks.append(self._guard("archiver.dropped_wal",
                                   lambda: self._dropped_wal(stanza, summaries, state, last_completed)))
         if writable:
@@ -520,12 +522,33 @@ class Watchdog:
         props = dict(line.split("=", 1) for line in out.stdout.splitlines() if "=" in line)
         if props.get("LoadState") != "loaded":
             return f"{unit} is not installed (LoadState={props.get('LoadState', '?')})", False
-        running = props.get("ActiveState") in ("activating", "active")
+        running = props.get("ActiveState") == "activating"  # a oneshot reads this only while it runs
         if props.get("Result") != "success":
             return f"{unit} last run Result={props.get('Result', '?')}", running
         return None, running
 
-    def _repo_check(self, index: int, summary: dict, state: dict, last_completed: list) -> Check:
+    def _backup_units(self, index: int, state: dict) -> dict | Exception:
+        """Each backup unit's (problem, running) for one repository, read before
+        its ``pgbackrest info``: when a backup that was running at the last run
+        has ended, the cached summary predates it and is read again -- else the
+        grace below ends with the run while the cache still lacks the backup.
+        A failed read is returned, and raised where the check is judged."""
+        try:
+            units = {kind: self._unit_result(f"qontinui-pg-backup-{kind}-repo{index}.service")
+                     for kind in ("full", "diff")}
+        except self._ERRORS as exc:
+            return exc
+        running = any(active for _, active in units.values())
+        table = state.setdefault("backup_running", {})
+        if table.get(str(index)) and not running:
+            state.get("repo_info", {}).pop(str(index), None)
+        table[str(index)] = running
+        return units
+
+    def _repo_check(self, index: int, summary: dict, state: dict, last_completed: list,
+                    units: dict | Exception) -> Check:
+        if isinstance(units, Exception):
+            raise units
         now = self.clock()
         problems = []
         if summary["status_code"] != 0:
@@ -537,7 +560,7 @@ class Watchdog:
         # segment, however far the database has moved on since (under steady
         # writes a repository is always a little behind the live position).
         behind = state.setdefault("archive_waiting", {})
-        limit = self.cfg.getint("watchdog", "archive_max_lag_minutes", 10) * 60
+        lag_limit = self.cfg.getint("watchdog", "archive_max_lag_minutes", 10) * 60
         newest = summary["max_wal"]
         target = self._last_completed_wal(last_completed)
         waiting = behind.get(str(index))
@@ -550,9 +573,9 @@ class Watchdog:
             behind[str(index)] = waiting
             # Judged on when `info` was READ, not now: a summary cached from
             # before the limit passed cannot say the segment is still missing.
-            if summary.get("read_at", now) - waiting["since"] > limit:
+            if summary.get("read_at", now) - waiting["since"] > lag_limit:
                 problems.append(f"newest archived WAL is {newest or 'none'}; segment {waiting['segment']}, "
-                                f"completed by {_iso(waiting['since'])}, is still missing after {limit // 60} min")
+                                f"completed by {_iso(waiting['since'])}, is still missing after {lag_limit // 60} min")
         else:
             behind.pop(str(index), None)
         hours = self.cfg.getint("watchdog", "backup_max_age_hours", 26)
@@ -562,8 +585,7 @@ class Watchdog:
             problems.append(f"the newest backup is stamped {_iso(last)}, ahead of the clock: its age, and whether "
                             "it covers a dropped WAL, cannot be judged")
         running = []
-        for kind in ("full", "diff"):
-            bad, active = self._unit_result(f"qontinui-pg-backup-{kind}-repo{index}.service")
+        for kind, (bad, active) in units.items():
             if bad:
                 problems.append(bad)
             if active:
@@ -571,14 +593,17 @@ class Watchdog:
         # A backup still running is not in `pgbackrest info` yet, so the newest
         # listed one ages through it: a Sunday full of over two hours would
         # otherwise pass the limit every week. While one runs the limit grows by
-        # the most a run can take (its lock wait plus the longest full), so a
-        # hung one still alerts.
-        limit = hours + (RUNNING_BACKUP_GRACE_HOURS if running else 0)
-        if last is None or now - last > limit * 3600:
-            problems.append(f"last backup {_iso(last) if last else 'never'} is older than {limit} h"
+        # its lock wait plus the longest measured full rounded up, so a hung one
+        # still alerts. (When it ends, _backup_units has the cache read again.)
+        grace = RUNNING_BACKUP_GRACE_HOURS
+        age_limit_h = hours + (grace if running else 0)
+        if last is None or now - last > age_limit_h * 3600:
+            problems.append(f"last backup {_iso(last) if last else 'never'} is older than {age_limit_h} h"
                             + (f" though a {' and '.join(running)} backup is running" if running else ""))
-        if full is None or now - full > days * 86400 + (RUNNING_BACKUP_GRACE_HOURS * 3600 if "full" in running else 0):
-            problems.append(f"last full backup {_iso(full) if full else 'never'} is older than {days} d")
+        full_grace = "full" in running
+        if full is None or now - full > days * 86400 + (grace * 3600 if full_grace else 0):
+            problems.append(f"last full backup {_iso(full) if full else 'never'} is older than {days} d"
+                            + (f" and {grace} h though a full backup is running" if full_grace else ""))
         if problems:
             return Check(f"archiver.repo{index}", "ALERT", f"repo{index}: " + "; ".join(problems))
         return Check(f"archiver.repo{index}", "OK",
@@ -903,6 +928,9 @@ class Watchdog:
             # Forgetting a sighting can re-admit a backup judged unsound earlier.
             state.pop("backup_seen")
             lost.append("a malformed backup_seen")
+        flags = state.get("backup_running")
+        if flags is not None and not (isinstance(flags, dict) and all(isinstance(v, bool) for v in flags.values())):
+            state.pop("backup_running")  # forgetting it costs at most one cached `info` read
         for key, field in (("archive_waiting", "since"), ("repo_info", "at")):
             table = state.get(key)
             if table is not None and not isinstance(table, dict):

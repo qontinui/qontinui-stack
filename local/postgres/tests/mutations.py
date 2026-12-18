@@ -347,7 +347,7 @@ MUTATIONS = {
     # Phase 3: a repository missing completed WAL never alerts.
     "watchdog-repo-behind-silent": (
         "lib/qpg/watchdog.py",
-        '            if summary.get("read_at", now) - waiting["since"] > limit:\n',
+        '            if summary.get("read_at", now) - waiting["since"] > lag_limit:\n',
         "            if False:\n",
         ["test_watchdog_primary.PrimaryWatchdogTest"],
     ),
@@ -365,6 +365,14 @@ MUTATIONS = {
         "lib/qpg/watchdog.py",
         "                cover[index] = None\n                continue\n",
         "                continue\n",
+        ["test_watchdog_primary.PrimaryWatchdogTest"],
+    ),
+    # Phase 3: a backup that just ended is judged on the cached `info` that
+    # predates it -- the weekly false age alert comes back for a few minutes.
+    "watchdog-backup-end-keeps-cached-info": (
+        "lib/qpg/watchdog.py",
+        '            state.get("repo_info", {}).pop(str(index), None)\n',
+        "            pass\n",
         ["test_watchdog_primary.PrimaryWatchdogTest"],
     ),
     # Phase 3: the primary still opens the subscriber-era publisher connection.
