@@ -260,7 +260,23 @@ class PrimaryWatchdogTest(unittest.TestCase):
         ahead = info_json(backups=[("full", NOW - 2 * 86400), ("diff", NOW + 3 * HOUR)])  # the clock stepped back
         self.host.info = {1: ahead, 2: ahead}
         self.at(NOW - 60)
+        checks = self.run_checks()
+        self.assertEqual(checks["archiver.dropped_wal"].status, "ALERT")
+        self.assertEqual(checks["archiver.repo1"].status, "ALERT")
+        self.assertIn("ahead of the clock", checks["archiver.repo1"].message)
+        self.now += 4 * HOUR  # the clock passes the stamp: the backup still began before the drop
         self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "ALERT")
+        newer = info_json(backups=[("full", NOW - 2 * 86400), ("diff", NOW + 3 * HOUR), ("diff", self.now + 700)])
+        self.host.info = {1: newer, 2: newer}
+        self.now += 4 * 60  # a backup begun after the drop, first seen once it has begun
+        self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "OK")
+
+    def test_31i_an_older_backup_still_covers_while_the_newest_is_stamped_ahead(self):
+        both = info_json(backups=[("full", NOW - 2 * 86400), ("diff", NOW - HOUR), ("diff", NOW + 3 * HOUR)])
+        self.host.info = {1: both, 2: both}
+        self.at(NOW - 6000)  # before the NOW-4200 backup, which began on a sound clock
+        c = self.run_checks()["archiver.dropped_wal"]
+        self.assertEqual(c.status, "OK", c.message)
 
     def test_31g_a_watermark_ahead_of_the_clock_is_discarded(self):
         self.run_checks()
@@ -536,22 +552,69 @@ class PrimaryWatchdogTest(unittest.TestCase):
         self.now += 60
         self.run_checks()
         path = os.path.join(self.tmp, "state.json")
-        for bad in ({"wal": "ZZZ"}, {"wal": "000000010000000A000000FE", "moved_at": self.now + 20 * HOUR}):
-            with open(path, encoding="utf-8") as fh:
-                state = json.load(fh)
-            state["live_log_absent"] = bad
-            with open(path, "w", encoding="utf-8") as fh:
-                json.dump(state, fh)
-            self.cluster.last_completed = "000000010000000A000000FE"
+        with open(path, encoding="utf-8") as fh:
+            state = json.load(fh)
+        state["live_log_absent"] = {"wal": "ZZZ"}  # would compare above every real segment
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(state, fh)
+        self.now += 60
+        self.run_checks()  # the record starts afresh at FE
+        self.cluster.last_completed = "000000010000000A000000FF"
+        for _ in range(4):
             self.now += 60
-            self.run_checks()  # the record starts afresh at FE
-            self.cluster.last_completed = "000000010000000A000000FF"
-            for _ in range(4):
-                self.now += 60
-                c = self.run_checks()["archiver.dropped_wal"]
-            self.assertEqual(c.status, "UNKNOWN", (bad, c.message))
-            with open(self.push_log + ".1", "a", encoding="utf-8"):
-                pass
+            c = self.run_checks()["archiver.dropped_wal"]
+        self.assertEqual(c.status, "UNKNOWN", c.message)
+
+    def test_33i2_a_future_moved_at_keeps_the_segment_and_restarts_its_grace(self):
+        self.run_checks()
+        os.replace(self.push_log, self.push_log + ".1")
+        self.now += 60
+        self.run_checks()
+        self.cluster.last_completed = "000000010000000A000000FF"  # pushed, unlogged
+        path = os.path.join(self.tmp, "state.json")
+        with open(path, encoding="utf-8") as fh:
+            state = json.load(fh)
+        state["live_log_absent"] = {"wal": "000000010000000A000000FE", "moved_at": self.now + 10 * 60}
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(state, fh)
+        statuses = []
+        for _ in range(4):  # no further segment completes
+            self.now += 60
+            statuses.append(self.run_checks()["archiver.dropped_wal"].status)
+        self.assertEqual(statuses[-1], "UNKNOWN", statuses)
+
+    def test_33l_a_rotated_copy_still_being_written_is_never_finished(self):
+        self.run_checks()
+        os.replace(self.push_log, self.push_log + ".1")
+        for minute in range(6):  # its writer keeps appending to the renamed file
+            with open(self.push_log + ".1", "a", encoding="utf-8") as fh:
+                fh.write(f"2027-01-15 07:0{minute}:00.000 P00   INFO: pushed\n")
+            self.now += 60
+            self.run_checks()
+        os.remove(self.push_log + ".1")  # gone, and its last lines may not have been read
+        self.now += 60
+        c = self.run_checks()["archiver.dropped_wal"]
+        self.assertEqual(c.status, "UNKNOWN", c.message)
+
+    def test_33k_a_daily_rotation_with_compression_and_no_create_stays_ok(self):
+        self.run_checks()
+        os.replace(self.push_log, self.push_log + ".1")
+        for _ in range(6):  # idle all day: the copy is read to its end and never grows
+            self.now += 60
+            self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "OK")
+        with open(self.push_log, "w", encoding="utf-8") as fh:  # the next push writes a new live log
+            fh.write("2027-01-15 07:00:00.000 P00   INFO: archive-push:async command begin\n")
+        self.cluster.last_completed = "000000010000000A000000FF"
+        self.now += 60
+        self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "OK")
+        os.remove(self.push_log + ".1")  # the next rotation: .1 -> .2.gz (delaycompress), .log -> .1
+        with open(self.push_log + ".2.gz", "wb") as fh:
+            fh.write(b"\x1f\x8b")
+        os.replace(self.push_log, self.push_log + ".1")
+        for _ in range(3):
+            self.now += 60
+            c = self.run_checks()["archiver.dropped_wal"]
+            self.assertEqual(c.status, "OK", c.message)
 
     def test_33j_a_rotated_copy_read_last_run_that_vanishes_with_no_live_log_is_unknown(self):
         self.run_checks()
@@ -690,6 +753,11 @@ class PrimaryWatchdogTest(unittest.TestCase):
             self.assertEqual(self.run_checks()["archiver.repo1"].status, "OK", bad)
         self.host.info[1] = info_json()
         state.pop("archive_waiting")
+        state["backup_seen"] = {"1": "x"}
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(state, fh)
+        self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "OK")
+        state.pop("backup_seen")
         for bad in ({"offset": "end"}, {"offset": -5, "ino": 1, "head_len": 0, "head": ""}):
             state["pgbackrest_log_marks"] = {"1": bad}
             with open(path, "w", encoding="utf-8") as fh:
@@ -999,7 +1067,7 @@ class ParsingTest(unittest.TestCase):
             found, mark = dropped_wal_lines(fh.name, {})
             self.assertEqual(len(found), 1)
             self.assertIsNotNone(found[0][0])
-            self.assertEqual(dropped_wal_lines(fh.name, {str(mark["ino"]): mark}), ([], mark))
+            self.assertEqual(dropped_wal_lines(fh.name, {str(mark["ino"]): mark}), ([], {**mark, "idle": 1}))
         finally:
             os.unlink(fh.name)
 

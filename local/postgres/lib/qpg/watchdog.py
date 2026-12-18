@@ -129,7 +129,17 @@ def repo_summary(stanza: str, text: str) -> dict:
             # The newest backup's START: only a backup begun after a WAL drop
             # needs nothing from before it.
             "last_backup_start": max(start for _, start, _ in done) if done else None,
+            "backup_starts": sorted({start for _, start, _ in done}),
             "last_full": max(full) if full else None}
+
+
+def _fsync_dir(path: str) -> None:
+    """Make a rename into ``path``'s directory durable."""
+    fd = os.open(os.path.dirname(path) or ".", os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 _HEAD_BYTES = 256
@@ -171,14 +181,16 @@ def dropped_wal_lines(path: str, marks: dict) -> tuple[list[tuple[float | None, 
     repository holds (the caller's ``cleared_through`` watermark drops it) or
     still uncovered, and then it is right to report it again. A last line with no newline yet is left for the
     next run: pgBackRest may be part-way through writing it. Each line comes
-    with its own timestamp (local time, as pgBackRest writes it), or None."""
+    with its own timestamp (local time, as pgBackRest writes it), or None.
+    The mark's ``idle`` counts the consecutive runs that found the file
+    continued and not grown."""
     with open(path, "rb") as fh:
         st = os.fstat(fh.fileno())
         mark = marks.get(str(st.st_ino))
-        offset = 0
+        offset, continued = 0, False
         if isinstance(mark, dict) and mark.get("ino") == st.st_ino and st.st_size >= int(mark.get("offset", 0)) \
                 and _head_digest(fh, int(mark.get("head_len", 0))) == mark.get("head"):
-            offset = int(mark["offset"])
+            offset, continued = int(mark["offset"]), True
         fh.seek(offset)
         end = offset
         found = []
@@ -194,8 +206,9 @@ def dropped_wal_lines(path: str, marks: dict) -> tuple[list[tuple[float | None, 
             found.append((at, line[:300]))
         head_len = min(end, _HEAD_BYTES)
         head = _head_digest(fh, head_len)
+    idle = int(mark.get("idle", 0)) + 1 if continued and end == offset else 0
     return found, {"ino": st.st_ino, "offset": end, "head_len": head_len, "head": head,
-                   "name": os.path.basename(path)}
+                   "name": os.path.basename(path), "idle": idle}
 
 
 @dataclass
@@ -536,6 +549,9 @@ class Watchdog:
         hours = self.cfg.getint("watchdog", "backup_max_age_hours", 26)
         days = self.cfg.getint("watchdog", "full_backup_max_age_days", 8)
         last, full = summary["last_backup"], summary["last_full"]
+        if last is not None and last > now + 300:
+            problems.append(f"the newest backup is stamped {_iso(last)}, ahead of the clock: its age, and whether "
+                            "it covers a dropped WAL, cannot be judged")
         if last is None or now - last > hours * 3600:
             problems.append(f"last backup {_iso(last) if last else 'never'} is older than {hours} h")
         if full is None or now - full > days * 86400:
@@ -569,15 +585,15 @@ class Watchdog:
 
     def _dropped_wal(self, stanza: str, summaries: dict, state: dict, last_completed: list) -> Check:
         log_dir = self.cfg.get("watchdog", "pgbackrest_log_dir", fallback="/var/log/pgbackrest") or ""
-        starts = [s["last_backup_start"] for s in summaries.values() if s is not None]
-        if summaries and len(starts) == len(summaries) and all(starts) and min(starts) <= self.clock():
-            # Everything before the oldest repository's newest backup start is
-            # covered on every repository; a drop re-read from before it is old.
-            # Never from a start ahead of the clock, and never moved back: once
-            # a drop is covered on every repository it is not revisited (the
-            # sticky record drops it the same way), even if a backup is lost.
+        cover = self._covering_starts(summaries, state)
+        if cover and all(cover.values()):
+            # Everything before the oldest repository's newest covering backup
+            # start is covered on every repository; a drop re-read from before
+            # it is old. Never moved back: once a drop is covered on every
+            # repository it is not revisited (the sticky record drops it the
+            # same way), even if a backup is lost later.
             state["dropped_wal_cleared_through"] = max(
-                min(starts), state.get("dropped_wal_cleared_through", float("-inf")))
+                min(cover.values()), state.get("dropped_wal_cleared_through", float("-inf")))
         unseen = []  # why a drop may have gone unread in this run (UNKNOWN unless a seen drop is pending)
         live = glob.glob(os.path.join(log_dir, f"{stanza}-archive-push*.log"))
         # Every uncompressed copy, live and rotated, each followed by its own
@@ -629,13 +645,9 @@ class Watchdog:
 
         def pending(entry: dict | None) -> list[int]:
             # PITR across the gap is impossible until a backup begun after it exists.
-            # A backup start ahead of the clock covers nothing: the clock stepped
-            # back, so the drop's own time is wrong in the same direction.
             if not entry:
                 return []
-            now = self.clock()
-            return sorted(i for i, s in summaries.items()
-                          if s is None or not (entry["at"] < (s["last_backup_start"] or 0) <= now))
+            return sorted(i for i, c in cover.items() if c is None or c <= entry["at"])
 
         def repos(ids: list[int]) -> str:
             return ", ".join(f"repo{i}" for i in ids)
@@ -670,6 +682,31 @@ class Watchdog:
                          f"backup every repository holds{absent}")
         return Check("archiver.dropped_wal", "OK", f"no new dropped WAL in {len(files)} archive-push log(s){absent}")
 
+    def _covering_starts(self, summaries: dict, state: dict) -> dict:
+        """Per repository, the newest backup start that can cover a drop: None
+        when the repository is unreadable, 0 when none can.
+
+        A start counts only if it was not ahead of the clock when this watchdog
+        first saw that backup: one stamped by a clock that later stepped back
+        would otherwise cover drops logged after the backup really began, once
+        the clock passed it again. First sightings are kept in the state."""
+        now = self.clock()
+        seen_all = state.setdefault("backup_seen", {})
+        cover = {}
+        for index, summary in summaries.items():
+            if summary is None:
+                cover[index] = None
+                continue
+            starts = summary.get("backup_starts")
+            if not isinstance(starts, list):  # a summary cached before this field
+                starts = [summary["last_backup_start"]] if summary.get("last_backup_start") else []
+            keys = {str(int(start)): start for start in starts}
+            old = seen_all.get(str(index)) or {}
+            seen = {k: old.get(k, now) for k in keys}  # backups expired from the repository are forgotten
+            seen_all[str(index)] = seen
+            cover[index] = max((start for k, start in keys.items() if start <= seen[k]), default=0)
+        return cover
+
     def _live_log_absent(self, state: dict, marks: dict, files: list, last_completed: list) -> str | None:
         """Why a missing live archive-push log may hide a drop, or None (and
         then ``state["live_log_absent"]["note"]`` says why nothing was missed).
@@ -677,13 +714,16 @@ class Watchdog:
         logrotate without ``create`` leaves no live log until the next push
         writes one, which on an idle primary may be hours away. Nothing can be
         missed while every copy read last run is still continued by a file
-        here and no WAL segment has completed since: a completed segment is
+        here (or is a rotated copy idle for five runs, so compressing it lost
+        nothing) and no WAL segment has completed since: a completed segment is
         pushed, and every pgBackRest command opens its log file with
         O_CREAT|O_APPEND (pgBackRest src/common/log.c logFileSet), so the
         push writes the log again. A segment that completed more than two
         minutes ago with still no live log means pushes are not logged where
         this reads."""
-        if not marks or not all(any(_continues(p, m) for p in files) for m in marks.values()):
+        def finished(m: dict) -> bool:  # a rotated copy no writer has touched for five runs
+            return not str(m.get("name", "")).endswith(".log") and int(m.get("idle", 0)) >= 5
+        if not marks or not all(finished(m) or any(_continues(p, m) for p in files) for m in marks.values()):
             return "a new drop could not be seen"
         try:
             now_wal = self._last_completed_wal(last_completed)
@@ -784,6 +824,7 @@ class Watchdog:
                     out.flush()
                     os.fsync(out.fileno())
                 os.replace(aside + ".tmp", aside)
+                _fsync_dir(aside)
             self._save_state(state)
         except OSError:
             pass
@@ -812,7 +853,8 @@ class Watchdog:
             lost.append("malformed pgbackrest_log_marks")
         for ino, mark in list((state.get("pgbackrest_log_marks") or {}).items()):
             if not (isinstance(mark, dict) and num(mark.get("offset"), 0) and num(mark.get("ino"))
-                    and num(mark.get("head_len", 0), 0) and isinstance(mark.get("head", ""), str)):
+                    and num(mark.get("head_len", 0), 0) and isinstance(mark.get("head", ""), str)
+                    and num(mark.get("idle", 0), 0)):
                 del state["pgbackrest_log_marks"][ino]
                 lost.append(f"a malformed log mark ({ino})")
         # Never ahead of now: a watermark in the future would hide every fresh drop.
@@ -821,9 +863,14 @@ class Watchdog:
             state.pop("dropped_wal_cleared_through")
         absent = state.get("live_log_absent")
         if absent is not None and not (isinstance(absent, dict) and _WAL_NAME.fullmatch(str(absent.get("wal")))
-                                       and ("moved_at" not in absent or (when(absent["moved_at"])
-                                                                         and absent["moved_at"] <= now))):
+                                       and ("moved_at" not in absent or when(absent["moved_at"]))):
             state.pop("live_log_absent")
+        elif absent is not None and absent.get("moved_at", 0) > now:
+            absent["moved_at"] = now  # the clock stepped back: keep the segment, restart its grace
+        seen = state.get("backup_seen")
+        if seen is not None and not (isinstance(seen, dict) and all(
+                isinstance(v, dict) and all(when(t) for t in v.values()) for v in seen.values())):
+            state.pop("backup_seen")
         for key, field in (("archive_waiting", "since"), ("repo_info", "at")):
             table = state.get(key)
             if table is not None and not isinstance(table, dict):
@@ -841,7 +888,10 @@ class Watchdog:
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(state, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp, path)
+        _fsync_dir(path)
 
     def allocated_storage(self) -> str:
         cmd = (self.cfg.get("watchdog", "allocated_storage_cmd") or "").strip()
