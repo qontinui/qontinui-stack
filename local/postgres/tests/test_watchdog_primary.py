@@ -1609,9 +1609,9 @@ class PrimaryWatchdogTest(unittest.TestCase):
             self.now += 60
         self.assertEqual(sent, [["archiver", "free_space"], [], []])  # 100, 99, 98 GB: one band
         self.cluster.archiver = ["7", "2027-01-15 08:05:00+00", "2027-01-15 08:04:00+00", "true"]
-        w = self.watchdog()  # a success in between is news
+        w = self.watchdog()  # intermittent: a success in between does not restart the window
         w.run()
-        self.assertIn('"archiver"', json.dumps([n["artifact_refs"] for n in w.notifier.sent]))
+        self.assertNotIn('"archiver"', json.dumps([n["artifact_refs"] for n in w.notifier.sent]))
 
     def test_50g8o_a_state_read_that_raises_anything_still_checks_and_notices(self):
         self.drop("2027-01-15 08:00:00")
@@ -1662,6 +1662,65 @@ class PrimaryWatchdogTest(unittest.TestCase):
             sent.append(sum(1 for n in w.notifier.sent if n["artifact_refs"]["check"] == "free_space"))
             self.now += 60
         self.assertEqual(sent, [1, 0, 0, 1, 1, 1])
+
+    def test_50g8q2_free_space_flapping_across_a_band_is_not_renoticed(self):
+        self.write_config({("watchdog", "free_space_floor_gb"): "30"})
+        from qpg import watchdog as wd_module
+        self.addCleanup(setattr, wd_module.shutil, "disk_usage", wd_module.shutil.disk_usage)
+        sent = []
+        for free_gb in (15.1, 14.9, 15.1, 14.9, 0.5, 0.48, 0.5, 0.0, 0.01):
+            wd_module.shutil.disk_usage = lambda path, f=free_gb: shutil._ntuple_diskusage(10**12, 0, int(f * 1e9))
+            w = self.watchdog()
+            w.run()
+            sent.append(sum(1 for n in w.notifier.sent if n["artifact_refs"]["check"] == "free_space"))
+            self.now += 60
+        self.assertEqual(sent, [1, 1, 0, 0, 1, 0, 0, 1, 0])
+
+    def test_50g8q3_a_floor_that_is_not_a_finite_number_is_unknown(self):
+        for floor in ("inf", "nan", "-1"):
+            with self.subTest(floor=floor):
+                self.write_config({("watchdog", "free_space_floor_gb"): floor})
+                c = self.run_checks()["free_space"]
+                self.assertEqual(c.status, "UNKNOWN", c.message)
+                self.assertIn("free_space_floor_gb", c.message)
+
+    def test_50g8q4_progress_inside_a_lasting_problem_is_not_renoticed(self):
+        self.write_config({("watchdog", "repo_check_minutes"): "1"})
+        self.run_checks()
+        os.replace(self.push_log, self.push_log + ".1")  # the live log goes, and pushes carry on unlogged
+        lag, absent = [], []
+        for minute in range(1, 46):
+            self.now += 60
+            self.cluster.last_completed = f"000000010000000A000000{minute + 0x10:02X}"
+            # Slow progress, then a catch-up past the waited segment that re-arms the
+            # lag clock on a later one, at a later time: the same problem, still.
+            newest = minute // 3 if minute < 25 else minute - 12
+            self.host.info[1] = info_json(max_wal=f"000000010000000A000000{newest:02X}")
+            w = self.watchdog()
+            checks = {c.name: c for c in w.run()}
+            kinds = [n["artifact_refs"]["check"] for n in w.notifier.sent]
+            lag.append(kinds.count("archiver.repo1"))
+            absent.append(kinds.count("archiver.dropped_wal"))
+        self.assertEqual(checks["archiver.repo1"].status, "ALERT", checks["archiver.repo1"].message)
+        self.assertIn("is still missing", checks["archiver.repo1"].message)
+        self.assertEqual(checks["archiver.dropped_wal"].status, "UNKNOWN", checks["archiver.dropped_wal"].message)
+        self.assertEqual(sum(lag), 1, lag)
+        self.assertEqual(sum(absent), 1, absent)
+
+    def test_50g8q5_a_broken_stderr_with_an_unsaveable_state_keeps_every_check(self):
+        from qpg import notify as notify_module
+        from qpg import watchdog as wd_module
+        broken = lambda *a, **k: (_ for _ in ()).throw(BrokenPipeError("stderr closed"))  # noqa: E731
+        for module in (notify_module, wd_module):
+            self.addCleanup(setattr, module, "log", module.log)
+            module.log = broken
+        self.drop("2027-01-15 08:00:00")
+        w = self.watchdog()
+        w._save_state = lambda state: (_ for _ in ()).throw(OSError(28, "No space left on device"))
+        checks = {c.name: c for c in w.run()}
+        self.assertNotIn("watchdog", checks)
+        self.assertEqual(checks["archiver.dropped_wal"].status, "ALERT")
+        self.assertTrue(os.path.exists(os.path.join(self.tmp, "run", "sent.json")))
 
     def test_50g8r_a_flapping_check_is_noticed_once_per_window(self):
         self.write_config({("watchdog", "free_space_floor_gb"): "30"})

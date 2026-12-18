@@ -103,6 +103,15 @@ def _run(argv: list[str]) -> subprocess.CompletedProcess:
     return subprocess.run(argv, capture_output=True, text=True, timeout=180, check=False)
 
 
+_ISO_TIME = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
+
+
+def _stable(text: str) -> str:
+    """A message with its WAL segment names and times taken out: what a repeat
+    notice is compared on when only the progress inside it moved."""
+    return _ISO_TIME.sub("<time>", _WAL_NAME.sub("<wal>", text))
+
+
 def _iso(epoch: float) -> str:
     try:
         return datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -244,6 +253,9 @@ class Check:
     # What a repeat notice is compared on, when the message carries a value that
     # moves every run (a timestamp, a free-space figure); empty: the message.
     dedupe: str = ""
+    # How bad, among notices with the same dedupe: inside the renotify window
+    # only a higher rank is noticed again, so a figure flapping across a step is not.
+    rank: int = 0
 
 
 def replica_identity_offenders(pub, publication: str) -> list[str]:
@@ -418,12 +430,15 @@ class Watchdog:
     def check_free_space(self) -> Check:
         path = self.cfg.require("cluster", "data_directory")
         floor = float(self.cfg.get("watchdog", "free_space_floor_gb", fallback="30") or 30)
+        if not math.isfinite(floor) or floor < 0:
+            raise ConfigError(f"[watchdog] free_space_floor_gb = {floor}: a finite number of GB, 0 or more")
         free = shutil.disk_usage(path).free / 1e9
         text = f"{path}: {free:.1f} GB free (floor {floor:.0f} GB)"
-        # Deduped per halving band below the floor, so a disk that keeps falling is noticed again.
+        # Ranked by halving band below the floor (below 1/2 of it is 1, below 1/4 is 2, ...),
+        # so a disk that keeps falling is noticed again, and one flapping across a band is not.
         band = 64 if free <= 0 else min(64, int(math.log2(floor / free))) if free < floor else 0
         return Check("free_space", "ALERT" if free < floor else "OK", text,
-                     dedupe=f"{path}: below 1/{2 ** band} of the floor of {floor:.0f} GB")
+                     dedupe=f"{path}: below the floor of {floor:.0f} GB", rank=band)
 
     def check_archiver(self) -> list[Check]:
         """Archiving and backups (Phase 3 of plan
@@ -512,7 +527,7 @@ class Watchdog:
         if failing == "true":
             return Check("archiver", "ALERT", f"WAL archiving is failing (last failure {last_failed}, last success "
                          f"{last_ok or 'never'}); PITR is accumulating a gap",
-                         dedupe=f"WAL archiving is failing (last success {last_ok or 'never'})")
+                         dedupe="WAL archiving is failing")
         return Check("archiver", "OK", f"failed_count={failed}, last success {last_ok or 'never'}")
 
     def _repo_info(self, stanza: str, index: int, state: dict) -> dict:
@@ -665,10 +680,14 @@ class Watchdog:
         if unknowns:
             note = "; ".join(unknowns)
             if problems:
-                return Check(f"archiver.repo{index}", "ALERT", f"repo{index}: " + "; ".join(problems) + f"; {note}")
+                text = f"repo{index}: " + "; ".join(problems) + f"; {note}"
+                return Check(f"archiver.repo{index}", "ALERT", text, dedupe=_stable(text))
             return Check(f"archiver.repo{index}", "UNKNOWN", f"repo{index}: {note}")
         if problems:
-            return Check(f"archiver.repo{index}", "ALERT", f"repo{index}: " + "; ".join(problems))
+            text = f"repo{index}: " + "; ".join(problems)
+            # A lag that persists while the repository makes progress moves only its WAL
+            # names and times: one notice per window, not one per `info` read.
+            return Check(f"archiver.repo{index}", "ALERT", text, dedupe=_stable(text))
         return Check(f"archiver.repo{index}", "OK",
                      f"repo{index}: newest WAL {newest}, last backup {_iso(last)}, last full {_iso(full)}"
                      + (f"; a {' and '.join(running)} backup is running" if running else ""))
@@ -772,16 +791,22 @@ class Watchdog:
         also = (f"; a possible drop ({possible['line']}, at {_iso(possible['at'])}) also waits for a backup "
                 f"begun after it on {repos(possible_on)}") if possible_on else ""
         also += "".join(f"; {u}" for u in unseen)
+        def check(status: str, text: str) -> Check:
+            # The missing-live-log note names the newest completed segment, which moves
+            # with every segment: compared without it. A drop's own time and line stay.
+            stable = text
+            for u in unseen:
+                stable = stable.replace(u, _stable(u))
+            return Check("archiver.dropped_wal", status, text, dedupe=stable if stable != text else "")
         if seen_on:
-            return Check("archiver.dropped_wal", "ALERT",
-                         f"pgBackRest dropped WAL at {_iso(seen['at'])} ({seen['line']}): point-in-time recovery "
-                         f"across it is impossible until a backup begun after it completes on {repos(seen_on)}{also}")
+            return check("ALERT", f"pgBackRest dropped WAL at {_iso(seen['at'])} ({seen['line']}): point-in-time "
+                         f"recovery across it is impossible until a backup begun after it completes on "
+                         f"{repos(seen_on)}{also}")
         if possible_on:
-            return Check("archiver.dropped_wal", "UNKNOWN",
-                         f"{possible['line']} (at {_iso(possible['at'])}); cleared when a backup begun after it "
-                         f"completes on {repos(possible_on)}" + "".join(f"; {u}" for u in unseen))
+            return check("UNKNOWN", f"{possible['line']} (at {_iso(possible['at'])}); cleared when a backup begun "
+                         f"after it completes on {repos(possible_on)}" + "".join(f"; {u}" for u in unseen))
         if unseen:
-            return Check("archiver.dropped_wal", "UNKNOWN", "; ".join(unseen))
+            return check("UNKNOWN", "; ".join(unseen))
         if seen or possible:
             last = max((e for e in (seen, possible) if e), key=lambda e: e["at"])
             return Check("archiver.dropped_wal", "OK",
@@ -1168,8 +1193,9 @@ class Watchdog:
             prior = sent.get(key)
             at = prior.get("at") if isinstance(prior, dict) else None
             same = c.dedupe or c.message
+            rank = prior.get("rank", 0) if isinstance(prior, dict) else 0
             if (_finite(at) and prior.get("dedupe", prior.get("message")) == same
-                    and 0 <= now - at < renotify):
+                    and 0 <= now - at < renotify and (not isinstance(rank, int) or c.rank <= rank)):
                 fresh[key] = prior
                 continue
             try:
@@ -1183,7 +1209,7 @@ class Watchdog:
             if self.notifier.enabled and not posted:  # a relay refusal is returned, not raised
                 unsent.append(f"{c.name} (not posted; see the notice-post-failed log)")
                 continue
-            fresh[key] = {"message": c.message, "dedupe": same, "at": now}
+            fresh[key] = {"message": c.message, "dedupe": same, "rank": c.rank, "at": now}
         if unsent:
             notify = Check("watchdog.notify", "UNKNOWN", "these notices could not be sent and are retried next "
                            "run: " + "; ".join(unsent))
@@ -1196,7 +1222,7 @@ class Watchdog:
                 self._save_state(state)
                 saved = True
             except OSError as exc:  # the checks above already said so; never lose them for it
-                log("watchdog-state-unsaved", str(exc))
+                _safe_log("watchdog-state-unsaved", str(exc))
         if not dry:
             self._keep_fallback_sent(None if saved else fresh)
         return checks
