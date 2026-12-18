@@ -28,6 +28,14 @@ def log(kind: str, message: str, **fields) -> None:
     print(json.dumps(record, default=str), file=sys.stderr, flush=True)
 
 
+def _quiet_log(kind: str, message: str, **fields) -> None:
+    """log() that a broken stderr cannot turn into a failed (or a repeated) post."""
+    try:
+        log(kind, message, **fields)
+    except Exception:  # noqa: BLE001,S110 -- nowhere left to say it
+        pass
+
+
 class Notifier:
     def __init__(self, config=None, force_dry_run: bool = False):
         self.enabled = False
@@ -60,14 +68,11 @@ class Notifier:
             "artifact_refs": artifact or {},
         }
         self.sent.append(payload)
-        try:
-            log("notice", title, body=body, posted=self.enabled)
-        except Exception:  # noqa: BLE001,S110 -- a broken stderr must not stop the post itself
-            pass
+        _quiet_log("notice", title, body=body, posted=self.enabled)
         if not self.enabled:
             return False
         if not self.coord_url or not self.header_file or not os.path.isfile(self.header_file):
-            log("notice-not-posted", "notify enabled but coord_url/header_file missing", title=title)
+            _quiet_log("notice-not-posted", "notify enabled but coord_url/header_file missing", title=title)
             return False
         with tempfile.NamedTemporaryFile("w", delete=False, suffix=".json") as fh:
             json.dump(payload, fh)
@@ -83,5 +88,5 @@ class Notifier:
             os.unlink(body_path)
         code = proc.stdout.strip()
         ok = code.startswith("2")
-        log("notice-posted" if ok else "notice-post-failed", title, http=code, stderr=proc.stderr.strip())
+        _quiet_log("notice-posted" if ok else "notice-post-failed", title, http=code, stderr=proc.stderr.strip())
         return ok
