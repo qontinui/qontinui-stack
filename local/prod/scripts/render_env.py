@@ -25,7 +25,7 @@ Overrides grammar, one directive per line (``#`` comments and blanks ignored):
 Encoding: every value is written double-quoted with ``\\`` ``"`` ``$`` and
 newlines escaped (``\\\\`` ``\\"`` ``\\$`` ``\\n``), so multi-line PEM keys survive.
 Whether compose decodes that exactly as intended is NOT assumed: the digest file
-holds sha256(value) per name, and scripts/env-from-ecs.sh compares it with what
+holds sha256(value) per name, and scripts/receive-env.sh compares it with what
 the ``envcheck-*`` services report from inside a container.
 
 Standard library only. Values are never printed.
