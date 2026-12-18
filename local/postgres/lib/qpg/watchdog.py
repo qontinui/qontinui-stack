@@ -1,8 +1,13 @@
-"""D11 watchdog: the slot, the lag, the follower, the host, the catalog.
+"""D11 watchdog: the slot, the lag, the follower, the host, the catalog, archiving.
 
 Runs once a minute (systemd timer). Every check yields OK, INFO, ALERT or UNKNOWN (INFO is reported, never noticed); an
 UNKNOWN is a check that could not read its signal and alerts like an ALERT —
 an unread signal never passes as healthy.
+
+``[watchdog] role``: ``subscriber`` (the default; the logical-replication era)
+runs every check below. ``primary`` (production served from this host, no
+publisher) runs only ``free_space`` and the ``archiver`` checks and opens no
+publisher connection: the subscriber-only checks read RDS, which is gone.
 
 Checks:
 
@@ -27,8 +32,23 @@ Checks:
                       ``free_space_floor_gb`` (30 GB): a full subscriber disk
                       is the likeliest way to stop apply long enough to lose
                       the slot (D4).
-* ``archiver``      — with pgBackRest on: archiving failing (the
-                      ``archive-push-queue-max`` drop shows here too).
+* ``archiver``      — with pgBackRest on: ``pg_stat_archiver``'s last failure
+                      newer than its last success. A queue-max drop does NOT
+                      show here: with ``archive-async`` pgBackRest reports the
+                      dropped segment to PostgreSQL as archived.
+* ``archiver.dropped_wal`` — a ``dropped WAL file`` line in pgBackRest's
+                      archive-push logs (offsets kept in the state file). It
+                      stays an ALERT until every enabled repository holds a
+                      backup begun after the drop: until then
+                      point-in-time recovery across the gap is impossible.
+* ``archiver.repoN`` — per enabled repository, from ``pgbackrest info`` (read
+                      every ``repo_check_minutes``) and systemd: its newest
+                      archived WAL behind the last completed segment for over
+                      ``archive_max_lag_minutes`` (10; an idle database completes
+                      no segment, so it never alerts); its last backup older
+                      than ``backup_max_age_hours`` (26) or its last full older
+                      than ``full_backup_max_age_days`` (8); a backup unit whose
+                      ``Result`` is not ``success``; a stanza status not ok.
 * ``replica_identity`` — (A2 item 6) a published table on the publisher with
                       ``relreplident = 'd'`` and no primary key, or ``'n'``:
                       production UPDATE/DELETE on it would fail.
@@ -45,18 +65,82 @@ configured on the host, otherwise stated as UNKNOWN.
 
 from __future__ import annotations
 
+import glob
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
-from .config import Config
+from . import hostcfg
+from .config import Config, ConfigError
 from .notify import Notifier, log
 from .pg import PgError, lit
 
 GB = 1024 ** 3
+ROLES = ("subscriber", "primary")
+# pgBackRest's warning when archive-push-queue-max is exceeded and a segment is
+# dropped instead of archived ("dropped WAL file '<name>' because archive queue
+# exceeded <size>").
+DROPPED_WAL = "dropped WAL file"
+_LOG_TIME = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)")
+_WAL_NAME = re.compile(r"[0-9A-F]{24}")
+
+
+def _run(argv: list[str]) -> subprocess.CompletedProcess:
+    return subprocess.run(argv, capture_output=True, text=True, timeout=180, check=False)
+
+
+def _iso(epoch: float) -> str:
+    return datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def repo_summary(stanza: str, text: str) -> dict:
+    """What the watchdog needs from ``pgbackrest --repo=N --output=json info``."""
+    data = json.loads(text)
+    found = [s for s in data if isinstance(s, dict) and s.get("name") == stanza]
+    if not found:
+        raise ValueError(f"pgbackrest info lists no stanza {stanza}")
+    st = found[0]
+    status = st.get("status") or {}
+    wal = [a["max"] for a in st.get("archive") or [] if isinstance(a.get("max"), str) and _WAL_NAME.fullmatch(a["max"])]
+    done = [(b.get("type"), int(b["timestamp"]["start"]), int(b["timestamp"]["stop"]))
+            for b in st.get("backup") or [] if isinstance(b.get("timestamp"), dict)
+            and b["timestamp"].get("start") is not None and b["timestamp"].get("stop") is not None]
+    full = [stop for kind, _, stop in done if kind == "full"]
+    return {"status_code": int(status.get("code", -1)), "status_message": str(status.get("message", "")),
+            "max_wal": max(wal) if wal else None,
+            "last_backup": max(stop for _, _, stop in done) if done else None,
+            # The newest backup's START: only a backup begun after a WAL drop
+            # needs nothing from before it.
+            "last_backup_start": max(start for _, start, _ in done) if done else None,
+            "last_full": max(full) if full else None}
+
+
+def dropped_wal_lines(path: str, mark: dict | None) -> tuple[list[tuple[float | None, str]], dict]:
+    """The ``dropped WAL file`` lines of one log since ``mark`` ({ino, offset}
+    from the last run), and the new mark. Another inode (rotated) or a file
+    shorter than the offset (truncated) is read from the start. Each line comes
+    with its own timestamp (local time, as pgBackRest writes it), or None."""
+    st = os.stat(path)
+    offset = int((mark or {}).get("offset", 0))
+    if (mark or {}).get("ino") != st.st_ino or st.st_size < offset:
+        offset = 0
+    found = []
+    with open(path, "rb") as fh:
+        fh.seek(offset)
+        for raw in fh:
+            if DROPPED_WAL.encode() not in raw:
+                continue
+            line = raw.decode("utf-8", "replace").strip()
+            m = _LOG_TIME.match(line)
+            at = time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")) if m else None
+            found.append((at, line[:300]))
+        end = fh.tell()
+    return found, {"ino": st.st_ino, "offset": end}
 
 
 @dataclass
@@ -105,16 +189,24 @@ def _pinned(slots: list[tuple[str, str, int]]) -> str:
 
 
 class Watchdog:
-    def __init__(self, cfg: Config, notifier: Notifier | None = None):
+    def __init__(self, cfg: Config, notifier: Notifier | None = None, runner=None, clock=None):
         self.cfg = cfg
+        self.role = (cfg.get("watchdog", "role", fallback="subscriber") or "subscriber").strip()
+        if self.role not in ROLES:
+            raise ConfigError(f"[watchdog] role = {self.role}: one of {', '.join(ROLES)}")
         self.notifier = notifier or Notifier(cfg)
-        self.pub = cfg.publisher("qontinui-pg-watchdog")
+        # A primary has no publisher to connect to (its subscriber-era checks read RDS).
+        self.pub = cfg.publisher("qontinui-pg-watchdog") if self.role == "subscriber" else None
         self.admin = cfg.sub_admin("qontinui-pg-watchdog")
+        self.runner = runner or _run
+        self.clock = clock or time.time
+
+    _ERRORS = (PgError, OSError, ValueError, KeyError, TypeError, ConfigError, subprocess.SubprocessError)
 
     def _guard(self, name: str, fn) -> Check:
         try:
             return fn()
-        except (PgError, OSError, ValueError, subprocess.SubprocessError) as exc:
+        except self._ERRORS as exc:
             return Check(name, "UNKNOWN", f"could not read: {exc}")
 
     # -- the checks ------------------------------------------------------------
@@ -231,9 +323,36 @@ class Watchdog:
         text = f"{path}: {free:.1f} GB free (floor {floor:.0f} GB)"
         return Check("free_space", "ALERT" if free < floor else "OK", text)
 
-    def check_archiver(self) -> Check:
+    def check_archiver(self) -> list[Check]:
+        """Archiving and backups (Phase 3 of plan
+        2026-12-17-nilan-production-hardening-after-the-cutover): one check per
+        signal, so one unreadable repository never hides another's alert."""
         if not self.cfg.getbool("pgbackrest", "enabled", False):
-            return Check("archiver", "OK", "pgBackRest not enabled")
+            return [Check("archiver", "OK", "pgBackRest not enabled")]
+        checks = [self._guard("archiver", self._archiver_stats)]
+        try:
+            stanza = hostcfg.pgbackrest_stanza(self.cfg)
+            repos = hostcfg.pgbackrest_repos(self.cfg)
+        except ConfigError as exc:
+            return checks + [Check("archiver.repos", "UNKNOWN", f"cannot list the repositories: {exc}")]
+        state = self._state()
+        last_completed: list[str | None] = []  # read once, only when a repository needs it
+        summaries: dict[int, dict | None] = {}
+        for repo in repos:
+            name = f"archiver.repo{repo.index}"
+            try:
+                summaries[repo.index] = self._repo_info(stanza, repo.index, state)
+            except self._ERRORS as exc:
+                summaries[repo.index] = None
+                checks.append(Check(name, "UNKNOWN", f"could not read pgbackrest info: {exc}"))
+                continue
+            checks.append(self._guard(name, lambda r=repo: self._repo_check(
+                r.index, summaries[r.index], state, last_completed)))
+        checks.append(self._guard("archiver.dropped_wal", lambda: self._dropped_wal(stanza, summaries, state)))
+        self._save_state(state)
+        return checks
+
+    def _archiver_stats(self) -> Check:
         rows = self.admin.rows(
             "SELECT failed_count::text, coalesce(last_failed_time::text, ''), coalesce(last_archived_time::text, ''), "
             "(coalesce(last_failed_time, '-infinity') > coalesce(last_archived_time, '-infinity'))::text "
@@ -243,6 +362,107 @@ class Watchdog:
             return Check("archiver", "ALERT", f"WAL archiving is failing (last failure {last_failed}, last success "
                          f"{last_ok or 'never'}); PITR is accumulating a gap")
         return Check("archiver", "OK", f"failed_count={failed}, last success {last_ok or 'never'}")
+
+    def _repo_info(self, stanza: str, index: int, state: dict) -> dict:
+        """``pgbackrest info`` for one repository: an SFTP round trip, so read
+        at most every ``repo_check_minutes`` and kept in the state file between."""
+        cache = state.setdefault("repo_info", {})
+        now = self.clock()
+        every = self.cfg.getint("watchdog", "repo_check_minutes", 3) * 60
+        hit = cache.get(str(index))
+        if hit and now - hit.get("at", 0) < every:
+            return hit["summary"]
+        out = self.runner(["pgbackrest", f"--stanza={stanza}", f"--repo={index}", "--output=json", "info"])
+        if out.returncode != 0:
+            raise ValueError(f"pgbackrest info --repo={index} exited {out.returncode}: "
+                             f"{(out.stderr or out.stdout).strip()[:300]}")
+        summary = repo_summary(stanza, out.stdout)
+        cache[str(index)] = {"at": now, "summary": summary}
+        return summary
+
+    def _last_completed_wal(self, memo: list) -> str:
+        """The newest COMPLETED segment: the one before the segment being written."""
+        if not memo:
+            memo.append(self.admin.scalar(
+                "SELECT pg_walfile_name(pg_current_wal_lsn() - "
+                "pg_size_bytes(current_setting('wal_segment_size')))"))
+        if not memo[0] or not _WAL_NAME.fullmatch(memo[0]):
+            raise ValueError(f"the last completed WAL segment read as {memo[0]!r}")
+        return memo[0]
+
+    def _unit_result(self, unit: str) -> str | None:
+        """A problem with a backup unit, or None. Never-run reads success."""
+        out = self.runner(["systemctl", "show", "-p", "LoadState", "-p", "Result", unit])
+        if out.returncode != 0:
+            raise ValueError(f"systemctl show {unit} exited {out.returncode}")
+        props = dict(line.split("=", 1) for line in out.stdout.splitlines() if "=" in line)
+        if props.get("LoadState") != "loaded":
+            return f"{unit} is not installed (LoadState={props.get('LoadState', '?')})"
+        if props.get("Result") != "success":
+            return f"{unit} last run Result={props.get('Result', '?')}"
+        return None
+
+    def _repo_check(self, index: int, summary: dict, state: dict, last_completed: list) -> Check:
+        now = self.clock()
+        problems = []
+        if summary["status_code"] != 0:
+            problems.append(f"stanza status {summary['status_code']} ({summary['status_message']})")
+        # WAL: alert only when a COMPLETED segment has been missing here for the
+        # limit -- an idle database completes none, so it never alerts.
+        behind = state.setdefault("archive_behind_since", {})
+        limit = self.cfg.getint("watchdog", "archive_max_lag_minutes", 10) * 60
+        newest = summary["max_wal"]
+        if newest is None or newest < self._last_completed_wal(last_completed):
+            since = behind.setdefault(str(index), now)
+            if now - since > limit:
+                problems.append(f"newest archived WAL is {newest or 'none'}; completed segments after it have "
+                                f"waited over {limit // 60} min (since {_iso(since)})")
+        else:
+            behind.pop(str(index), None)
+        hours = self.cfg.getint("watchdog", "backup_max_age_hours", 26)
+        days = self.cfg.getint("watchdog", "full_backup_max_age_days", 8)
+        last, full = summary["last_backup"], summary["last_full"]
+        if last is None or now - last > hours * 3600:
+            problems.append(f"last backup {_iso(last) if last else 'never'} is older than {hours} h")
+        if full is None or now - full > days * 86400:
+            problems.append(f"last full backup {_iso(full) if full else 'never'} is older than {days} d")
+        for kind in ("full", "diff"):
+            bad = self._unit_result(f"qontinui-pg-backup-{kind}-repo{index}.service")
+            if bad:
+                problems.append(bad)
+        if problems:
+            return Check(f"archiver.repo{index}", "ALERT", f"repo{index}: " + "; ".join(problems))
+        return Check(f"archiver.repo{index}", "OK",
+                     f"repo{index}: newest WAL {newest}, last backup {_iso(last)}, last full {_iso(full)}")
+
+    def _dropped_wal(self, stanza: str, summaries: dict, state: dict) -> Check:
+        log_dir = self.cfg.get("watchdog", "pgbackrest_log_dir", fallback="/var/log/pgbackrest") or ""
+        logs = sorted(glob.glob(os.path.join(log_dir, f"{stanza}-archive-push*.log")))
+        if not logs:
+            return Check("archiver.dropped_wal", "UNKNOWN",
+                         f"no {stanza}-archive-push*.log under {log_dir}: a drop could not be seen")
+        offsets = state.setdefault("pgbackrest_log_offsets", {})
+        for path in logs:
+            found, offsets[path] = dropped_wal_lines(path, offsets.get(path))
+            for at, line in found:
+                at = at if at is not None else self.clock()
+                prior = state.get("dropped_wal")
+                if not prior or at >= prior["at"]:
+                    state["dropped_wal"] = {"at": at, "line": line}
+        drop = state.get("dropped_wal")
+        if not drop:
+            return Check("archiver.dropped_wal", "OK", f"no dropped WAL in {len(logs)} archive-push log(s)")
+        # PITR across the gap is impossible until a backup begun after it exists.
+        pending = sorted(i for i, s in summaries.items()
+                         if s is None or (s["last_backup_start"] or 0) <= drop["at"])
+        if pending:
+            return Check("archiver.dropped_wal", "ALERT",
+                         f"pgBackRest dropped WAL at {_iso(drop['at'])} ({drop['line']}): point-in-time recovery "
+                         "across it is impossible until a backup begun after it completes on "
+                         + ", ".join(f"repo{i}" for i in pending))
+        state.pop("dropped_wal", None)
+        return Check("archiver.dropped_wal", "OK",
+                     f"the WAL dropped at {_iso(drop['at'])} is behind a newer backup on every repository")
 
     def check_replica_identity(self) -> Check:
         offenders = replica_identity_offenders(self.pub, self.cfg.publication)
@@ -309,18 +529,28 @@ class Watchdog:
             return f"RDS AllocatedStorage: UNKNOWN (reader exited {out.returncode})"
         return f"RDS AllocatedStorage: {out.stdout.strip()}"
 
+    def _archiver_checks(self) -> list[Check]:
+        try:
+            return self.check_archiver()
+        except self._ERRORS as exc:
+            return [Check("archiver", "UNKNOWN", f"could not read: {exc}")]
+
     def run(self) -> list[Check]:
-        checks = [
-            self._guard("slot", self.check_slot),
-            self._guard("orphan_sync_slots", self.check_orphan_sync_slots),
-            self._guard("apply_lag", self.check_apply_lag),
-            self._guard("follower", self.check_follower),
-            self._guard("free_space", self.check_free_space),
-            self._guard("archiver", self.check_archiver),
-            self._guard("replica_identity", self.check_replica_identity),
-        ]
-        rev = self._guard("reverse", lambda: self.check_reverse() or Check("reverse", "OK", "not configured"))
-        checks.append(rev)
+        subscriber = self.role == "subscriber"
+        checks = []
+        if subscriber:
+            checks += [
+                self._guard("slot", self.check_slot),
+                self._guard("orphan_sync_slots", self.check_orphan_sync_slots),
+                self._guard("apply_lag", self.check_apply_lag),
+                self._guard("follower", self.check_follower),
+            ]
+        checks.append(self._guard("free_space", self.check_free_space))
+        checks += self._archiver_checks()
+        if subscriber:
+            checks.append(self._guard("replica_identity", self.check_replica_identity))
+            checks.append(self._guard("reverse", lambda: self.check_reverse() or Check("reverse", "OK",
+                                                                                         "not configured")))
         for c in checks:
             log("watchdog-check", f"{c.name} {c.status}", detail=c.message)
         bad = [c for c in checks if c.status in ("ALERT", "UNKNOWN")]
@@ -336,10 +566,10 @@ class Watchdog:
                 fresh[key] = prior
                 continue
             fresh[key] = {"message": c.message, "at": now}
-            self.notifier.notice(
-                f"local/postgres watchdog {c.status}: {c.name}",
-                f"{c.message}\n{self.allocated_storage()}",
-                {"check": c.name, "status": c.status})
+            # The RDS line belongs to the subscriber era; a primary has no RDS.
+            body = f"{c.message}\n{self.allocated_storage()}" if subscriber else c.message
+            self.notifier.notice(f"local/postgres watchdog {c.status}: {c.name}", body,
+                                 {"check": c.name, "status": c.status, "role": self.role})
         state["sent"] = fresh
         self._save_state(state)
         return checks

@@ -228,7 +228,13 @@ class PgBackRestReposTest(unittest.TestCase):
         diff2 = self.read("etc/systemd/system/qontinui-pg-backup-diff-repo2.service")
         self.assertIn("--repo=1 --process-max=8 --type=full backup", full1)
         self.assertIn("--repo=2 --process-max=2 --type=diff backup", diff2)
-        self.assertIn("/usr/bin/flock /run/lock/qontinui-pg-backup.lock", full1)
+        for unit in (full1, diff2):
+            self.assertIn("/usr/bin/flock -w 43200 /run/qontinui-pg-backup/backup.lock", unit)
+            # postgres creates the lock, so the directory is the unit's own; Preserve keeps
+            # one unit's stop from removing it under a sibling that holds the lock.
+            for line in ("RuntimeDirectory=qontinui-pg-backup", "RuntimeDirectoryMode=0700",
+                         "RuntimeDirectoryPreserve=yes", "User=postgres"):
+                self.assertIn(line, unit.splitlines())
         passes = []
         for n in (1, 2):
             path = self.conf_d(f"qontinui-repo{n}-cipher.conf")
@@ -274,10 +280,47 @@ class PgBackRestReposTest(unittest.TestCase):
         for key in ("storage-verify-tls", "s3-verify-tls", "s3-verify-ssl"):
             self.assert_refused({**s3, ("pgbackrest.repo3", key): "n"}, f"{key} = n")
 
+    def test_05b2_azure_tls_alias_is_refused_on_its_value(self):
+        # On an s3 repository azure-verify-tls is refused for its FAMILY; on an
+        # azure one only its value can refuse it.
+        azure = {("pgbackrest.repo4", "enabled"): "true", ("pgbackrest.repo4", "type"): "azure",
+                 ("pgbackrest.repo4", "path"): "/qontinui"}
+        res = self.install({**azure, ("pgbackrest.repo4", "azure-verify-tls"): "y"})
+        self.assertNotIn("azure-verify-tls", res.stderr)
+        self.assertIn("repo4-azure-verify-tls=y", self.read("etc/pgbackrest/pgbackrest.conf").splitlines())
+        for bad in ("n", "N", "false"):
+            self.assert_refused({**azure, ("pgbackrest.repo4", "azure-verify-tls"): bad},
+                                f"azure-verify-tls = {bad}: only y")
+
     def test_05c_retention_days_must_be_a_positive_integer(self):
-        for bad in ("0", "abc"):
-            self.assert_refused({("pgbackrest.repo1", "retention_full_days"): bad},
-                                f"retention_full_days = {bad} is not a positive integer")
+        # "²" and "٣" pass str.isdigit(); int() refuses the first and reads the second.
+        for key in ("retention_full_days", "process_max"):
+            for bad in ("0", "abc", "²", "٣", "1 2", "+2"):
+                self.assert_refused({("pgbackrest.repo1", key): bad},
+                                    f"[pgbackrest.repo1] {key} = {bad} is not a positive integer")
+            for bad in ("²", "٣"):
+                self.assert_refused({("pgbackrest", key): bad, ("pgbackrest.repo1", key): None,
+                                     ("pgbackrest.repo2", key): None},
+                                    f"{key} = {bad} is not a positive integer")
+
+    def test_05d_global_process_max_is_a_positive_integer(self):
+        # [pgbackrest] process_max is rendered as the global process-max even when
+        # every repository overrides it, so it is checked on its own.
+        self.assert_refused({("pgbackrest", "process_max"): "²"},
+                            "[pgbackrest] process_max = ² is not a positive integer")
+        self.assert_refused({("pgbackrest", "process_max"): "0"},
+                            "[pgbackrest] process_max = 0 is not a positive integer")
+
+    def test_05e_stanza_is_one_word(self):
+        for bad in ("qontinui\n[global]\nrepo1-cipher-type=none", "qon tinui", "qontinui;rm", "../x"):
+            self.assert_refused({("pgbackrest", "stanza"): bad}, "[pgbackrest] stanza")
+        self.assertFalse(os.path.exists(os.path.join(self.root, "etc/pgbackrest/pgbackrest.conf")),
+                         "a refused stanza still rendered pgbackrest.conf")
+        res = self.install({("pgbackrest", "stanza"): "qontinui_prod-2"})
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("[qontinui_prod-2]", self.read("etc/pgbackrest/pgbackrest.conf").splitlines())
+        self.assertIn("--stanza=qontinui_prod-2 --repo=1",
+                      self.read("etc/systemd/system/qontinui-pg-backup-full-repo1.service"))
 
     def test_06_bad_sections_are_refused(self):
         self.assert_refused({("pgbackrest.repo5", "type"): "posix"}, "[pgbackrest.repo5] is not a repository")
@@ -366,6 +409,35 @@ class PgBackRestReposTest(unittest.TestCase):
         self.assertEqual(self.install().returncode, 0)
         os.chmod(self.conf_d("qontinui-repo1-cipher.conf"), 0o600)
         self.assert_check_fails("qontinui-repo1-cipher.conf: mode 0o600")
+
+    def test_15_a_planted_conf_d_file_that_turns_checks_off_fails_check(self):
+        # pgBackRest reads every conf.d file like pgbackrest.conf, whoever wrote it.
+        self.assertEqual(self.install().returncode, 0)
+        cases = [(f"repo1-{key}={val}", f"repo1-{key}={val}")
+                 for key in ("storage-verify-tls", "s3-verify-tls", "s3-verify-ssl", "azure-verify-tls")
+                 for val in ("n", "false")]
+        cases += [(f"repo2-sftp-host-key-check-type={val}", f"repo2-sftp-host-key-check-type={val}")
+                  for val in ("none", "accept-new")]
+        planted = self.conf_d("zz-planted.conf")
+        for line, needle in cases:
+            with self.subTest(line=line):
+                with open(planted, "w", encoding="utf-8") as fh:
+                    fh.write(f"[global]\n{line}\n")
+                os.chmod(planted, 0o640)
+                self.assert_check_fails(f"{needle} ")
+                self.assert_check_fails("in conf.d/zz-planted.conf")
+        os.remove(planted)
+        self.assertEqual(sh("--check", "--root", self.root).returncode, 0)
+
+    def test_16_pgbackrest_conf_that_turns_checks_off_fails_check(self):
+        self.assertEqual(self.install().returncode, 0)
+        path = os.path.join(self.root, "etc/pgbackrest/pgbackrest.conf")
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text.replace("repo1-sftp-host-key-check-type=strict", "repo1-sftp-host-key-check-type=none"))
+        self.assert_check_fails("repo1-sftp-host-key-check-type=none")
+        self.assert_check_fails("in pgbackrest.conf")
 
     def test_14_uninstall_refuses_a_config_the_validator_refuses(self):
         self.assertEqual(self.install().returncode, 0)

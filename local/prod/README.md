@@ -48,7 +48,7 @@ one credential chain for both.
 
 | Script | Kind | Does |
 |---|---|---|
-| `install.sh` | Nilan | `--prepare-volume`, install / `--enable`, `--check`, `--uninstall` |
+| `install.sh` | Nilan | `--prepare-volume`, install / `--enable`, `--check [--expect-commit <sha>]`, `--uninstall` |
 | `scripts/iam-keys.sh` | driver | creates the IAM users' access keys straight into `/data/prod/secrets/iam-*.json` |
 | `scripts/pull-images.sh` | driver | pulls the images production runs now from ECR to Nilan, digest-checked |
 | `scripts/env-from-ecs.sh` → `receive-env.sh` | driver → Nilan | renders `coord.env`, `web.env`, `migrator.env`, `compose.env` from the live task definitions and secrets, and proves each value arrives intact (`envcheck`) |
@@ -97,6 +97,25 @@ your `gh` login (admin on both repos), and hands it to the runner's `config.sh`
 only through its environment.
 
 ## Order
+
+**First, before running anything from `/opt/qontinui-prod`** (a rehearsal
+step, a window step, a restore): prove the installed copy is the commit that
+was signed off, not whatever an earlier `install.sh` left there.
+
+```bash
+# Nilan, from the clone (git fetch first: an unknown sha is exit 2, never a pass)
+sudo local/prod/install.sh --check --expect-commit <rehearsal sha>   # must exit 0
+```
+
+`install.sh` records the commit it copied in `/opt/qontinui-prod/INSTALLED_FROM`
+(with ` dirty` when `local/prod` or `object-store` had uncommitted changes), and
+every `--check` prints it. `--expect-commit` FAILs on a different or dirty
+stamp, and on every file under `/opt/qontinui-prod/local/prod` or
+`/opt/qontinui-prod/object-store` that differs from `git archive <sha>`, naming
+each one. A non-zero exit means re-install from that commit first. This is the
+check that was missing in the 2026-12-17 window, when an installed
+`restore.sh` from before the ledger prestage restored `coord.git_write_ledger`
+empty and still said `DONE ok`.
 
 One-time setup (Phase 1, mostly done on 2026-12-15; see the runbook):
 
