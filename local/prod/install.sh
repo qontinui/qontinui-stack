@@ -195,7 +195,7 @@ install_all() {
     run systemctl disable --now qontinui-prod.service
   fi
   if [ "$ENABLE" = 1 ]; then
-    [ -s "$VOL_MNT/secrets/compose.env" ] || die "no $VOL_MNT/secrets/compose.env yet: run pull-images.sh and env-from-ecs.sh from the driver first"
+    [ -s "$VOL_MNT/secrets/compose.env" ] || die "no $VOL_MNT/secrets/compose.env yet: provide it before --enable (it must hold COORD_TAG, WEB_TAG, MIGRATOR_TAG, REDIS_PASSWORD, NATS_PASSWORD, S3_ACCESS_KEY, S3_SECRET_KEY, METRICS_TOKEN; deploy.sh updates the tags afterwards)"
     run systemctl enable --now qontinui-prod.service qontinui-prod-logical-dump.timer
   fi
   say "installed"
@@ -248,7 +248,7 @@ check() {
       docker compose -f "$OPT/local/prod/docker-compose.yml" --env-file "$VOL_MNT/secrets/compose.env" config -q
     for f in coord.env web.env migrator.env; do verdict "$f present" "$f missing" test -s "$VOL_MNT/secrets/$f"; done
   else
-    echo "INFO no compose.env yet (pull-images.sh, then env-from-ecs.sh)"
+    echo "INFO no compose.env yet (provide it in $VOL_MNT/secrets with every key docker-compose.yml requires; deploy.sh updates the image tags)"
   fi
   if systemctl is-enabled --quiet qontinui-prod.service 2>/dev/null; then ok "qontinui-prod.service enabled"
   else echo "INFO qontinui-prod.service not enabled"; fi

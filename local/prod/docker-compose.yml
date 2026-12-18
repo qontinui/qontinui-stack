@@ -19,10 +19,11 @@
 #     (db 1, since 2026-12-17) for its cache, rate limits and ARQ job queue, so
 #     a Redis restart also drops web's queued jobs. One maxmemory and one
 #     allkeys-lru pool cover both databases: web load can evict coord keys.
-#   * Secrets live in /data/prod/secrets (0700 root), rendered by
-#     scripts/env-from-ecs.sh from the live ECS task definitions plus
-#     env/*.overrides.env. Nothing secret is committed and no default here is a
-#     credential: a missing compose.env fails `docker compose config` loudly
+#   * Secrets live in /data/prod/secrets (0700 root), rendered once by
+#     scripts/receive-env.sh from the ECS task definitions plus
+#     env/*.overrides.env, and maintained there by hand since the AWS
+#     teardown of 2026-12-18. Nothing secret is committed and no default
+#     here is a credential: a missing compose.env fails `docker compose config` loudly
 #     (${VAR:?}) rather than starting with a guessable value.
 #
 # Exposure: nothing publishes on the tailnet or any public interface. The
@@ -337,8 +338,8 @@ services:
       TUNNEL_TOKEN: ${TUNNEL_TOKEN:-}
 
   # Print the sha256 of each named variable as a container receives it from its
-  # env file, never the value. scripts/env-from-ecs.sh compares these with the
-  # digests it computed from the source, which is how a multi-line PEM mangled
+  # env file, never the value. scripts/receive-env.sh compares these with the
+  # digests render_env.py computed from the source, which is how a multi-line PEM mangled
   # by env-file quoting is caught before coord starts. One service per env
   # file, because coord.env and web.env share names (DATABASE_URL, ...).
   envcheck-coord:

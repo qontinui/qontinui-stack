@@ -6,8 +6,13 @@
 #
 #   iam-keys.sh            create a key for each user that Nilan does not hold yet
 #   iam-keys.sh --rotate   create a fresh key for both; prints the OLD key ids to
-#                          delete once env-from-ecs.sh has re-rendered and the
-#                          stack restarted (deleting is ask-first: not done here)
+#                          delete once the new key is in the env files and the
+#                          stack restarted (deleting is ask-first: not done
+#                          here). The env files are edited by hand: coord's key
+#                          is in coord.env and, as S3_ACCESS_KEY/S3_SECRET_KEY,
+#                          in compose.env; web's is in web.env. env-from-ecs.sh,
+#                          which re-rendered them from ECS, was deleted with
+#                          the AWS teardown (2026-12-18).
 #
 # Creating a credential is ask-first under served policy aws-cli-authorized; the
 # operator's approval of plan 2026-12-15-production-moves-off-aws-onto-nilan-by-
@@ -40,7 +45,7 @@ for svc in coord web; do
     | tr '\t' '\n' | grep -qx "$new" || die "$user: new key $new not listed by IAM"
   say "$user: new key $new is on Nilan and listed by IAM"
   if [ "$rotate" = 1 ] && [ -n "$existing" ]; then
-    say "$user: OLD key(s) to delete after re-render + restart: $existing"
+    say "$user: OLD key(s) to delete once the new key is in the env files and the stack restarted: $existing"
   fi
 done
-say "next: scripts/env-from-ecs.sh"
+say "next: put the new keys into coord.env, web.env and compose.env (S3_ACCESS_KEY/S3_SECRET_KEY) on Nilan by hand"

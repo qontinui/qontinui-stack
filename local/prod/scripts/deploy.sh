@@ -5,8 +5,8 @@
 #   deploy.sh web TAG [--migrator-tag MTAG]
 #
 # The image qontinui-prod-<service>:TAG must exist (the deploy workflow builds it
-# on Nilan's production-deploy runner; before cutover pull-images.sh puts it
-# here). For web, the migrator (qontinui-prod-migrator:MTAG, default TAG) runs
+# on Nilan's production-deploy runner; nothing pulls images from a registry).
+# For web, the migrator (qontinui-prod-migrator:MTAG, default TAG) runs
 # `alembic upgrade head` first, as ECS's deploy did. Then the service is
 # recreated with the new tag and probed through the edge until healthy; on
 # failure the previous tag is put back and the service recreated again.

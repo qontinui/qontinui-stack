@@ -50,8 +50,7 @@ one credential chain for both.
 |---|---|---|
 | `install.sh` | Nilan | `--prepare-volume`, install / `--enable`, `--check [--expect-commit <sha>]`, `--uninstall` |
 | `scripts/iam-keys.sh` | driver | creates the IAM users' access keys straight into `/data/prod/secrets/iam-*.json` |
-| `scripts/pull-images.sh` | driver | pulls the images production runs now from ECR to Nilan, digest-checked |
-| `scripts/env-from-ecs.sh` → `receive-env.sh` | driver → Nilan | renders `coord.env`, `web.env`, `migrator.env`, `compose.env` from the live task definitions and secrets, and proves each value arrives intact (`envcheck`) |
+| `scripts/receive-env.sh` | Nilan | renders `coord.env`, `web.env`, `migrator.env`, `compose.env` from a collect-env bundle on stdin, and proves each value arrives intact (`envcheck`). The bundle came from `aws_helpers.py collect-env`, which reads ECS; with ECS deleted (2026-12-18) nothing produces one, so these files are now maintained by hand on Nilan |
 | `scripts/dump.sh rds\|prestage-ledger\|jetstream\|fetch\|clean` | driver | one-off Fargate exports to S3, then a presigned download to `/data/prod/transfer/<run>`; `prestage-ledger` copies `coord.git_write_ledger` ahead of the window |
 | `scripts/restore.sh` | Nilan | roles, `pg_restore -j 32` (in sections around the prestaged ledger), analyze, exact-count comparison |
 | `scripts/restore-jetstream.sh` | Nilan | puts the exported JetStream store in place |
@@ -127,8 +126,11 @@ sudo local/prod/install.sh          # units, drop-ins, network, directories; sta
 # spaceship
 terraform -chdir=aws/staging apply -target=module.nilan_service_users
 local/prod/scripts/iam-keys.sh
-local/prod/scripts/pull-images.sh
-local/prod/scripts/env-from-ecs.sh
+# then the images and env files: done once before the cutover by
+# pull-images.sh (from ECR) and env-from-ecs.sh (from ECS), both deleted with
+# the AWS teardown on 2026-12-18. compose.env and the service env files now
+# have to be provided (by hand) in /data/prod/secrets; deploy.sh deploys
+# images the deploy workflows build on Nilan.
 # Nilan: the stateful pieces only, to prove them; coord and web stay stopped
 cd /opt/qontinui-prod/local/prod
 sudo docker compose --env-file /data/prod/secrets/compose.env up -d redis nats object-store object-store-init

@@ -17,7 +17,6 @@ set -euo pipefail
 PROD_HOST="${QONTINUI_PROD_HOST:-nilan}"
 PROD_ACCOUNT="047719635665"
 PROD_REGION="us-east-1"
-PROD_CLUSTER="qontinui-staging"
 PROD_ROOT="/data/prod"
 PROD_SECRETS="$PROD_ROOT/secrets"
 PROD_OPT="/opt/qontinui-prod"
@@ -92,9 +91,3 @@ prod_wait() {
 }
 
 prod_follow() { ssh -o BatchMode=yes "$PROD_HOST" "sudo tail -f $PROD_ROOT/logs/$1.log"; }
-
-# The live task definition ARN of an ECS service.
-service_task_def() {
-  aws ecs describe-services --cluster "$PROD_CLUSTER" --services "$1" \
-    --query 'services[0].taskDefinition' --output text
-}
