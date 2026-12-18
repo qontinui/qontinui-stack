@@ -459,6 +459,8 @@ class Watchdog:
         except Exception as exc:  # noqa: BLE001 -- one notice per outage, whatever psql says on the way
             c = _unreadable("postgres", exc, "the cluster does not answer")
             return Check(c.name, c.status, c.message, dedupe="the cluster does not answer")
+        if in_recovery not in ("t", "f"):
+            return Check("postgres", "UNKNOWN", f"pg_is_in_recovery() read {in_recovery!r}")
         if in_recovery == "t":
             return Check("postgres", "ALERT", "the primary is in recovery and refuses every write (a restore "
                          "paused at its target, or a standby.signal): promote it or remove the signal")

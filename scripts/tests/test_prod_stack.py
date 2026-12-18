@@ -143,6 +143,16 @@ class Units(unittest.TestCase):
         self.assertRegex(u, r"(?m)^Requires=.*data-prod\.mount")
         self.assertRegex(u, r"(?m)^Slice=prod\.slice$")
 
+    def test_the_dump_timer_never_starts_the_cluster(self) -> None:
+        lines = (PROD / "systemd" / "qontinui-prod-logical-dump.service").read_text(encoding="utf-8").splitlines()
+        pairs = [(x.split("=", 1)[0].strip(), x.split("=", 1)[1].split()) for x in lines
+                 if "=" in x and not x.lstrip().startswith("#")]
+        pulls = [v for k, vs in pairs if k in ("Requires", "BindsTo", "Wants", "Requisite", "PartOf", "Upholds")
+                 for v in vs]
+        self.assertNotIn("postgresql@16-qontinui.service", pulls, lines)
+        self.assertIn("data-prod.mount", pulls, lines)
+        self.assertIn("postgresql@16-qontinui.service", [v for k, vs in pairs if k == "After" for v in vs], lines)
+
     def test_slice_weights(self) -> None:
         s = (PROD / "systemd" / "prod.slice").read_text(encoding="utf-8")
         self.assertRegex(s, r"(?m)^CPUWeight=1000$")

@@ -1,6 +1,9 @@
 [Unit]
 Description=Qontinui production: nightly pg_dump of the non-coord schemas
-Requires=postgresql@16-qontinui.service data-prod.mount
+# Ordered after the cluster, never requiring it: with Requires= this nightly
+# timer (Persistent=true) would start a cluster stopped on purpose, a pgBackRest
+# restore writing PGDATA included. Against a down cluster pg_dump fails the run.
+Requires=data-prod.mount
 After=postgresql@16-qontinui.service data-prod.mount
 
 [Service]

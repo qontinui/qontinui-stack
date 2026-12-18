@@ -1976,6 +1976,9 @@ class PrimaryWatchdogTest(unittest.TestCase):
         self.assertEqual(sent, [1, 0, 0])
         self.cluster.in_recovery = "f"
         self.assertEqual(self.run_checks()["postgres"].status, "OK")
+        for odd in (None, "", "true"):
+            self.cluster.in_recovery = odd
+            self.assertEqual(self.run_checks()["postgres"].status, "UNKNOWN", odd)
 
     def test_50g8q5_a_broken_stderr_with_an_unsaveable_state_keeps_every_check(self):
         from qpg import notify as notify_module
