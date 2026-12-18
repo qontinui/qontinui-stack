@@ -161,6 +161,35 @@ class InstallerStamp(unittest.TestCase):
         # cp -a copies ignored files too, so they make the stamp dirty (bytecode aside).
         self.assertIn("status --porcelain --ignored -- local/prod object-store", self.TEXT)
 
+    def test_a_large_dirty_listing_is_stamped_dirty(self) -> None:
+        # `git status | grep -q` under pipefail: grep exits early, git takes SIGPIPE and a
+        # dirty tree reads clean. Run the real function over 3000 untracked files.
+        lines = self.TEXT.splitlines()
+        fn = self.TEXT.split("\ninstalled_from() {", 1)[1].split("\n}\n", 1)[0]
+        prelude = [ln for ln in lines if ln.startswith(("git_repo() ", "PYCACHE="))]
+        self.assertEqual(len(prelude), 2, prelude)
+        with tempfile.TemporaryDirectory(prefix="prod-stamp-") as tmp:
+            repo = Path(tmp)
+            (repo / "local/prod").mkdir(parents=True)
+            (repo / "object-store").mkdir()
+            (repo / "local/prod/a").write_text("a\n", encoding="utf-8")
+            subprocess.run([*GIT, "-C", tmp, "init", "-q"], check=True)
+            subprocess.run([*GIT, "-C", tmp, "add", "-A"], check=True)
+            subprocess.run([*GIT, "-C", tmp, "commit", "-qm", "x"], check=True)
+            script = "\n".join(["set -euo pipefail", f"REPO={tmp}", *prelude, "installed_from() {" + fn + "\n}",
+                                "installed_from"])
+            run = lambda: subprocess.run(["bash", "-c", script], capture_output=True, text=True,  # noqa: E731
+                                         timeout=60, check=False).stdout.strip()
+            self.assertFalse(run().endswith("dirty"), "a clean tree reads dirty")
+            pyc = repo / "local/prod/__pycache__"
+            pyc.mkdir()
+            (pyc / "x.pyc").write_bytes(b"\0")
+            self.assertFalse(run().endswith("dirty"), "bytecode alone made the stamp dirty")
+            for i in range(3000):
+                (repo / "local/prod" / f"untracked-{i:04d}").write_text("", encoding="utf-8")
+            for _ in range(3):
+                self.assertTrue(run().endswith(" dirty"), "a dirty tree was stamped clean")
+
     def test_the_copy_drops_bytecode_before_the_stamp(self) -> None:
         body = self.TEXT.split("install_all() {", 1)[1].split("\n}\n", 1)[0]
         drop = body.index('find "$OPT.new" -depth -type d -name "$PYCACHE" -exec rm -rf {} +')

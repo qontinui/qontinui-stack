@@ -259,13 +259,53 @@ class PrimaryWatchdogTest(unittest.TestCase):
         self.assertGreater(os.path.getsize(self.push_log), old_size)
         self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "ALERT")
 
+    def test_32d_a_drop_written_just_before_a_copytruncate_is_read_from_the_copy(self):
+        self.run_checks()
+        self.drop(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(NOW - 60)))
+        shutil.copy(self.push_log, self.push_log + ".1")  # copytruncate: the live file keeps its inode
+        with open(self.push_log, "w", encoding="utf-8") as fh:
+            fh.write("2027-01-15 07:00:00.000 P00   INFO: archive-push:async command begin\n")
+        c = self.run_checks()["archiver.dropped_wal"]
+        self.assertEqual(c.status, "ALERT", c.message)
+        self.assertIn("000000010000000A000000F0", c.message)
+
+    def test_32e_a_rotated_copy_that_is_gone_is_unknown(self):
+        self.run_checks()
+        os.replace(self.push_log, self.push_log + ".1")
+        os.remove(self.push_log + ".1")  # compressed at once, or removed
+        with open(self.push_log, "w", encoding="utf-8") as fh:
+            fh.write("2027-01-15 07:00:00.000 P00   INFO: archive-push:async command begin\n")
+        c = self.run_checks()["archiver.dropped_wal"]
+        self.assertEqual(c.status, "UNKNOWN", c.message)
+        self.assertIn("old copy is gone", c.message)
+
+    def test_32f_a_half_written_drop_line_is_read_once_it_is_complete(self):
+        self.run_checks()
+        line = ("2027-01-15 07:59:00.000 P00   WARN: dropped WAL file '000000010000000A000000F0' because "
+                "archive queue exceeded 20GB\n")
+        with open(self.push_log, "a", encoding="utf-8") as fh:
+            fh.write(line[:40])
+        self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "OK")
+        with open(self.push_log, "a", encoding="utf-8") as fh:
+            fh.write(line[40:])
+        self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "ALERT")
+
+    def test_33b_a_seen_drop_outranks_a_possible_one(self):
+        self.drop(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(NOW - 60)))
+        with open(os.path.join(self.tmp, "state.json"), "w", encoding="utf-8") as fh:
+            fh.write("{not json")
+        c = self.run_checks()["archiver.dropped_wal"]
+        self.assertEqual(c.status, "ALERT", c.message)
+
     def test_34_an_unreadable_state_file_is_unknown_until_a_newer_backup(self):
         self.run_checks()
         with open(os.path.join(self.tmp, "state.json"), "w", encoding="utf-8") as fh:
             fh.write("{not json")
         c = self.run_checks()["archiver.dropped_wal"]
         self.assertEqual(c.status, "UNKNOWN", c.message)
-        self.assertIn("state file was unreadable", c.message)
+        self.assertIn("state was unreadable", c.message)
+        self.assertTrue([n for n in os.listdir(self.tmp) if n.startswith("state.json.corrupt-")],
+                        "the unparseable file was not kept aside")
         for repo in (1, 2):
             self.host.info[repo] = info_json(backups=[("full", NOW - 2 * 86400), ("diff", NOW + 900)])
         self.now += 4 * 60
@@ -324,6 +364,55 @@ class PrimaryWatchdogTest(unittest.TestCase):
         self.assertEqual(statuses[-1], "ALERT")
         self.assertIn("000000010000000A000000E1", checks["archiver.repo2"].message)
 
+    def test_40d_a_repo_lagging_at_the_limit_never_alerts(self):
+        # Every segment reaches the repository 10 minutes after it completes: at the
+        # limit, never over it. A cached `info` read must not count as a later one.
+        for minute in range(40):
+            self.cluster.last_completed = f"000000010000000A{0x100 + minute:08X}"
+            for repo in (1, 2):
+                self.host.info[repo] = info_json(max_wal=f"000000010000000A{0x100 + minute - 10:08X}")
+            c = self.run_checks()["archiver.repo1"]
+            self.assertEqual(c.status, "OK", f"minute {minute}: {c.message}")
+            self.now += 60
+
+    def test_35_a_malformed_state_entry_heals_instead_of_wedging(self):
+        self.run_checks()
+        path = os.path.join(self.tmp, "state.json")
+        with open(path, encoding="utf-8") as fh:
+            state = json.load(fh)
+        state["archive_waiting"] = {"1": {"segment": "x", "since": "yesterday"}}
+        state["repo_info"]["2"]["at"] = "soon"
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(state, fh)
+        checks = self.run_checks()
+        self.assertEqual(checks["archiver.repo1"].status, "OK", checks["archiver.repo1"].message)
+        self.assertEqual(checks["archiver.repo2"].status, "OK", checks["archiver.repo2"].message)
+        state["pgbackrest_log_offsets"] = {self.push_log: {"offset": "end"}}
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(state, fh)
+        self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "UNKNOWN")
+        self.now += 4 * 60
+        for repo in (1, 2):
+            self.host.info[repo] = info_json(backups=[("full", NOW - 2 * 86400), ("diff", NOW + 900)])
+        self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "OK")
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads a 000 file")
+    def test_36_a_state_file_that_cannot_be_opened_is_left_intact(self):
+        self.drop(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(NOW - 60)))
+        self.run_checks()
+        path = os.path.join(self.tmp, "state.json")
+        with open(path, "rb") as fh:
+            before = fh.read()
+        os.chmod(path, 0)
+        try:
+            checks = self.run_checks()
+        finally:
+            os.chmod(path, 0o600)
+        self.assertEqual(checks["archiver"].status, "UNKNOWN")
+        with open(path, "rb") as fh:
+            self.assertEqual(fh.read(), before, "an unreadable state file was overwritten")
+        self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "ALERT")
+
     def test_41_an_idle_database_never_alerts(self):
         # No segment completed since the repository's newest: nothing is missing.
         self.cluster.last_completed = CURRENT_DONE
@@ -356,12 +445,25 @@ class PrimaryWatchdogTest(unittest.TestCase):
         self.assertEqual(self.run_checks()["archiver.repo2"].status, "UNKNOWN")
         self.assertEqual(self.host.info_calls(), calls, "repo2 was re-read inside repo_check_minutes")
 
-    def test_43c_a_malformed_info_entry_is_unknown_not_a_crash(self):
-        self.host.info[1] = json.dumps([{"name": "qontinui", "status": {"code": 0, "message": "ok"},
-                                         "archive": ["not-an-object"], "backup": [7]}])
-        checks = self.run_checks()
-        self.assertIn(checks["archiver.repo1"].status, ("ALERT", "UNKNOWN"))
-        self.assertEqual(checks["archiver.repo2"].status, "OK")
+    def test_43c_a_malformed_info_entry_is_skipped(self):
+        s = repo_summary("qontinui", json.dumps([{"name": "qontinui", "status": {"code": 0, "message": "ok"},
+                                                  "archive": ["not-an-object"], "backup": [7]}]))
+        self.assertIsNone(s["max_wal"])
+        self.assertIsNone(s["last_backup"])
+
+    def test_43d_an_unexpected_parse_error_is_unknown_not_a_crashed_run(self):
+        import qpg.watchdog as wd
+        real = wd.repo_summary
+
+        def broken(stanza, text):
+            raise AttributeError("'str' object has no attribute 'get'")
+        wd.repo_summary = broken
+        try:
+            checks = self.run_checks()
+        finally:
+            wd.repo_summary = real
+        self.assertEqual(checks["archiver.repo1"].status, "UNKNOWN")
+        self.assertIn("free_space", checks)
 
     def test_44_a_bad_stanza_status_alerts(self):
         self.host.info[1] = info_json(code=2)

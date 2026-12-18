@@ -432,7 +432,7 @@ def check_pgbackrest(cfg: Config, root: str, allow_placeholders: bool) -> list[t
                         sources.append((f"conf.d/{name}", fh.read()))
                 except OSError as exc:
                     out.append((False, f"{CONF_D}/{name}: readable ({exc.strerror})"))
-    seen: dict[str, str] = {}
+    seen: dict[str, tuple[str, str]] = {}
     stray: list[str] = []
     twice: list[str] = []
     weak: list[str] = []
@@ -442,8 +442,9 @@ def check_pgbackrest(cfg: Config, root: str, allow_placeholders: bool) -> list[t
                 stray.append(f"{key} in {label}")
             canonical = f"repo{index}-{key.split('-', 1)[1]}"  # repo-path and repo1-path are one option
             if canonical in seen:
-                twice.append(f"{key} in {seen[canonical]} and {label}")
-            seen[canonical] = label
+                first_key, first_label = seen[canonical]
+                twice.append(f"{first_key} in {first_label} and {key} in {label}")
+            seen[canonical] = (key, label)
             why = _weakened(key, value)
             if why:
                 weak.append(f"{why} in {label}")

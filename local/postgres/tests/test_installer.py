@@ -437,6 +437,15 @@ class PgBackRestReposTest(unittest.TestCase):
         os.remove(planted)
         self.assertEqual(sh("--check", "--root", self.root).returncode, 0)
 
+    def test_15b_an_unindexed_alias_of_a_rendered_option_is_set_twice(self):
+        self.assertEqual(self.install().returncode, 0)
+        planted = self.conf_d("zz-planted.conf")
+        with open(planted, "w", encoding="utf-8") as fh:
+            fh.write("[global]\nrepo-path=/elsewhere\n")
+        os.chmod(planted, 0o640)
+        self.assert_check_fails("repo-path in conf.d/zz-planted.conf")
+        self.assert_check_fails("is set twice")
+
     def test_16_pgbackrest_conf_that_turns_checks_off_fails_check(self):
         self.assertEqual(self.install().returncode, 0)
         path = os.path.join(self.root, "etc/pgbackrest/pgbackrest.conf")
