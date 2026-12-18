@@ -256,6 +256,7 @@ class Watchdog:
         self.runner = runner or _run
         self.clock = clock or time.time
         self._lag_armed: set[str] = set()  # repositories whose lag clock started in this run
+        self._absence_armed = False  # the missing-live-log clock started or moved in this run
 
     _ERRORS = (PgError, OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, ConfigError,
                subprocess.SubprocessError)
@@ -407,6 +408,7 @@ class Watchdog:
                             "have been forgotten", unknown=True)
         last_completed: list[str | None] = []  # read once, only when a repository needs it
         self._lag_armed = set()
+        self._absence_armed = False
         summaries: dict[int, dict | None] = {}
         for repo in repos:
             name = f"archiver.repo{repo.index}"
@@ -436,6 +438,12 @@ class Watchdog:
                             "the watchdog state")
                       if c.name.startswith(prefix) and c.status == "OK" and c.name[len(prefix):] in self._lag_armed
                       else c for c in checks]
+            # Likewise the missing-live-log clock: restarted every run, it could
+            # never see WAL pushed unlogged.
+            checks = [Check(c.name, "UNKNOWN", f"{c.message}; the live log is missing, and whether WAL is pushed "
+                            "unlogged cannot be followed without the watchdog state")
+                      if c.name == "archiver.dropped_wal" and c.status == "OK" and self._absence_armed else c
+                      for c in checks]
         return checks
 
     def _archiver_stats(self) -> Check:
@@ -562,9 +570,12 @@ class Watchdog:
     def _dropped_wal(self, stanza: str, summaries: dict, state: dict, last_completed: list) -> Check:
         log_dir = self.cfg.get("watchdog", "pgbackrest_log_dir", fallback="/var/log/pgbackrest") or ""
         starts = [s["last_backup_start"] for s in summaries.values() if s is not None]
-        if summaries and len(starts) == len(summaries) and all(starts):
+        if summaries and len(starts) == len(summaries) and all(starts) and min(starts) <= self.clock():
             # Everything before the oldest repository's newest backup start is
             # covered on every repository; a drop re-read from before it is old.
+            # Never from a start ahead of the clock, and never moved back: once
+            # a drop is covered on every repository it is not revisited (the
+            # sticky record drops it the same way), even if a backup is lost.
             state["dropped_wal_cleared_through"] = max(
                 min(starts), state.get("dropped_wal_cleared_through", float("-inf")))
         unseen = []  # why a drop may have gone unread in this run (UNKNOWN unless a seen drop is pending)
@@ -596,7 +607,6 @@ class Watchdog:
             for at, line in found:
                 if not self._note_drop(state, at if at is not None else self.clock(), line):
                     covered += 1
-        gone = False
         for ino, mark in marks.items():
             # Only a LIVE log's mark: a rotated copy was read to its end at the
             # last run, so its compression (delaycompress) loses nothing.
@@ -605,7 +615,6 @@ class Watchdog:
                 # Live at the last run, and no file continues it now: rotated and
                 # compressed (or removed) within a minute -- its inode number may
                 # even be reused already -- so its last lines were never read.
-                gone = True
                 self._note_drop(state, self.clock(), f"{mark['name']} was rotated and its old copy is gone "
                                 "(compressed or removed): lines written before the rotation were not read",
                                 unknown=True)
@@ -613,17 +622,20 @@ class Watchdog:
         if live:
             state.pop("live_log_absent", None)
         else:
-            why = self._live_log_absent(state, marks, gone, last_completed)
+            why = self._live_log_absent(state, marks, files, last_completed)
             if why:
                 unseen.append(f"no {stanza}-archive-push*.log under {log_dir}: {why}")
         record = state.get("dropped_wal") or {}
 
         def pending(entry: dict | None) -> list[int]:
             # PITR across the gap is impossible until a backup begun after it exists.
+            # A backup start ahead of the clock covers nothing: the clock stepped
+            # back, so the drop's own time is wrong in the same direction.
             if not entry:
                 return []
+            now = self.clock()
             return sorted(i for i, s in summaries.items()
-                          if s is None or (s["last_backup_start"] or 0) <= entry["at"])
+                          if s is None or not (entry["at"] < (s["last_backup_start"] or 0) <= now))
 
         def repos(ids: list[int]) -> str:
             return ", ".join(f"repo{i}" for i in ids)
@@ -652,36 +664,46 @@ class Watchdog:
             last = max((e for e in (seen, possible) if e), key=lambda e: e["at"])
             return Check("archiver.dropped_wal", "OK",
                          f"every repository has a backup begun after {_iso(last['at'])} ({last['line']})")
-        absent = " (the live log is absent since its rotation, and no WAL has been pushed since)" if not live else ""
+        absent = f" ({state['live_log_absent']['note']})" if not live and "live_log_absent" in state else ""
         if covered:
             return Check("archiver.dropped_wal", "OK", f"{covered} dropped-WAL line(s) found, each before a "
                          f"backup every repository holds{absent}")
-        return Check("archiver.dropped_wal", "OK", f"no dropped WAL in {len(files)} archive-push log(s){absent}")
+        return Check("archiver.dropped_wal", "OK", f"no new dropped WAL in {len(files)} archive-push log(s){absent}")
 
-    def _live_log_absent(self, state: dict, marks: dict, gone: bool, last_completed: list) -> str | None:
-        """Why a missing live archive-push log may hide a drop, or None.
+    def _live_log_absent(self, state: dict, marks: dict, files: list, last_completed: list) -> str | None:
+        """Why a missing live archive-push log may hide a drop, or None (and
+        then ``state["live_log_absent"]["note"]`` says why nothing was missed).
 
         logrotate without ``create`` leaves no live log until the next push
         writes one, which on an idle primary may be hours away. Nothing can be
-        missed while every copy read last run is still readable here and no
-        WAL segment has completed since (a completed segment is pushed, and the
-        push writes the log). A segment that completed more than two minutes
-        ago with still no live log means pushes are not logged where this
-        reads."""
-        if not marks or gone:
+        missed while every copy read last run is still continued by a file
+        here and no WAL segment has completed since: a completed segment is
+        pushed, and every pgBackRest command opens its log file with
+        O_CREAT|O_APPEND (pgBackRest src/common/log.c logFileSet), so the
+        push writes the log again. A segment that completed more than two
+        minutes ago with still no live log means pushes are not logged where
+        this reads."""
+        if not marks or not all(any(_continues(p, m) for p in files) for m in marks.values()):
             return "a new drop could not be seen"
         try:
             now_wal = self._last_completed_wal(last_completed)
         except self._ERRORS as exc:
             return f"a new drop could not be seen, and whether WAL was pushed since is unknown ({exc})"
+        now = self.clock()
         absent = state.get("live_log_absent")
         if not isinstance(absent, dict):
-            state["live_log_absent"] = {"wal": now_wal}
-            return None
+            absent = state["live_log_absent"] = {"wal": now_wal}
+            self._absence_armed = True
         if now_wal <= absent["wal"]:
+            absent["note"] = (f"the live log has been missing since {absent['wal']} was the newest completed "
+                              "segment, and none has completed since")
             return None
-        moved = absent.setdefault("moved_at", self.clock())
-        if self.clock() - moved < 120:
+        if "moved_at" not in absent:
+            absent["moved_at"] = now
+            self._absence_armed = True
+        if now - absent["moved_at"] < 120:
+            absent["note"] = (f"the live log is missing; segment {now_wal} completed "
+                              f"{int(now - absent['moved_at'])} s ago and its push should write it")
             return None  # the push that completes it writes the log within moments
         return (f"WAL segment {now_wal} completed after the live log went missing (newest then {absent['wal']}), "
                 "and no live log has appeared: pushes are not logged where this reads")
@@ -752,9 +774,15 @@ class Watchdog:
                         "may have been forgotten", unknown=True)
         try:
             with open(path, "rb") as fh:  # one kept copy per distinct corrupt content
-                aside = f"{path}.corrupt-{hashlib.sha256(fh.read()).hexdigest()[:16]}"
+                data = fh.read()
+            aside = f"{path}.corrupt-{hashlib.sha256(data).hexdigest()[:16]}"
+            for stray in glob.glob(f"{glob.escape(path)}.corrupt-*.tmp"):  # a copy cut short earlier
+                os.remove(stray)
             if not os.path.exists(aside):  # written whole or not at all, so a failed copy is retried
-                shutil.copy2(path, aside + ".tmp")
+                with open(aside + ".tmp", "wb") as out:
+                    out.write(data)
+                    out.flush()
+                    os.fsync(out.fileno())
                 os.replace(aside + ".tmp", aside)
             self._save_state(state)
         except OSError:
@@ -793,7 +821,8 @@ class Watchdog:
             state.pop("dropped_wal_cleared_through")
         absent = state.get("live_log_absent")
         if absent is not None and not (isinstance(absent, dict) and _WAL_NAME.fullmatch(str(absent.get("wal")))
-                                       and ("moved_at" not in absent or when(absent["moved_at"]))):
+                                       and ("moved_at" not in absent or (when(absent["moved_at"])
+                                                                         and absent["moved_at"] <= now))):
             state.pop("live_log_absent")
         for key, field in (("archive_waiting", "since"), ("repo_info", "at")):
             table = state.get(key)
