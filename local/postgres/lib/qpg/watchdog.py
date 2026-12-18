@@ -52,7 +52,9 @@ Checks:
                       ``archive_max_lag_minutes`` (10; an idle database completes
                       no segment, so it never alerts); its last backup older
                       than ``backup_max_age_hours`` (26) or its last full older
-                      than ``full_backup_max_age_days`` (8); a backup unit whose
+                      than ``full_backup_max_age_days`` (8), each stretched by
+                      ``RUNNING_BACKUP_GRACE_HOURS`` while a backup of it runs
+                      (a running backup is not listed yet); a backup unit whose
                       ``Result`` is not ``success``; a stanza status not ok.
 * ``replica_identity`` — (A2 item 6) a published table on the publisher with
                       ``relreplident = 'd'`` and no primary key, or ``'n'``:
@@ -141,6 +143,11 @@ def _fsync_dir(path: str) -> None:
     finally:
         os.close(fd)
 
+
+# How much longer the backup-age limits stretch while a backup of that
+# repository is running: the lock wait it may spend queued behind a sibling
+# (hostcfg.BACKUP_LOCK_WAIT_SECS) plus the longest measured full run.
+RUNNING_BACKUP_GRACE_HOURS = hostcfg.BACKUP_LOCK_WAIT_SECS // 3600 + 12
 
 _HEAD_BYTES = 256
 
@@ -504,17 +511,19 @@ class Watchdog:
             raise ValueError(f"the last completed WAL segment read as {memo[0]!r}")
         return memo[0]
 
-    def _unit_result(self, unit: str) -> str | None:
-        """A problem with a backup unit, or None. Never-run reads success."""
-        out = self.runner(["systemctl", "show", "-p", "LoadState", "-p", "Result", unit])
+    def _unit_result(self, unit: str) -> tuple[str | None, bool]:
+        """A problem with a backup unit (or None; never-run reads success), and
+        whether it is running now (a oneshot is ``activating`` while it runs)."""
+        out = self.runner(["systemctl", "show", "-p", "LoadState", "-p", "Result", "-p", "ActiveState", unit])
         if out.returncode != 0:
             raise ValueError(f"systemctl show {unit} exited {out.returncode}")
         props = dict(line.split("=", 1) for line in out.stdout.splitlines() if "=" in line)
         if props.get("LoadState") != "loaded":
-            return f"{unit} is not installed (LoadState={props.get('LoadState', '?')})"
+            return f"{unit} is not installed (LoadState={props.get('LoadState', '?')})", False
+        running = props.get("ActiveState") in ("activating", "active")
         if props.get("Result") != "success":
-            return f"{unit} last run Result={props.get('Result', '?')}"
-        return None
+            return f"{unit} last run Result={props.get('Result', '?')}", running
+        return None, running
 
     def _repo_check(self, index: int, summary: dict, state: dict, last_completed: list) -> Check:
         now = self.clock()
@@ -552,18 +561,29 @@ class Watchdog:
         if last is not None and last > now + 300:
             problems.append(f"the newest backup is stamped {_iso(last)}, ahead of the clock: its age, and whether "
                             "it covers a dropped WAL, cannot be judged")
-        if last is None or now - last > hours * 3600:
-            problems.append(f"last backup {_iso(last) if last else 'never'} is older than {hours} h")
-        if full is None or now - full > days * 86400:
-            problems.append(f"last full backup {_iso(full) if full else 'never'} is older than {days} d")
+        running = []
         for kind in ("full", "diff"):
-            bad = self._unit_result(f"qontinui-pg-backup-{kind}-repo{index}.service")
+            bad, active = self._unit_result(f"qontinui-pg-backup-{kind}-repo{index}.service")
             if bad:
                 problems.append(bad)
+            if active:
+                running.append(kind)
+        # A backup still running is not in `pgbackrest info` yet, so the newest
+        # listed one ages through it: a Sunday full of over two hours would
+        # otherwise pass the limit every week. While one runs the limit grows by
+        # the most a run can take (its lock wait plus the longest full), so a
+        # hung one still alerts.
+        limit = hours + (RUNNING_BACKUP_GRACE_HOURS if running else 0)
+        if last is None or now - last > limit * 3600:
+            problems.append(f"last backup {_iso(last) if last else 'never'} is older than {limit} h"
+                            + (f" though a {' and '.join(running)} backup is running" if running else ""))
+        if full is None or now - full > days * 86400 + (RUNNING_BACKUP_GRACE_HOURS * 3600 if "full" in running else 0):
+            problems.append(f"last full backup {_iso(full) if full else 'never'} is older than {days} d")
         if problems:
             return Check(f"archiver.repo{index}", "ALERT", f"repo{index}: " + "; ".join(problems))
         return Check(f"archiver.repo{index}", "OK",
-                     f"repo{index}: newest WAL {newest}, last backup {_iso(last)}, last full {_iso(full)}")
+                     f"repo{index}: newest WAL {newest}, last backup {_iso(last)}, last full {_iso(full)}"
+                     + (f"; a {' and '.join(running)} backup is running" if running else ""))
 
     @staticmethod
     def _note_drop(state: dict, at: float, line: str, unknown: bool = False) -> bool:
@@ -625,9 +645,10 @@ class Watchdog:
                 if not self._note_drop(state, at if at is not None else self.clock(), line):
                     covered += 1
         for ino, mark in marks.items():
-            # Only a LIVE log's mark: a rotated copy was read to its end at the
-            # last run, so its compression (delaycompress) loses nothing.
-            if ino not in kept and str(mark.get("name", "")).endswith(".log") \
+            # A LIVE log's mark, or a rotated copy that grew at its last read (a
+            # writer may still have been appending). A rotated copy found
+            # unchanged was read to its end, so its compression loses nothing.
+            if ino not in kept and (str(mark.get("name", "")).endswith(".log") or not mark.get("idle", 0)) \
                     and not any(_continues(p, mark) for p in files):
                 # Live at the last run, and no file continues it now: rotated and
                 # compressed (or removed) within a minute -- its inode number may
