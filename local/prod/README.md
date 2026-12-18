@@ -188,7 +188,11 @@ sudo docker cp qontinui-prod-coord:/root/.qontinui/coord-git/. /data/prod/coord/
 
 The old merge scratch in the container's overlay layer is discarded with it: it
 is a cache. coord-git is NOT a cache (a coord-origin bare lives only there), which
-is why the step above copies it onto the volume first.
+is why the step above copies it onto the volume first. Run the copy immediately
+before the deploy, with no other coord deploy in between (one that lands first
+recreates the container and the overlay copy is gone), and afterwards check each
+copied bare with `git -C <bare> fsck`: coord is live during the copy, so a push
+that lands mid-copy can leave a bare half-written.
 
 ## Things that look wrong but are deliberate
 
