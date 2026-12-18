@@ -89,8 +89,11 @@ git_repo() { git -c safe.directory="$REPO" -C "$REPO" "$@"; }
 installed_from() {
   local head
   head="$(git_repo rev-parse HEAD 2>/dev/null)" || { echo unknown; return; }
-  if git_repo status --porcelain --ignored -- local/prod object-store 2>/dev/null | grep -qv "$PYCACHE/"; then
-    echo "$head dirty"
+  # Captured whole, never `| grep -q`: under pipefail grep's early exit would
+  # SIGPIPE git and a dirty tree would read clean.
+  local st
+  st="$(git_repo status --porcelain --ignored -- local/prod object-store 2>/dev/null)" || { echo "$head unknown"; return; }
+  if [ -n "$(printf '%s\n' "$st" | grep -v "$PYCACHE/" | grep -v '^$' || true)" ]; then echo "$head dirty"
   else echo "$head"; fi
 }
 PYCACHE=__pycache__
