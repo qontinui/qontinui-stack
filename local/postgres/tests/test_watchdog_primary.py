@@ -256,6 +256,12 @@ class PrimaryWatchdogTest(unittest.TestCase):
         c = self.run_checks()["archiver.dropped_wal"]
         self.assertEqual(c.status, "OK", c.message)
 
+    def test_31h_a_backup_start_ahead_of_the_clock_takes_no_watermark(self):
+        ahead = info_json(backups=[("full", NOW - 2 * 86400), ("diff", NOW + 3 * HOUR)])  # the clock stepped back
+        self.host.info = {1: ahead, 2: ahead}
+        self.at(NOW - 60)
+        self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "ALERT")
+
     def test_31g_a_watermark_ahead_of_the_clock_is_discarded(self):
         self.run_checks()
         path = os.path.join(self.tmp, "state.json")
@@ -449,7 +455,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
         self.assertTrue([n for n in os.listdir(self.tmp) if n.startswith("state.json.corrupt-")],
                         "the unparseable file was not kept aside")
         for repo in (1, 2):
-            self.host.info[repo] = info_json(backups=[("full", NOW - 2 * 86400), ("diff", NOW + 900)])
+            self.host.info[repo] = info_json(backups=[("full", NOW - 2 * 86400), ("diff", NOW + 700)])
         self.now += 4 * 60
         self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "OK")
 
@@ -472,10 +478,12 @@ class PrimaryWatchdogTest(unittest.TestCase):
             self.now += 60
             c = self.run_checks()["archiver.dropped_wal"]
             self.assertEqual(c.status, "OK", c.message)
-            self.assertIn("absent since its rotation", c.message)
+            self.assertIn("none has completed since", c.message)
         self.cluster.last_completed = "000000010000000A000000FF"
         self.now += 60
-        self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "OK", "the push writes it in moments")
+        c = self.run_checks()["archiver.dropped_wal"]
+        self.assertEqual(c.status, "OK", "the push writes it in moments")
+        self.assertIn("its push should write it", c.message)
         self.now += 3 * 60
         c = self.run_checks()["archiver.dropped_wal"]
         self.assertEqual(c.status, "UNKNOWN", c.message)
@@ -488,6 +496,72 @@ class PrimaryWatchdogTest(unittest.TestCase):
         self.now += 5 * 60
         c = self.run_checks()["archiver.dropped_wal"]
         self.assertEqual(c.status, "OK", c.message)
+
+    def test_33h_a_missing_live_log_while_the_state_cannot_be_saved_is_unknown(self):
+        self.run_checks()
+        os.replace(self.push_log, self.push_log + ".1")
+
+        def full(state):
+            raise OSError(28, "No space left on device")
+        statuses = []
+        for minute in range(6):
+            self.now += 60
+            if minute == 1:
+                self.cluster.last_completed = "000000010000000A000000FF"  # pushed, unlogged
+            w = self.watchdog()
+            w._save_state = full
+            statuses.append({c.name: c for c in w.run()}["archiver.dropped_wal"].status)
+        self.assertNotIn("OK", statuses)
+
+    def test_33h2_wal_pushed_unlogged_after_the_state_stops_saving_is_unknown(self):
+        self.run_checks()
+        os.replace(self.push_log, self.push_log + ".1")
+        self.now += 60
+        self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "OK")  # the absence is recorded
+
+        def full(state):
+            raise OSError(28, "No space left on device")
+        self.cluster.last_completed = "000000010000000A000000FF"
+        statuses = []
+        for _ in range(6):
+            self.now += 60
+            w = self.watchdog()
+            w._save_state = full
+            statuses.append({c.name: c for c in w.run()}["archiver.dropped_wal"].status)
+        self.assertNotIn("OK", statuses)
+
+    def test_33i_a_malformed_or_future_absence_record_is_discarded(self):
+        self.run_checks()
+        os.replace(self.push_log, self.push_log + ".1")
+        self.now += 60
+        self.run_checks()
+        path = os.path.join(self.tmp, "state.json")
+        for bad in ({"wal": "ZZZ"}, {"wal": "000000010000000A000000FE", "moved_at": self.now + 20 * HOUR}):
+            with open(path, encoding="utf-8") as fh:
+                state = json.load(fh)
+            state["live_log_absent"] = bad
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(state, fh)
+            self.cluster.last_completed = "000000010000000A000000FE"
+            self.now += 60
+            self.run_checks()  # the record starts afresh at FE
+            self.cluster.last_completed = "000000010000000A000000FF"
+            for _ in range(4):
+                self.now += 60
+                c = self.run_checks()["archiver.dropped_wal"]
+            self.assertEqual(c.status, "UNKNOWN", (bad, c.message))
+            with open(self.push_log + ".1", "a", encoding="utf-8"):
+                pass
+
+    def test_33j_a_rotated_copy_read_last_run_that_vanishes_with_no_live_log_is_unknown(self):
+        self.run_checks()
+        os.replace(self.push_log, self.push_log + ".1")
+        self.now += 60
+        self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "OK")
+        os.remove(self.push_log + ".1")  # no live log, and the copy read last run is gone
+        self.now += 60
+        c = self.run_checks()["archiver.dropped_wal"]
+        self.assertEqual(c.status, "UNKNOWN", c.message)
 
     def test_33f_a_rotated_away_log_with_no_live_log_is_unknown(self):
         self.run_checks()
@@ -623,7 +697,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
             self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "UNKNOWN", bad)
         self.now += 4 * 60
         for repo in (1, 2):
-            self.host.info[repo] = info_json(backups=[("full", NOW - 2 * 86400), ("diff", NOW + 900)])
+            self.host.info[repo] = info_json(backups=[("full", NOW - 2 * 86400), ("diff", self.now + 540)])
         self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "OK")
 
     @unittest.skipIf(os.geteuid() == 0, "root reads a 000 file")
@@ -742,25 +816,26 @@ class PrimaryWatchdogTest(unittest.TestCase):
         with open(path, "w", encoding="utf-8") as fh:
             fh.write("{not json")
         import qpg.watchdog as wd
-        real = wd.shutil.copy2
 
-        def short(src, dst):
-            with open(dst, "w", encoding="utf-8") as fh:
-                fh.write("{no")
-            raise OSError(28, "No space left on device")
-        wd.shutil.copy2 = short
+        def full_disk(p, mode="r", *a, **k):  # every write to a corrupt copy stops part-way
+            if ".corrupt-" in str(p) and "w" in mode:
+                with open(p, mode, *a, **k) as fh:
+                    fh.write(b"{no" if "b" in mode else "{no")
+                raise OSError(28, "No space left on device")
+            return open(p, mode, *a, **k)
+        wd.open = full_disk
         try:
             self.run_checks()
         finally:
-            wd.shutil.copy2 = real
-        with open(path, "w", encoding="utf-8") as fh:  # the replacement was not saved: still corrupt
-            fh.write("{not json")
+            del wd.open
+        with open(path, "w", encoding="utf-8") as fh:  # not replaced, and corrupt differently now
+            fh.write("{still not json")
         self.now += 60
         self.run_checks()
-        aside = [n for n in os.listdir(self.tmp) if n.startswith("state.json.corrupt-")]
-        self.assertEqual(len(aside), 1, aside)
+        aside = sorted(n for n in os.listdir(self.tmp) if n.startswith("state.json.corrupt-"))
+        self.assertEqual(len(aside), 1, f"a copy cut short was left behind: {aside}")
         with open(os.path.join(self.tmp, aside[0]), encoding="utf-8") as fh:
-            self.assertEqual(fh.read(), "{not json")
+            self.assertEqual(fh.read(), "{still not json")
 
     @unittest.skipIf(os.geteuid() == 0, "root reads a 000 file")
     def test_36b_a_repository_behind_without_a_state_file_is_unknown_not_ok(self):

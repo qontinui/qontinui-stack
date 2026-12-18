@@ -362,8 +362,8 @@ MUTATIONS = {
     # Phase 3: the watermark is taken while a repository cannot be read.
     "watchdog-watermark-without-every-repo": (
         "lib/qpg/watchdog.py",
-        "        if summaries and len(starts) == len(summaries) and all(starts):\n",
-        "        if starts and all(starts):\n",
+        "        if summaries and len(starts) == len(summaries) and all(starts) and min(starts) <= self.clock():\n",
+        "        if starts and all(starts) and min(starts) <= self.clock():\n",
         ["test_watchdog_primary.PrimaryWatchdogTest"],
     ),
     # Phase 3: the primary still opens the subscriber-era publisher connection.
