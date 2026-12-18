@@ -107,6 +107,7 @@ class Compose(unittest.TestCase):
         on_volume = [b for b in binds if b[0].startswith("/data/prod/")]
         self.assertEqual(len(on_volume), 1, f"coord has {len(on_volume)} binds on /data/prod: {binds}")
         source, target, create = on_volume[0]
+        self.assertEqual(source, "/data/prod/coord", "the bind must be the directory install.sh creates")
         self.assertEqual(create, "false", f"{source} would be created on the unencrypted disk")
         roots = {
             name: re.search(rf"(?m)^\s+{name}: (\S+)\s*$", block)
