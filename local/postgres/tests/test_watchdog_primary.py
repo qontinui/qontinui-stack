@@ -1223,16 +1223,76 @@ class PrimaryWatchdogTest(unittest.TestCase):
         c = {c.name: c for c in wd.run()}["archiver.repo1"]
         self.assertEqual(c.status, "UNKNOWN", c.message)
 
+    def test_50f3_a_lag_clock_past_its_limit_alerts_while_the_target_is_unreadable(self):
+        self.host.info[2] = info_json(max_wal="000000010000000A000000E0")
+        self.run_checks()
+        self.now += 11 * 60
+        self.assertEqual(self.run_checks()["archiver.repo2"].status, "ALERT")
+        self.now += 4 * 60
+        wd = self.watchdog()
+        wd._last_completed_wal = lambda memo: (_ for _ in ()).throw(ValueError("too many connections"))
+        c = {c.name: c for c in wd.run()}["archiver.repo2"]
+        self.assertEqual(c.status, "ALERT", c.message)
+        self.assertIn("is still missing", c.message)
+        with open(os.path.join(self.tmp, "state.json"), encoding="utf-8") as fh:
+            self.assertIn("2", json.load(fh)["archive_waiting"])  # the clock is kept, not reset
+
+    def test_50g3_a_state_no_check_can_read_never_silences_the_watchdog(self):
+        path = os.path.join(self.tmp, "state.json")
+        for text in ('{"dropped_wal": {"seen": {"at": 1' + "0" * 400 + ', "line": "x"}}}',
+                     '{"sent": []}', '{"sent": {"archiver.dropped_wal:ALERT": 7}}',
+                     '{"sent": {"archiver.dropped_wal:ALERT": {"at": "x", "message": "m"}}}',
+                     "[" * 100000 + "]" * 100000):
+            with self.subTest(text=text[:40]):
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+                self.drop("2027-01-15 08:00:00")
+                self.now += 60
+                w = self.watchdog()
+                checks = {c.name: c for c in w.run()}
+                self.assertIn("free_space", checks)
+                self.assertNotEqual(checks["archiver.dropped_wal"].status, "OK")
+                self.assertTrue(w.notifier.sent)
+                # A huge number is a malformed entry, not a validation failure.
+                self.assertNotIn("validation could not read", checks["archiver.dropped_wal"].message)
+
+    def test_50g4_a_sent_entry_with_a_bad_time_is_noticed_again(self):
+        self.drop("2027-01-15 08:00:00")
+        self.run_checks()
+        path = os.path.join(self.tmp, "state.json")
+        with open(path, encoding="utf-8") as fh:
+            state = json.load(fh)
+        for entry in state["sent"].values():
+            entry["at"] = "yesterday"
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(state, fh)
+        self.now += 60
+        w = self.watchdog()
+        w.run()
+        self.assertIn("local/postgres watchdog ALERT: archiver.dropped_wal", json.dumps(w.notifier.sent))
+
     def test_50g2_a_state_the_validation_cannot_read_is_started_afresh(self):
         self.drop("2027-01-15 08:00:00")
         self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "ALERT")
+        path = os.path.join(self.tmp, "state.json")
+        with open(path, encoding="utf-8") as fh:
+            state = json.load(fh)
+        state["disabled_since"] = {"sub": 123.0}  # a key another check owns
+        state["archive_waiting"] = {"9": {"segment": "000000010000000A00000001", "since": self.now}}  # reset
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(state, fh)
         self.now += 60
         wd = self.watchdog()
-        wd._discard_malformed = lambda state, now: (_ for _ in ()).throw(TypeError("unhashable type: 'list'"))
+        wd._discard_malformed = lambda state, now: (_ for _ in ()).throw(OverflowError("int too large"))
         checks = {c.name: c for c in wd.run()}
         self.assertIn("archiver.repo1", checks)  # the family still reports, one check per signal
         self.assertNotEqual(checks["archiver.dropped_wal"].status, "OK", checks["archiver.dropped_wal"].message)
         self.assertIn("validation could not read", checks["archiver.dropped_wal"].message)
+        with open(path, encoding="utf-8") as fh:
+            saved = json.load(fh)  # the reset was saved, so the next run starts from it
+        self.assertEqual(saved["disabled_since"], {"sub": 123.0})
+        self.assertNotIn("9", saved.get("archive_waiting", {}))
+        self.assertIn("validation could not read", json.dumps(saved["dropped_wal"]))
 
     def test_50g_a_malformed_backup_running_breaks_nothing(self):
         path = os.path.join(self.tmp, "state.json")
