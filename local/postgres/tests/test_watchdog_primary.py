@@ -279,17 +279,23 @@ class PrimaryWatchdogTest(unittest.TestCase):
         self.assertEqual(c.status, "OK", c.message)
 
     def test_31j_a_fast_clock_corrected_after_the_backup_was_seen_hides_no_drop(self):
-        self.now = NOW + 2 * HOUR  # the clock runs 2 h fast through the backup and its sighting
-        fast = info_json(backups=[("full", NOW - 2 * 86400), ("diff", self.now - 60)])
-        self.host.info = {1: fast, 2: fast}
-        self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "OK")
-        self.now = NOW + 360  # NTP steps it back; the backup really began at about NOW - 660
-        self.at(NOW + 300)  # a drop after the backup really began
-        c = self.run_checks()["archiver.dropped_wal"]
-        self.assertEqual(c.status, "ALERT", c.message)
-        with open(os.path.join(self.tmp, "state.json"), encoding="utf-8") as fh:
-            state = json.load(fh)
-        self.assertLessEqual(state.get("dropped_wal_cleared_through", 0), self.now)
+        for fast_by in (2 * HOUR, 2 * 86400):
+            with self.subTest(fast_by=fast_by):
+                if fast_by != 2 * HOUR:  # a fresh fixture for the second case
+                    self.tearDown()
+                    self.setUp()
+                self.now = NOW + fast_by  # the clock runs fast through the backup and its sighting
+                fast = info_json(backups=[("full", self.now - 86400), ("diff", self.now - 60)])
+                self.host.info = {1: fast, 2: fast}
+                self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "OK")
+                self.now = NOW + 360  # NTP steps it back; the backup really began before now
+                self.at(NOW + 300)  # a drop after the backup really began
+                c = self.run_checks()["archiver.dropped_wal"]
+                self.assertEqual(c.status, "ALERT", c.message)
+                self.assertNotIn("backup_seen", c.message)  # a far-ahead sighting is clamped, not lost
+                with open(os.path.join(self.tmp, "state.json"), encoding="utf-8") as fh:
+                    state = json.load(fh)
+                self.assertLessEqual(state.get("dropped_wal_cleared_through", 0), self.now)
 
     def test_31k_a_failed_listing_keeps_the_sightings(self):
         ahead = info_json(backups=[("full", NOW - 2 * 86400), ("diff", NOW - 2 * HOUR), ("diff", NOW + HOUR)])
@@ -664,6 +670,44 @@ class PrimaryWatchdogTest(unittest.TestCase):
         os.remove(self.push_log + ".1")
         self.now += 60
         self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "UNKNOWN")
+
+    def test_33n_a_rotated_copy_cut_short_and_left_alone_is_finished(self):
+        self.run_checks()
+        os.replace(self.push_log, self.push_log + ".1")
+        with open(self.push_log + ".1", "a", encoding="utf-8") as fh:
+            fh.write("2027-01-15 07")  # a last line cut short (a crash, a full disk), never finished
+        for _ in range(7):
+            self.now += 60
+            self.run_checks()
+        os.remove(self.push_log + ".1")  # compressed away, nothing new was ever written to it
+        with open(self.push_log + ".2.gz", "wb") as fh:
+            fh.write(b"\x1f\x8b")
+        self.now += 60
+        c = self.run_checks()["archiver.dropped_wal"]
+        self.assertEqual(c.status, "OK", c.message)
+
+    def test_33i3_a_far_future_moved_at_with_an_unsaveable_state_is_unknown(self):
+        self.run_checks()
+        os.replace(self.push_log, self.push_log + ".1")
+        self.now += 60
+        self.run_checks()
+        self.cluster.last_completed = "000000010000000A000000FF"  # pushed, unlogged
+        path = os.path.join(self.tmp, "state.json")
+        with open(path, encoding="utf-8") as fh:
+            state = json.load(fh)
+        state["live_log_absent"] = {"wal": "000000010000000A000000FE", "moved_at": self.now + 3 * 86400}
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(state, fh)
+
+        def full(state):
+            raise OSError(28, "No space left on device")
+        statuses = []
+        for _ in range(4):
+            self.now += 60
+            w = self.watchdog()
+            w._save_state = full
+            statuses.append({c.name: c for c in w.run()}["archiver.dropped_wal"].status)
+        self.assertNotIn("OK", statuses)
 
     def test_33k_a_daily_rotation_with_compression_and_no_create_stays_ok(self):
         self.run_checks()
@@ -1139,6 +1183,7 @@ class ParsingTest(unittest.TestCase):
             self.assertEqual(len(found), 1)
             self.assertIsNotNone(found[0][0])
             self.assertEqual(dropped_wal_lines(fh.name, {str(mark["ino"]): mark}), ([], {**mark, "idle": 1}))
+            self.assertEqual(mark["size"], os.path.getsize(fh.name))
         finally:
             os.unlink(fh.name)
 

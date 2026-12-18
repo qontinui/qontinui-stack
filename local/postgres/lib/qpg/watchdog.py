@@ -183,7 +183,7 @@ def dropped_wal_lines(path: str, marks: dict) -> tuple[list[tuple[float | None, 
     next run: pgBackRest may be part-way through writing it. Each line comes
     with its own timestamp (local time, as pgBackRest writes it), or None.
     The mark's ``idle`` counts the consecutive runs that found the file
-    continued and not grown."""
+    continued and its size unchanged since the run before."""
     with open(path, "rb") as fh:
         st = os.fstat(fh.fileno())
         mark = marks.get(str(st.st_ino))
@@ -206,9 +206,9 @@ def dropped_wal_lines(path: str, marks: dict) -> tuple[list[tuple[float | None, 
             found.append((at, line[:300]))
         head_len = min(end, _HEAD_BYTES)
         head = _head_digest(fh, head_len)
-    idle = int(mark.get("idle", 0)) + 1 if continued and st.st_size == offset else 0
+    idle = int(mark.get("idle", 0)) + 1 if continued and st.st_size == mark.get("size") else 0
     return found, {"ino": st.st_ino, "offset": end, "head_len": head_len, "head": head,
-                   "name": os.path.basename(path), "idle": idle}
+                   "name": os.path.basename(path), "idle": idle, "size": st.st_size}
 
 
 @dataclass
@@ -747,7 +747,9 @@ class Watchdog:
             absent["note"] = (f"the live log has been missing since {absent['wal']} was the newest completed "
                               "segment, and none has completed since")
             return None
-        if "moved_at" not in absent:
+        if "moved_at" not in absent or absent["moved_at"] > now:
+            # Unset, or ahead of the clock (it stepped back): keep the segment
+            # and (re)start its grace now.
             absent["moved_at"] = now
             self._absence_armed = True
         if now - absent["moved_at"] < 120:
@@ -863,7 +865,7 @@ class Watchdog:
         for ino, mark in list((state.get("pgbackrest_log_marks") or {}).items()):
             if not (isinstance(mark, dict) and num(mark.get("offset"), 0) and num(mark.get("ino"))
                     and num(mark.get("head_len", 0), 0) and isinstance(mark.get("head", ""), str)
-                    and num(mark.get("idle", 0), 0)):
+                    and num(mark.get("idle", 0), 0) and num(mark.get("size", 0), 0)):
                 del state["pgbackrest_log_marks"][ino]
                 lost.append(f"a malformed log mark ({ino})")
         # Never ahead of now: a watermark in the future would hide every fresh drop.
@@ -874,8 +876,6 @@ class Watchdog:
         if absent is not None and not (isinstance(absent, dict) and _WAL_NAME.fullmatch(str(absent.get("wal")))
                                        and ("moved_at" not in absent or num(absent["moved_at"], 0))):
             state.pop("live_log_absent")
-        elif absent is not None and absent.get("moved_at", 0) > now:
-            absent["moved_at"] = now  # the clock stepped back: keep the segment, restart its grace
         seen = state.get("backup_seen")
         if seen is not None and not (isinstance(seen, dict) and all(
                 isinstance(v, dict) and all(num(t, 0) for t in v.values()) for v in seen.values())):
