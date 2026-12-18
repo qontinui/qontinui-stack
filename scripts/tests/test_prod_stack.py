@@ -95,6 +95,30 @@ class Compose(unittest.TestCase):
         for p in files:
             self.assertTrue(p.strip().startswith("/data/prod/secrets/"), p)
 
+    def test_coord_git_areas_share_one_bind_on_the_encrypted_volume(self) -> None:
+        # link(2) answers EXDEV across ANY two mounts, two binds of one
+        # filesystem included, and git clone then copies silently. So coord's
+        # mirrors, merge scratch and coord-git must sit under ONE bind, and that
+        # bind must be on the LUKS volume (plan
+        # 2026-12-18-coord-merge-scratch-and-coord-git-move-onto-the-luks-volume).
+        block = SERVICES["coord"]
+        binds = re.findall(
+            r"- type: bind\n\s+source: (\S+)\n\s+target: (\S+)\n\s+bind:\n\s+create_host_path: (\S+)", block)
+        on_volume = [b for b in binds if b[0].startswith("/data/prod/")]
+        self.assertEqual(len(on_volume), 1, f"coord has {len(on_volume)} binds on /data/prod: {binds}")
+        source, target, create = on_volume[0]
+        self.assertEqual(create, "false", f"{source} would be created on the unencrypted disk")
+        roots = {
+            name: re.search(rf"(?m)^\s+{name}: (\S+)\s*$", block)
+            for name in ("COORD_MERGE_SCRATCH_ROOT", "COORD_GIT_ROOT")
+        }
+        mirrors = re.search(r"(?m)^COORD_MIRRORS_ROOT=(\S+)$", Overrides.COORD)
+        roots["COORD_MIRRORS_ROOT"] = mirrors
+        for name, m in roots.items():
+            self.assertIsNotNone(m, f"{name} is not set for coord")
+            self.assertTrue(m.group(1).startswith(target.rstrip("/") + "/"),
+                            f"{name}={m.group(1)} is outside the one bind {target}")
+
     def test_the_network_is_the_external_one_postgres_listens_on(self) -> None:
         self.assertRegex(COMPOSE, r"qontinui-prod:\s*\n\s+external: true")
 

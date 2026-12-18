@@ -186,7 +186,7 @@ install_all() {
   fi
   say "directories under $VOL_MNT"
   run install -d -m 0700 "$VOL_MNT/secrets" "$VOL_MNT/transfer"
-  run install -d "$VOL_MNT/logs" "$VOL_MNT/nats" "$VOL_MNT/s3/data" "$VOL_MNT/redis" "$VOL_MNT/coord/mirrors" "$VOL_MNT/backups"
+  run install -d "$VOL_MNT/logs" "$VOL_MNT/nats" "$VOL_MNT/s3/data" "$VOL_MNT/redis" "$VOL_MNT/coord/mirrors" "$VOL_MNT/coord/merge-scratch" "$VOL_MNT/coord/coord-git" "$VOL_MNT/backups"
   # Before the cutover the stack must not start by itself: its env carries
   # production's live credentials. Undo an earlier --enable unless SERVING says
   # this host is production.

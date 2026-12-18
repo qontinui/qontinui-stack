@@ -13,7 +13,7 @@ them in.
 | Piece | How it runs | Data |
 |---|---|---|
 | PostgreSQL 16 + pgvector, cluster `16/qontinui` | native, `local/postgres/install.sh`, in `prod.slice` | `/data/prod/pg` |
-| coord, web | compose project `qontinui-prod`, images `qontinui-prod-{coord,web}:<tag>` | stateless (coord's git mirrors in `/data/prod/coord/mirrors`) |
+| coord, web | compose project `qontinui-prod`, images `qontinui-prod-{coord,web}:<tag>` | coord's `mirrors/`, `merge-scratch/` and `coord-git/` under `/data/prod/coord` (one bind; see below); web stateless |
 | migrator | compose profile `migrate`, run by `scripts/deploy.sh web` | none |
 | redis | compose, no persistence (cache and locks) | none |
 | nats (JetStream) | compose, `nats:2.15.3-alpine` | `/data/prod/nats` |
@@ -182,6 +182,29 @@ with `--strict-counts`; then `sudo touch /data/prod/SERVING` (from here on
 `restore.sh --replace` refuses: `qontinui_db` is production) and
 `sudo install.sh --enable`. Cloudflare DNS switches to the tunnel last. The
 runbook's checklist gives every step and its go/no-go reading.
+
+**coord's git areas move onto the one `/data/prod/coord` bind** (plan
+`2026-12-18-coord-merge-scratch-and-coord-git-move-onto-the-luks-volume`).
+coord keeps three git areas: the GitHub mirrors (`mirrors/`), the merge
+scratch slot clones (`merge-scratch/`) and its own bare repos (`coord-git/`).
+All three sit under `/data/prod/coord`, bound once at `/var/lib/qontinui-coord`.
+One mount, not three: `link(2)` fails with `EXDEV` across any two mounts, even
+two binds of the same filesystem, and `git clone` then copies every object
+instead of hardlinking it. The data is other tenants' private source, so it is
+encrypted at rest with the rest of `/data/prod`. After this change reaches a
+host that already runs production:
+
+```bash
+# Nilan, from an updated clone of this repo
+sudo local/prod/install.sh                         # creates merge-scratch/ and coord-git/, refreshes /opt/qontinui-prod
+sudo /opt/qontinui-prod/local/prod/install.sh --check
+# then the next coord deploy (deploy-coord.yml, or deploy.sh coord <current tag>)
+# recreates the container on the new compose
+```
+
+The old merge scratch and coord-git in the container's overlay layer are
+discarded with it: the scratch is a cache, and coord re-seeds its bares from the
+mirrors at boot.
 
 ## Things that look wrong but are deliberate
 
