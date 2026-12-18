@@ -108,6 +108,18 @@ services:
     image: qontinui-prod-migrator:${MIGRATOR_TAG:?}
     container_name: qontinui-prod-migrator
     env_file: [/data/prod/secrets/migrator.env]
+    # The cluster's server certificate (/etc/qontinui-pg/server.crt) is
+    # ED25519. libpq (psycopg2, libpq 17) then cannot compute the
+    # tls-server-end-point hash for SCRAM channel binding and fails every
+    # connection with "could not find digest for NID UNDEF" -- the first Nilan
+    # web deploy (qontinui-web run 50288782854, 2026-12-18) died on it before
+    # migrating. web (asyncpg) and coord (sqlx) do no channel binding, so only
+    # libpq clients meet it. libpq reads PGCHANNELBINDING from the environment,
+    # which keeps the rendered DATABASE_URL untouched. The connection stays on
+    # TLS; nothing verifies the server certificate on this docker bridge anyway
+    # (render_env.py drops every ssl* DSN key).
+    environment:
+      PGCHANNELBINDING: disable
     restart: "no"
     profiles: [migrate]
 
