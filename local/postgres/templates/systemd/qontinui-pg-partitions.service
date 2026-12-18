@@ -1,7 +1,9 @@
 {marker}
 [Unit]
 Description=qontinui local/postgres partition maintenance (plan D9)
-Requires=postgresql@{version}-{cluster}.service
+# Ordered after the cluster, never requiring it: with Requires= this unit's timer
+# would start a cluster stopped on purpose (a restore, maintenance), and a cluster
+# that fails to start would fail each run as a dependency, unrecorded in Result.
 After=postgresql@{version}-{cluster}.service
 
 [Service]

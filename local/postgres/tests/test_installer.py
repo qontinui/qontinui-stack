@@ -240,11 +240,17 @@ class PgBackRestReposTest(unittest.TestCase):
         for line in ("RuntimeDirectory=qontinui-pg-watchdog", "RuntimeDirectoryMode=0700",
                      "RuntimeDirectoryPreserve=yes", "User=postgres"):
             self.assertIn(line, watchdog)
-        # A down cluster must not fail the watchdog as a dependency (nobody would be told),
-        # and the watchdog's timer must never start a cluster stopped on purpose.
-        self.assertFalse([x for x in watchdog if x.startswith(("Requires=", "BindsTo=", "Wants=", "Requisite="))],
-                         watchdog)
-        self.assertTrue([x for x in watchdog if x.startswith("After=postgresql@")], watchdog)
+        # A timer-driven unit must never start a cluster stopped on purpose (a restore,
+        # maintenance), and a down cluster must not fail it as a dependency: the watchdog
+        # would tell nobody, a backup would leave no failed Result to see.
+        cluster = "postgresql@16-qontinui.service"
+        for unit in ("watchdog", "seqsync", "partitions", "backup-full-repo1", "backup-diff-repo2"):
+            with self.subTest(unit=unit):
+                lines = self.read(f"etc/systemd/system/qontinui-pg-{unit}.service").splitlines()
+                keys = {x.split("=", 1)[0].strip(): x.split("=", 1)[1].strip() for x in lines if "=" in x}
+                self.assertFalse({"Requires", "BindsTo", "Wants", "Requisite", "PartOf", "Upholds"} & set(keys),
+                                 lines)
+                self.assertEqual(keys.get("After"), cluster, lines)
         passes = []
         for n in (1, 2):
             path = self.conf_d(f"qontinui-repo{n}-cipher.conf")
