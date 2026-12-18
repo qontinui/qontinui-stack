@@ -355,15 +355,16 @@ MUTATIONS = {
     # so a drop only one repository covers is thrown away unreported.
     "watchdog-watermark-newest-repo": (
         "lib/qpg/watchdog.py",
-        "                min(starts), state.get(",
-        "                max(starts), state.get(",
+        "                min(cover.values()), state.get(",
+        "                max(cover.values()), state.get(",
         ["test_watchdog_primary.PrimaryWatchdogTest"],
     ),
-    # Phase 3: the watermark is taken while a repository cannot be read.
+    # Phase 3: an unreadable repository is left out of the coverage, so the
+    # watermark and the pending test speak for the readable ones only.
     "watchdog-watermark-without-every-repo": (
         "lib/qpg/watchdog.py",
-        "        if summaries and len(starts) == len(summaries) and all(starts) and min(starts) <= self.clock():\n",
-        "        if starts and all(starts) and min(starts) <= self.clock():\n",
+        "                cover[index] = None\n                continue\n",
+        "                continue\n",
         ["test_watchdog_primary.PrimaryWatchdogTest"],
     ),
     # Phase 3: the primary still opens the subscriber-era publisher connection.
