@@ -1607,7 +1607,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
             sent.append(sorted(n["artifact_refs"]["check"] for n in w.notifier.sent
                                if n["artifact_refs"]["check"] in ("archiver", "free_space")))
             self.now += 60
-        self.assertEqual(sent, [["archiver", "free_space"], [], []])
+        self.assertEqual(sent, [["archiver", "free_space"], [], []])  # 100, 99, 98 GB: one band
         self.cluster.archiver = ["7", "2027-01-15 08:05:00+00", "2027-01-15 08:04:00+00", "true"]
         w = self.watchdog()  # a success in between is news
         w.run()
@@ -1625,14 +1625,88 @@ class PrimaryWatchdogTest(unittest.TestCase):
 
     def test_50g8p_a_broken_stderr_does_not_stop_a_notice(self):
         from qpg import notify as notify_module
-        real = notify_module.log
-        notify_module.log = lambda *a, **k: (_ for _ in ()).throw(BrokenPipeError("stderr closed"))
-        try:
-            n = Notifier(None)
-            self.assertFalse(n.notice("title", "body"))
-        finally:
-            notify_module.log = real
+        from qpg import watchdog as wd_module
+        broken = lambda *a, **k: (_ for _ in ()).throw(BrokenPipeError("stderr closed"))  # noqa: E731
+        for module in (notify_module, wd_module):
+            self.addCleanup(setattr, module, "log", module.log)
+            module.log = broken
+        n = Notifier(None)
+        self.assertFalse(n.notice("title", "body"))
         self.assertEqual(len(n.sent), 1)
+        # Enabled, with the post delivered: still True, so it is not posted again.
+        header = os.path.join(self.tmp, "header")
+        with open(header, "w", encoding="utf-8") as fh:
+            fh.write("Authorization: Bearer x\n")
+        n.enabled, n.coord_url, n.header_file = True, "http://127.0.0.1:9", header
+        self.addCleanup(setattr, notify_module.subprocess, "run", notify_module.subprocess.run)
+        notify_module.subprocess.run = lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout="201", stderr="")
+        self.assertTrue(n.notice("title", "body"))
+        n.header_file = os.path.join(self.tmp, "absent")
+        self.assertFalse(n.notice("title", "body"))
+        # The watchdog's own per-check log: the checks still report and notice.
+        self.drop("2027-01-15 08:00:00")
+        w = self.watchdog()
+        checks = {c.name: c for c in w.run()}
+        self.assertNotIn("watchdog", checks)
+        self.assertEqual(checks["archiver.dropped_wal"].status, "ALERT")
+
+    def test_50g8q_free_space_is_noticed_again_per_halving_band(self):
+        self.write_config({("watchdog", "free_space_floor_gb"): "30"})
+        from qpg import watchdog as wd_module
+        self.addCleanup(setattr, wd_module.shutil, "disk_usage", wd_module.shutil.disk_usage)
+        sent = []
+        for free_gb in (29.5, 20, 15.5, 14.9, 3, 0):
+            wd_module.shutil.disk_usage = lambda path, f=free_gb: shutil._ntuple_diskusage(10**12, 0, int(f * 1e9))
+            w = self.watchdog()
+            w.run()
+            sent.append(sum(1 for n in w.notifier.sent if n["artifact_refs"]["check"] == "free_space"))
+            self.now += 60
+        self.assertEqual(sent, [1, 0, 0, 1, 1, 1])
+
+    def test_50g8r_a_flapping_check_is_noticed_once_per_window(self):
+        self.write_config({("watchdog", "free_space_floor_gb"): "30"})
+        from qpg import watchdog as wd_module
+        self.addCleanup(setattr, wd_module.shutil, "disk_usage", wd_module.shutil.disk_usage)
+        sent = []
+        for minute, free_gb in ((0, 29), (1, 31), (2, 29), (3, 31), (62, 29)):
+            self.now = NOW + minute * 60
+            wd_module.shutil.disk_usage = lambda path, f=free_gb: shutil._ntuple_diskusage(10**12, 0, int(f * 1e9))
+            w = self.watchdog()
+            w.run()
+            sent.append(sum(1 for n in w.notifier.sent if n["artifact_refs"]["check"] == "free_space"))
+        self.assertEqual(sent, [1, 0, 0, 0, 1])
+        self.now = NOW + 130 * 60  # OK past the window: the entry is let go, so the state stays bounded
+        wd_module.shutil.disk_usage = lambda path: shutil._ntuple_diskusage(10**12, 0, int(31e9))
+        self.run_checks()
+        with open(os.path.join(self.tmp, "state.json"), encoding="utf-8") as fh:
+            self.assertNotIn("free_space:ALERT", json.load(fh)["sent"])
+
+    def test_50g8s_a_dry_run_previews_without_touching_the_real_dedupe(self):
+        cfg = qconfig.load(self.conf)
+
+        def failing(force_dry_run):
+            w = Watchdog(cfg, Notifier(cfg, force_dry_run=force_dry_run), runner=self.host, clock=lambda: self.now)
+            w._run = lambda: (_ for _ in ()).throw(MemoryError("boom"))
+            w.run()
+            return len(w.notifier.sent)
+        sidecar = os.path.join(self.tmp, "state.json.failed")
+        self.assertEqual(failing(False), 1)
+        with open(sidecar, encoding="utf-8") as fh:
+            before = fh.read()
+        self.assertEqual(failing(True), 1)  # the preview shows it
+        with open(sidecar, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), before)
+        self.assertEqual(failing(False), 0)  # still deduped for the real run
+        # While the state cannot be saved, the fallback does not hide notices from a preview.
+        self.drop("2027-01-15 08:00:00")
+        w = self.watchdog()
+        w._save_state = lambda state: (_ for _ in ()).throw(OSError(28, "No space left on device"))
+        w.run()
+        dry = Watchdog(cfg, Notifier(cfg, force_dry_run=True), runner=self.host, clock=lambda: self.now)
+        dry.admin = self.cluster
+        dry._save_state = w._save_state
+        dry.run()
+        self.assertIn("archiver.dropped_wal", json.dumps(dry.notifier.sent))
 
     def test_50g9_a_corrupt_time_on_a_drop_line_still_records_the_drop(self):
         with open(self.push_log, "a", encoding="utf-8") as fh:

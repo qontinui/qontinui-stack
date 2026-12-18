@@ -420,8 +420,10 @@ class Watchdog:
         floor = float(self.cfg.get("watchdog", "free_space_floor_gb", fallback="30") or 30)
         free = shutil.disk_usage(path).free / 1e9
         text = f"{path}: {free:.1f} GB free (floor {floor:.0f} GB)"
+        # Deduped per halving band below the floor, so a disk that keeps falling is noticed again.
+        band = 64 if free <= 0 else min(64, int(math.log2(floor / free))) if free < floor else 0
         return Check("free_space", "ALERT" if free < floor else "OK", text,
-                     dedupe=f"{path}: below the floor of {floor:.0f} GB")
+                     dedupe=f"{path}: below 1/{2 ** band} of the floor of {floor:.0f} GB")
 
     def check_archiver(self) -> list[Check]:
         """Archiving and backups (Phase 3 of plan
@@ -1091,10 +1093,15 @@ class Watchdog:
         renotify = self._renotify()
         # Deduped on the error's shape: numbers and addresses in its text vary run to run.
         key = re.sub(r"0x[0-9a-fA-F]+|\d+", "#", full)[:300]
+        dry = getattr(self.notifier, "forced_dry_run", False)
         try:
             with open(sidecar, encoding="utf-8") as fh:
                 prior = json.loads(fh.read(4096))
             at = prior.get("at")
+            if dry:  # a preview shows the notice, and leaves the real run's dedupe as it was
+                self.notifier.notice(f"local/postgres watchdog {check.status}: {check.name}", check.message,
+                                     {"check": check.name, "status": check.status, "role": self.role})
+                return [check]
             if prior.get("key") == key and _finite(at) and 0 <= now - at < renotify:
                 return [check]
         except Exception as err:  # noqa: BLE001 -- no sidecar, or an unreadable one: notice
@@ -1135,7 +1142,7 @@ class Watchdog:
             checks.append(self._guard("reverse", lambda: self.check_reverse() or Check("reverse", "OK",
                                                                                          "not configured")))
         for c in checks:
-            log("watchdog-check", f"{c.name} {c.status}", detail=c.message)
+            _safe_log("watchdog-check", f"{c.name} {c.status}", detail=c.message)
         bad = [c for c in checks if c.status in ("ALERT", "UNKNOWN")]
         try:
             state = self._state()
@@ -1147,10 +1154,14 @@ class Watchdog:
         sent = (state or {}).get("sent", {})
         if not isinstance(sent, dict):
             sent = {}  # malformed: notice everything again rather than crash before any notice
-        sent = self._with_fallback_sent(sent)
+        if not dry:
+            sent = self._with_fallback_sent(sent)
         renotify = self._renotify()
         now = self.clock()
-        fresh = {}
+        # A notice is kept for its renotify window even while its check reads OK, so
+        # a check that flaps around its limit is noticed once per window, not per flip.
+        fresh = {key: entry for key, entry in sent.items()
+                 if isinstance(entry, dict) and _finite(entry.get("at")) and 0 <= now - entry["at"] < renotify}
         unsent = []
         for c in bad:
             key = f"{c.name}:{c.status}"
