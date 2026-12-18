@@ -277,6 +277,11 @@ class PgBackRestReposTest(unittest.TestCase):
         for line in ("RuntimeDirectory=qontinui-pg-watchdog", "RuntimeDirectoryMode=0700",
                      "RuntimeDirectoryPreserve=yes", "User=postgres"):
             self.assertIn(line, watchdog)
+        # A down cluster must not fail the watchdog as a dependency (nobody would be told),
+        # and the watchdog's timer must never start a cluster stopped on purpose.
+        self.assertFalse([x for x in watchdog if x.startswith(("Requires=", "BindsTo=", "Wants=", "Requisite="))],
+                         watchdog)
+        self.assertTrue([x for x in watchdog if x.startswith("After=postgresql@")], watchdog)
         passes = []
         for n in (1, 2):
             path = self.conf_d(f"qontinui-repo{n}-cipher.conf")
