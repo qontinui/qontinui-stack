@@ -1234,6 +1234,8 @@ class PrimaryWatchdogTest(unittest.TestCase):
         c = {c.name: c for c in wd.run()}["archiver.repo2"]
         self.assertEqual(c.status, "ALERT", c.message)
         self.assertIn("is still missing", c.message)
+        self.assertIn("no new lag clock could be started", c.message)
+        self.assertNotIn("not judged", c.message)
         with open(os.path.join(self.tmp, "state.json"), encoding="utf-8") as fh:
             self.assertIn("2", json.load(fh)["archive_waiting"])  # the clock is kept, not reset
 
@@ -1319,13 +1321,20 @@ class PrimaryWatchdogTest(unittest.TestCase):
                 entry["at"] = 10**400
 
         def deep(state):
-            nest = []
-            for _ in range(3000):
-                nest = [nest]
-            state["disabled_since"] = {"sub": nest}
+            state["disabled_since"] = "DEEP"  # replaced by raw text below: no encoder need nest it
         for change in (huge_head, nameless, huge_at, deep):
             with self.subTest(change=change.__name__):
+                self.tearDown()
+                self.setUp()  # each change from a fresh state, so one failure cannot cascade
+                self.drop("2027-01-15 08:00:00")
+                self.run_checks()
                 self.edit_state(change)
+                if change is deep:  # deeper than some Pythons' encoder or parser can recurse
+                    path = os.path.join(self.tmp, "state.json")
+                    with open(path, encoding="utf-8") as fh:
+                        text = fh.read()
+                    with open(path, "w", encoding="utf-8") as fh:
+                        fh.write(text.replace('"DEEP"', "[" * 3000 + "]" * 3000))
                 self.now += 60
                 w = self.watchdog()
                 checks = {c.name: c for c in w.run()}
@@ -1363,17 +1372,85 @@ class PrimaryWatchdogTest(unittest.TestCase):
 
     def test_50g8_a_failed_run_is_one_unknown_noticed_once_per_renotify(self):
         def boom():
-            raise MemoryError("cannot allocate")
+            raise MemoryError(f"cannot allocate {self.now} bytes at 0x7f{int(self.now) % 997:x}")
         notices = []
-        for minutes in (0, 1, 61):
+        for minutes, fails in ((0, True), (1, True), (61, True), (62, False), (63, True)):
             self.now = NOW + minutes * 60
             w = self.watchdog()
-            w._run = boom
+            if fails:
+                w._run = boom
             checks = w.run()
-            self.assertEqual([(c.name, c.status) for c in checks], [("watchdog", "UNKNOWN")])
-            self.assertIn("MemoryError", checks[0].message)
+            if fails:
+                self.assertEqual([(c.name, c.status) for c in checks], [("watchdog", "UNKNOWN")])
+                self.assertIn("MemoryError", checks[0].message)
             notices.append(len(w.notifier.sent))
-        self.assertEqual(notices, [1, 0, 1])
+        # Deduped although the text's numbers vary. The good run finds no state after a failed run, so it
+        # notices a possible lost drop; a recurrence after it is noticed at once.
+        self.assertEqual(notices, [1, 0, 1, 1, 1])
+
+    def test_50g8b_state_moved_aside_after_a_failed_run_is_a_possible_drop(self):
+        self.drop("2027-01-15 08:00:00")
+        self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "ALERT")
+        w = self.watchdog()
+        w._run = lambda: (_ for _ in ()).throw(MemoryError("state too large"))
+        w.notifier.notice = lambda *a: (_ for _ in ()).throw(OSError("relay down"))  # not even noticed
+        w.run()
+        os.replace(os.path.join(self.tmp, "state.json"), os.path.join(self.tmp, "state.json.aside"))
+        os.replace(self.push_log, self.push_log + ".1")  # and the drop line rotated away meanwhile
+        os.remove(self.push_log + ".1")
+        with open(self.push_log, "w", encoding="utf-8") as fh:
+            fh.write("2027-01-15 09:00:00.000 P00   INFO: archive-push:async command begin\n")
+        self.now += 60
+        c = self.run_checks()["archiver.dropped_wal"]
+        self.assertEqual(c.status, "UNKNOWN", c.message)
+        self.assertIn("missing after a failed run", c.message)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "state.json.failed")))
+
+    def test_50g8c_a_failed_notice_or_check_hides_no_other_result(self):
+        self.write_config({("watchdog", "free_space_floor_gb"): "1000000"})  # free_space ALERTs
+        self.drop("2027-01-15 08:00:00")
+        w = self.watchdog()
+        real = w.notifier.notice
+
+        def notice(subject, body, fields):
+            if fields["check"] == "free_space":
+                raise OSError(28, "No space left on device")
+            return real(subject, body, fields)
+        w.notifier.notice = notice
+        checks = {c.name: c for c in w.run()}
+        self.assertEqual(checks["free_space"].status, "ALERT")
+        self.assertEqual(checks["archiver.dropped_wal"].status, "ALERT")
+        self.assertIn("free_space", checks["watchdog.notify"].message)
+        self.assertIn("archiver.dropped_wal", json.dumps(w.notifier.sent))
+        self.now += 60  # the unsent notice is retried
+        w = self.watchdog()
+        w.run()
+        self.assertIn("free_space", json.dumps(w.notifier.sent))
+        self.now += 60
+        w = self.watchdog()
+        w.check_free_space = lambda: (_ for _ in ()).throw(RuntimeError("statvfs went away"))
+        checks = {c.name: c for c in w.run()}
+        self.assertEqual(checks["free_space"].status, "UNKNOWN")
+        self.assertIn("RuntimeError", checks["free_space"].message)
+        self.assertEqual(checks["archiver.dropped_wal"].status, "ALERT")
+        w = self.watchdog()
+        w.check_archiver = lambda: (_ for _ in ()).throw(RuntimeError("archiver blew up"))
+        checks = {c.name: c for c in w.run()}
+        self.assertEqual(checks["archiver"].status, "UNKNOWN")
+        self.assertIn("free_space", checks)
+        self.assertNotIn("watchdog", checks)
+
+    def test_50g8d_a_bad_renotify_minutes_does_not_fail_the_run(self):
+        self.write_config({("watchdog", "renotify_minutes"): "60m"})
+        self.drop("2027-01-15 08:00:00")
+        sent = []
+        for _ in range(2):
+            w = self.watchdog()
+            checks = {c.name: c for c in w.run()}
+            self.assertNotIn("watchdog", checks)
+            sent.append(len(w.notifier.sent))
+            self.now += 60
+        self.assertEqual(sent, [1, 0])
 
     def test_50g9_a_corrupt_time_on_a_drop_line_still_records_the_drop(self):
         with open(self.push_log, "a", encoding="utf-8") as fh:

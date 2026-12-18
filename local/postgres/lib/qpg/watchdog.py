@@ -294,8 +294,8 @@ class Watchdog:
     def _guard(self, name: str, fn) -> Check:
         try:
             return fn()
-        except self._ERRORS as exc:
-            return Check(name, "UNKNOWN", f"could not read: {exc}")
+        except Exception as exc:  # noqa: BLE001 -- one check's failure must never take another's result
+            return Check(name, "UNKNOWN", f"could not read: {type(exc).__name__}: {exc}"[:600])
 
     # -- the checks ------------------------------------------------------------
     def check_slot(self) -> Check:
@@ -911,7 +911,9 @@ class Watchdog:
                 return state, None
             why = "not a JSON object"
         except FileNotFoundError:
-            return {}, None
+            if not os.path.exists(path + ".failed"):
+                return {}, None  # a first run
+            why = "it was missing after a failed run (moved aside?)"
         except (ValueError, RecursionError) as exc:  # RecursionError: nesting too deep to parse
             why = str(exc) or type(exc).__name__
         state = {}
@@ -920,17 +922,21 @@ class Watchdog:
         try:
             with open(path, "rb") as fh:  # one kept copy per distinct corrupt content
                 data = fh.read()
-            aside = f"{path}.corrupt-{hashlib.sha256(data).hexdigest()[:16]}"
-            for stray in glob.glob(f"{glob.escape(path)}.corrupt-*.tmp"):  # a copy cut short earlier
-                os.remove(stray)
-            if not os.path.exists(aside):  # written whole or not at all, so a failed copy is retried
-                with open(aside + ".tmp", "wb") as out:
-                    out.write(data)
-                    out.flush()
-                    os.fsync(out.fileno())
-                os.replace(aside + ".tmp", aside)
-                _fsync_dir(aside)
-            self._save_state(state)
+        except OSError:
+            data = None  # missing: nothing to keep
+        try:
+            if data is not None:  # the file's content is kept before it is written over
+                aside = f"{path}.corrupt-{hashlib.sha256(data).hexdigest()[:16]}"
+                for stray in glob.glob(f"{glob.escape(path)}.corrupt-*.tmp"):  # a copy cut short earlier
+                    os.remove(stray)
+                if not os.path.exists(aside):  # written whole or not at all, so a failed copy is retried
+                    with open(aside + ".tmp", "wb") as out:
+                        out.write(data)
+                        out.flush()
+                        os.fsync(out.fileno())
+                    os.replace(aside + ".tmp", aside)
+                    _fsync_dir(aside)
+            self._save_state(state)  # the possible drop is now on disk: later reads in this run see it
         except OSError:
             pass
         return state, why
@@ -998,7 +1004,10 @@ class Watchdog:
         path = self._state_path()
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         tmp = path + ".tmp"
-        text = json.dumps(state)  # the C encoder: no recursion limit on what json.load accepted
+        try:
+            text = json.dumps(state)
+        except (ValueError, TypeError, RecursionError) as exc:  # nesting too deep for this Python's encoder
+            raise OSError(f"cannot encode the watchdog state: {type(exc).__name__}: {exc}") from exc
         with open(tmp, "w", encoding="utf-8") as fh:
             fh.write(text)
             fh.flush()
@@ -1025,8 +1034,8 @@ class Watchdog:
     def _archiver_checks(self) -> list[Check]:
         try:
             return self.check_archiver()
-        except self._ERRORS as exc:
-            return [Check("archiver", "UNKNOWN", f"could not read: {exc}")]
+        except Exception as exc:  # noqa: BLE001 -- as _guard: the other checks still report
+            return [Check("archiver", "UNKNOWN", f"could not read: {type(exc).__name__}: {exc}"[:600])]
 
     def run(self) -> list[Check]:
         """Every check, and a notice for each that is not OK. Nothing a check,
@@ -1035,37 +1044,57 @@ class Watchdog:
         ``renotify_minutes`` (deduped in a sidecar, since the state may be
         what failed)."""
         try:
-            return self._run()
+            checks = self._run()
         except Exception as exc:  # noqa: BLE001 -- the last line of defence: a dead watchdog alerts nobody
             return self._failed(exc)
+        try:
+            os.remove(self._state_path() + ".failed")  # a recurrence after this is noticed at once
+        except OSError:
+            pass
+        return checks
+
+    def _renotify(self) -> int:
+        try:
+            return self.cfg.getint("watchdog", "renotify_minutes", 60) * 60
+        except (ConfigError, ValueError) as exc:
+            log("watchdog-config", f"renotify_minutes unreadable ({exc}); using 60")
+            return 3600
 
     def _failed(self, exc: Exception) -> list[Check]:
         why = f"{type(exc).__name__}: {exc}"[:300]
-        check = Check("watchdog", "UNKNOWN", f"the watchdog run failed ({why}); no check result is known. If "
-                      f"the state file {self._state_path()} is the cause, move it aside: the next run then "
-                      "reports an earlier dropped WAL as possibly forgotten")
-        log("watchdog-check", f"{check.name} {check.status}", detail=check.message)
+        check = Check("watchdog", "UNKNOWN", f"the watchdog run failed ({why}): its checks were not all "
+                      f"reported. If the state file {self._state_path()} is the cause, move it aside: the next "
+                      "run then reports an earlier dropped WAL as possibly forgotten")
+        try:
+            log("watchdog-check", f"{check.name} {check.status}", detail=check.message)
+        except Exception:  # noqa: BLE001,S110 -- the log itself may be what failed; the notice still goes
+            pass
         sidecar = self._state_path() + ".failed"
         now = self.clock()
-        renotify = 3600
+        renotify = self._renotify()
+        # Deduped on the error's shape: numbers and addresses in its text vary run to run.
+        key = re.sub(r"0x[0-9a-fA-F]+|\d+", "#", why)
         try:
-            renotify = self.cfg.getint("watchdog", "renotify_minutes", 60) * 60
             with open(sidecar, encoding="utf-8") as fh:
                 prior = json.loads(fh.read(4096))
             at = prior.get("at")
-            if (prior.get("message") == check.message and type(at) in (int, float)
-                    and math.isfinite(at) and 0 <= now - at < renotify):
+            if prior.get("key") == key and _finite(at) and 0 <= now - at < renotify:
                 return [check]
         except Exception as err:  # noqa: BLE001 -- no sidecar, or an unreadable one: notice
             log("watchdog-failed-sidecar", f"{type(err).__name__}: {err}"[:300])
+        noticed = None  # the sidecar is written either way: it marks the state as possibly lost
         try:
             self.notifier.notice(f"local/postgres watchdog {check.status}: {check.name}", check.message,
                                  {"check": check.name, "status": check.status, "role": self.role})
-            with open(sidecar + ".tmp", "w", encoding="utf-8") as fh:
-                fh.write(json.dumps({"message": check.message, "at": now}))
-            os.replace(sidecar + ".tmp", sidecar)
+            noticed = now
         except Exception as err:  # noqa: BLE001 -- a failed notice must not hide the check
             log("watchdog-failed-notice", f"{type(err).__name__}: {err}"[:300])
+        try:
+            with open(sidecar + ".tmp", "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"key": key, "message": check.message, "at": noticed}))
+            os.replace(sidecar + ".tmp", sidecar)
+        except Exception as err:  # noqa: BLE001 -- as above
+            log("watchdog-failed-sidecar", f"{type(err).__name__}: {err}"[:300])
         return [check]
 
     def _run(self) -> list[Check]:
@@ -1094,9 +1123,10 @@ class Watchdog:
         sent = (state or {}).get("sent", {})
         if not isinstance(sent, dict):
             sent = {}  # malformed: notice everything again rather than crash before any notice
-        renotify = self.cfg.getint("watchdog", "renotify_minutes", 60) * 60
+        renotify = self._renotify()
         now = self.clock()
         fresh = {}
+        unsent = []
         for c in bad:
             key = f"{c.name}:{c.status}"
             prior = sent.get(key)
@@ -1105,11 +1135,18 @@ class Watchdog:
                     and 0 <= now - at < renotify):
                 fresh[key] = prior
                 continue
+            try:
+                # The RDS line belongs to the subscriber era; a primary has no RDS.
+                body = f"{c.message}\n{self.allocated_storage()}" if subscriber else c.message
+                self.notifier.notice(f"local/postgres watchdog {c.status}: {c.name}", body,
+                                     {"check": c.name, "status": c.status, "role": self.role})
+            except Exception as exc:  # noqa: BLE001 -- one failed notice must not stop the others
+                unsent.append(f"{c.name} ({type(exc).__name__}: {exc})"[:200])
+                continue  # not recorded as sent: tried again next run
             fresh[key] = {"message": c.message, "at": now}
-            # The RDS line belongs to the subscriber era; a primary has no RDS.
-            body = f"{c.message}\n{self.allocated_storage()}" if subscriber else c.message
-            self.notifier.notice(f"local/postgres watchdog {c.status}: {c.name}", body,
-                                 {"check": c.name, "status": c.status, "role": self.role})
+        if unsent:
+            checks = [*checks, Check("watchdog.notify", "UNKNOWN", "these notices could not be sent and are "
+                                     "retried next run: " + "; ".join(unsent))]
         if state is not None:
             state["sent"] = fresh
             try:
