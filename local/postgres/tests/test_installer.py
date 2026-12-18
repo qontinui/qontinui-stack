@@ -235,6 +235,11 @@ class PgBackRestReposTest(unittest.TestCase):
             for line in ("RuntimeDirectory=qontinui-pg-backup", "RuntimeDirectoryMode=0700",
                          "RuntimeDirectoryPreserve=yes", "User=postgres"):
                 self.assertIn(line, unit.splitlines())
+        watchdog = self.read("etc/systemd/system/qontinui-pg-watchdog.service").splitlines()
+        # The notice dedupe's fallback while the state file cannot be saved (tmpfs, kept between runs).
+        for line in ("RuntimeDirectory=qontinui-pg-watchdog", "RuntimeDirectoryMode=0700",
+                     "RuntimeDirectoryPreserve=yes", "User=postgres"):
+            self.assertIn(line, watchdog)
         passes = []
         for n in (1, 2):
             path = self.conf_d(f"qontinui-repo{n}-cipher.conf")

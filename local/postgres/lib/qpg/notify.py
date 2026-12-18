@@ -45,6 +45,9 @@ class Notifier:
             keys = config.get("notify", "resource_keys", fallback="") or ""
             self.resource_keys = [k.strip() for k in keys.split(",") if k.strip()]
         self.sent: list[dict] = []
+        # A forced dry run (--dry-run-notify) posts nothing, so it must not count its
+        # notices as sent: the timer's next real run would then hold them back.
+        self.forced_dry_run = force_dry_run
 
     def notice(self, title: str, body: str, artifact: dict | None = None) -> bool:
         """Log the notice; post it when enabled. Returns True when posted."""
@@ -57,7 +60,10 @@ class Notifier:
             "artifact_refs": artifact or {},
         }
         self.sent.append(payload)
-        log("notice", title, body=body, posted=self.enabled)
+        try:
+            log("notice", title, body=body, posted=self.enabled)
+        except Exception:  # noqa: BLE001,S110 -- a broken stderr must not stop the post itself
+            pass
         if not self.enabled:
             return False
         if not self.coord_url or not self.header_file or not os.path.isfile(self.header_file):
