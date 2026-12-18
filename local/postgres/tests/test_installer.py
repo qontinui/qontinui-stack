@@ -359,6 +359,11 @@ class PgBackRestReposTest(unittest.TestCase):
         self.assertIn("--stanza=qontinui_prod-2 --repo=1",
                       self.read("etc/systemd/system/qontinui-pg-backup-full-repo1.service"))
 
+    def test_05f_a_blank_stanza_is_the_default(self):
+        res = self.install({("pgbackrest", "stanza"): ""})
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("[qontinui]", self.read("etc/pgbackrest/pgbackrest.conf").splitlines())
+
     def test_06_bad_sections_are_refused(self):
         self.assert_refused({("pgbackrest.repo5", "type"): "posix"}, "[pgbackrest.repo5] is not a repository")
         self.assert_refused({("pgbackrest.repo1", "enabled"): "false", ("pgbackrest.repo2", "enabled"): "false"},
@@ -455,6 +460,9 @@ class PgBackRestReposTest(unittest.TestCase):
                  for val in ("n", "false")]
         cases += [(f"repo2-sftp-host-key-check-type={val}", f"repo2-sftp-host-key-check-type={val}")
                   for val in ("none", "accept-new")]
+        # pgBackRest's deprecated un-indexed spelling, read as repo1.
+        cases += [("repo-s3-verify-ssl=n", "repo-s3-verify-ssl=n"),
+                  ("repo-sftp-host-key-check-type=none", "repo-sftp-host-key-check-type=none")]
         planted = self.conf_d("zz-planted.conf")
         for line, needle in cases:
             with self.subTest(line=line):

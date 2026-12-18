@@ -226,11 +226,50 @@ class PrimaryWatchdogTest(unittest.TestCase):
         with open(self.push_log, "a", encoding="utf-8") as fh:
             fh.write("2027-01-15 06:00:01.000 P00   INFO: pushed WAL file '000000010000000A000000E1'\n" * 3)
         self.run_checks()
+        old_size = os.path.getsize(self.push_log)
+        os.replace(self.push_log, self.push_log + ".1")
+        # The drop is near the new file's start, before the old offset, and the
+        # file ends past that offset: only noticing the rotation finds it.
+        with open(self.push_log, "w", encoding="utf-8") as fh:
+            fh.write("")
+        self.drop(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(NOW - 60)))
+        with open(self.push_log, "a", encoding="utf-8") as fh:
+            fh.write("2027-01-15 06:00:00.000 P00   INFO: archive-push:async command begin\n" * 12)
+        self.assertGreater(os.path.getsize(self.push_log), old_size, "the size alone would tell")
+        self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "ALERT")
+
+    def test_32b_a_drop_written_just_before_a_rename_rotation_is_read(self):
+        self.run_checks()
+        self.drop(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(NOW - 60)))
         os.replace(self.push_log, self.push_log + ".1")
         with open(self.push_log, "w", encoding="utf-8") as fh:
-            fh.write("2027-01-15 06:00:00.000 P00   INFO: archive-push:async command begin\n" * 2)
-        self.drop(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(NOW - 60)))
+            fh.write("2027-01-15 06:00:00.000 P00   INFO: archive-push:async command begin\n")
+        c = self.run_checks()["archiver.dropped_wal"]
+        self.assertEqual(c.status, "ALERT", c.message)
+
+    def test_32c_a_log_truncated_in_place_and_regrown_is_read_from_its_start(self):
+        with open(self.push_log, "a", encoding="utf-8") as fh:
+            fh.write("2027-01-15 06:00:01.000 P00   INFO: pushed WAL file '000000010000000A000000E1'\n" * 3)
+        self.run_checks()
+        old_size = os.path.getsize(self.push_log)
+        with open(self.push_log, "w", encoding="utf-8") as fh:  # copytruncate, same inode
+            fh.write("2027-01-15 07:00:00.000 P00   WARN: dropped WAL file '000000010000000A000000F0' because "
+                     "archive queue exceeded 20GB\n")
+            fh.write("2027-01-15 07:00:01.000 P00   INFO: archive-push:async command begin\n" * 6)
+        self.assertGreater(os.path.getsize(self.push_log), old_size)
         self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "ALERT")
+
+    def test_34_an_unreadable_state_file_is_unknown_until_a_newer_backup(self):
+        self.run_checks()
+        with open(os.path.join(self.tmp, "state.json"), "w", encoding="utf-8") as fh:
+            fh.write("{not json")
+        c = self.run_checks()["archiver.dropped_wal"]
+        self.assertEqual(c.status, "UNKNOWN", c.message)
+        self.assertIn("state file was unreadable", c.message)
+        for repo in (1, 2):
+            self.host.info[repo] = info_json(backups=[("full", NOW - 2 * 86400), ("diff", NOW + 900)])
+        self.now += 4 * 60
+        self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "OK")
 
     def test_33_no_archive_push_log_is_unknown(self):
         os.remove(self.push_log)
@@ -251,6 +290,39 @@ class PrimaryWatchdogTest(unittest.TestCase):
         self.host.info[2] = info_json()
         self.now += 4 * 60
         self.assertEqual(self.run_checks()["archiver.repo2"].status, "OK")
+
+    def test_40b_steady_writes_with_a_repo_always_slightly_behind_never_alert(self):
+        # One segment completes a minute; the repository archives each within
+        # seconds, but `info` is cached for 3 minutes, so every sample reads behind.
+        seg = 0xE0
+
+        def name(n):
+            return f"000000010000000A{n:08X}"
+        for minute in range(30):
+            self.cluster.last_completed = name(seg + minute)
+            if minute % 3 == 0:  # info refreshes: the repo holds what had completed a moment ago
+                for repo in (1, 2):
+                    self.host.info[repo] = info_json(max_wal=name(seg + minute - 1))
+            c = self.run_checks()["archiver.repo1"]
+            self.assertEqual(c.status, "OK", f"minute {minute}: {c.message}")
+            self.now += 60
+
+    def test_40c_a_repo_stuck_under_steady_writes_alerts(self):
+        # repo1 keeps up; repo2 stops at E0 while a segment completes every minute.
+        for repo in (1, 2):
+            self.host.info[repo] = info_json(max_wal="000000010000000A000000E0")
+        statuses = []
+        for minute in range(1, 14):
+            self.cluster.last_completed = f"000000010000000A{0xE0 + minute:08X}"
+            if minute % 3 == 0:
+                self.host.info[1] = info_json(max_wal=f"000000010000000A{0xE0 + minute - 1:08X}")
+            checks = self.run_checks()
+            statuses.append(checks["archiver.repo2"].status)
+            self.assertEqual(checks["archiver.repo1"].status, "OK", f"minute {minute}")
+            self.now += 60
+        self.assertEqual(statuses[:10], ["OK"] * 10)
+        self.assertEqual(statuses[-1], "ALERT")
+        self.assertIn("000000010000000A000000E1", checks["archiver.repo2"].message)
 
     def test_41_an_idle_database_never_alerts(self):
         # No segment completed since the repository's newest: nothing is missing.
@@ -275,6 +347,21 @@ class PrimaryWatchdogTest(unittest.TestCase):
         self.assertEqual(checks["archiver.repo2"].status, "UNKNOWN")
         self.assertIn("repo unreachable", checks["archiver.repo2"].message)
         self.assertEqual(checks["archiver.repo1"].status, "OK")
+
+    def test_43b_a_failed_info_read_is_not_redialled_every_minute(self):
+        self.host.info_rc[2] = 1
+        self.run_checks()
+        calls = self.host.info_calls()
+        self.now += 60
+        self.assertEqual(self.run_checks()["archiver.repo2"].status, "UNKNOWN")
+        self.assertEqual(self.host.info_calls(), calls, "repo2 was re-read inside repo_check_minutes")
+
+    def test_43c_a_malformed_info_entry_is_unknown_not_a_crash(self):
+        self.host.info[1] = json.dumps([{"name": "qontinui", "status": {"code": 0, "message": "ok"},
+                                         "archive": ["not-an-object"], "backup": [7]}])
+        checks = self.run_checks()
+        self.assertIn(checks["archiver.repo1"].status, ("ALERT", "UNKNOWN"))
+        self.assertEqual(checks["archiver.repo2"].status, "OK")
 
     def test_44_a_bad_stanza_status_alerts(self):
         self.host.info[1] = info_json(code=2)

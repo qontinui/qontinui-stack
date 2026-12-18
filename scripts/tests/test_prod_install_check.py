@@ -35,6 +35,10 @@ class ExpectCommit(unittest.TestCase):
         (self.clone / "local").mkdir(parents=True)
         shutil.copytree(REPO / "local" / "prod", self.clone / "local" / "prod", symlinks=True)
         shutil.copytree(REPO / "object-store", self.clone / "object-store", symlinks=True)
+        # The repo's own ignore rules, so bytecode the working tree carries is not committed.
+        shutil.copy(REPO / ".gitignore", self.clone / ".gitignore")
+        (self.clone / "local/prod/scripts/__pycache__").mkdir(exist_ok=True)
+        (self.clone / "local/prod/scripts/__pycache__/envfile.cpython-313.pyc").write_bytes(b"\0pyc")
         self.git("init", "-q", "-b", "main")
         self.git("add", "-A")
         self.git("commit", "-q", "-m", "signed off")
@@ -95,6 +99,18 @@ class ExpectCommit(unittest.TestCase):
         self.assertTrue([ln for ln in fails if "Only in" in ln and "stray-file" in ln], res.stdout)
         self.assertTrue([ln for ln in fails if "2 file(s) under" in ln], res.stdout)
 
+    def test_bytecode_written_by_running_a_script_is_not_drift(self) -> None:
+        # Running envfile.py / render_env.py from $OPT as root writes __pycache__ there.
+        tracked = self.git("ls-files")
+        self.assertNotIn("__pycache__", tracked, "the fixture committed bytecode")
+        pyc = self.opt / "local/prod/scripts/__pycache__"
+        pyc.mkdir(exist_ok=True)
+        (pyc / "render_env.cpython-313.pyc").write_bytes(b"\0pyc")
+        res = self.check("--expect-commit", self.sha)
+        self.assertIn(f"OK   {self.opt}/local/prod and {self.opt}/object-store equal {self.sha}", res.stdout,
+                      res.stdout + res.stderr)
+        self.assertIn(f"OK   {self.opt}/local/prod matches this checkout", res.stdout)
+
     def test_another_commit_fails_on_the_stamp_and_the_files(self) -> None:
         old = self.sha
         (self.clone / "local/prod/scripts/restore.sh").write_text("#!/usr/bin/env bash\necho new\n",
@@ -141,8 +157,14 @@ class InstallerStamp(unittest.TestCase):
         self.assertLess(stamp, body.index('chown -R root:root "$OPT.new"'))
         self.assertLess(stamp, body.index('mv "$OPT.new" "$OPT"'))
 
-    def test_dirty_covers_both_copied_trees(self) -> None:
-        self.assertIn("status --porcelain -- local/prod object-store", self.TEXT)
+    def test_dirty_covers_both_copied_trees_and_ignored_files(self) -> None:
+        # cp -a copies ignored files too, so they make the stamp dirty (bytecode aside).
+        self.assertIn("status --porcelain --ignored -- local/prod object-store", self.TEXT)
+
+    def test_the_copy_drops_bytecode_before_the_stamp(self) -> None:
+        body = self.TEXT.split("install_all() {", 1)[1].split("\n}\n", 1)[0]
+        drop = body.index('find "$OPT.new" -depth -type d -name "$PYCACHE" -exec rm -rf {} +')
+        self.assertLess(drop, body.index('> "$OPT.new/INSTALLED_FROM"'))
 
 
 if __name__ == "__main__":

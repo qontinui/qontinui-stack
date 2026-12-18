@@ -34,8 +34,10 @@ Checks:
                       the slot (D4).
 * ``archiver``      — with pgBackRest on: ``pg_stat_archiver``'s last failure
                       newer than its last success. A queue-max drop does NOT
-                      show here: with ``archive-async`` pgBackRest reports the
-                      dropped segment to PostgreSQL as archived.
+                      show here: past ``archive-push-queue-max`` pgBackRest
+                      tells PostgreSQL the segment was archived and drops it
+                      (https://pgbackrest.org/configuration.html, option
+                      archive-push-queue-max), warning in its own log.
 * ``archiver.dropped_wal`` — a ``dropped WAL file`` line in pgBackRest's
                       archive-push logs (offsets kept in the state file). It
                       stays an ALERT until every enabled repository holds a
@@ -66,6 +68,7 @@ configured on the host, otherwise stated as UNKNOWN.
 from __future__ import annotations
 
 import glob
+import hashlib
 import json
 import os
 import re
@@ -105,10 +108,12 @@ def repo_summary(stanza: str, text: str) -> dict:
     if not found:
         raise ValueError(f"pgbackrest info lists no stanza {stanza}")
     st = found[0]
-    status = st.get("status") or {}
-    wal = [a["max"] for a in st.get("archive") or [] if isinstance(a.get("max"), str) and _WAL_NAME.fullmatch(a["max"])]
+    status = st.get("status") if isinstance(st.get("status"), dict) else {}
+    archive = [a for a in st.get("archive") or [] if isinstance(a, dict)]
+    backup = [b for b in st.get("backup") or [] if isinstance(b, dict)]
+    wal = [a["max"] for a in archive if isinstance(a.get("max"), str) and _WAL_NAME.fullmatch(a["max"])]
     done = [(b.get("type"), int(b["timestamp"]["start"]), int(b["timestamp"]["stop"]))
-            for b in st.get("backup") or [] if isinstance(b.get("timestamp"), dict)
+            for b in backup if isinstance(b.get("timestamp"), dict)
             and b["timestamp"].get("start") is not None and b["timestamp"].get("stop") is not None]
     full = [stop for kind, _, stop in done if kind == "full"]
     return {"status_code": int(status.get("code", -1)), "status_message": str(status.get("message", "")),
@@ -120,17 +125,31 @@ def repo_summary(stanza: str, text: str) -> dict:
             "last_full": max(full) if full else None}
 
 
+_HEAD_BYTES = 256
+
+
+def _head_digest(fh, size: int) -> str:
+    fh.seek(0)
+    return hashlib.sha256(fh.read(size)).hexdigest()
+
+
 def dropped_wal_lines(path: str, mark: dict | None) -> tuple[list[tuple[float | None, str]], dict]:
-    """The ``dropped WAL file`` lines of one log since ``mark`` ({ino, offset}
-    from the last run), and the new mark. Another inode (rotated) or a file
-    shorter than the offset (truncated) is read from the start. Each line comes
-    with its own timestamp (local time, as pgBackRest writes it), or None."""
+    """The ``dropped WAL file`` lines of one log since ``mark`` ({ino, offset,
+    head_len, head} from the last run), and the new mark. The file is read from
+    the start when it is another inode (rotated by rename: the caller reads the
+    old file's tail), shorter than the offset (truncated), or its first bytes
+    changed (truncated in place and regrown past the offset within a minute).
+    Each line comes with its own timestamp (local time, as pgBackRest writes
+    it), or None."""
     st = os.stat(path)
-    offset = int((mark or {}).get("offset", 0))
-    if (mark or {}).get("ino") != st.st_ino or st.st_size < offset:
-        offset = 0
+    mark = mark or {}
+    offset = int(mark.get("offset", 0))
     found = []
     with open(path, "rb") as fh:
+        if mark.get("ino") != st.st_ino or st.st_size < offset:
+            offset = 0
+        elif mark.get("head") is not None and _head_digest(fh, int(mark.get("head_len", 0))) != mark["head"]:
+            offset = 0
         fh.seek(offset)
         for raw in fh:
             if DROPPED_WAL.encode() not in raw:
@@ -140,7 +159,9 @@ def dropped_wal_lines(path: str, mark: dict | None) -> tuple[list[tuple[float | 
             at = time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")) if m else None
             found.append((at, line[:300]))
         end = fh.tell()
-    return found, {"ino": st.st_ino, "offset": end}
+        head_len = min(end, _HEAD_BYTES)
+        head = _head_digest(fh, head_len)
+    return found, {"ino": st.st_ino, "offset": end, "head_len": head_len, "head": head}
 
 
 @dataclass
@@ -201,7 +222,8 @@ class Watchdog:
         self.runner = runner or _run
         self.clock = clock or time.time
 
-    _ERRORS = (PgError, OSError, ValueError, KeyError, TypeError, ConfigError, subprocess.SubprocessError)
+    _ERRORS = (PgError, OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, ConfigError,
+               subprocess.SubprocessError)
 
     def _guard(self, name: str, fn) -> Check:
         try:
@@ -335,7 +357,14 @@ class Watchdog:
             repos = hostcfg.pgbackrest_repos(self.cfg)
         except ConfigError as exc:
             return checks + [Check("archiver.repos", "UNKNOWN", f"cannot list the repositories: {exc}")]
-        state = self._state()
+        state, lost = self._read_state()
+        if lost:
+            # The sticky drop lives in this file: an unreadable one may have
+            # forgotten a drop whose log has since rotated. Treat the loss as a
+            # drop at an unknown time up to now (UNKNOWN, cleared by a newer backup).
+            state = {"dropped_wal": {"at": self.clock(), "unknown": True,
+                                     "line": f"the watchdog state file was unreadable ({lost}); "
+                                             "an earlier dropped WAL may have been forgotten"}}
         last_completed: list[str | None] = []  # read once, only when a repository needs it
         summaries: dict[int, dict | None] = {}
         for repo in repos:
@@ -370,13 +399,19 @@ class Watchdog:
         now = self.clock()
         every = self.cfg.getint("watchdog", "repo_check_minutes", 3) * 60
         hit = cache.get(str(index))
-        if hit and now - hit.get("at", 0) < every:
+        if isinstance(hit, dict) and now - hit.get("at", 0) < every:
+            if hit.get("error"):  # an unreachable repository is not re-dialled every minute
+                raise ValueError(hit["error"])
             return hit["summary"]
-        out = self.runner(["pgbackrest", f"--stanza={stanza}", f"--repo={index}", "--output=json", "info"])
-        if out.returncode != 0:
-            raise ValueError(f"pgbackrest info --repo={index} exited {out.returncode}: "
-                             f"{(out.stderr or out.stdout).strip()[:300]}")
-        summary = repo_summary(stanza, out.stdout)
+        try:
+            out = self.runner(["pgbackrest", f"--stanza={stanza}", f"--repo={index}", "--output=json", "info"])
+            if out.returncode != 0:
+                raise ValueError(f"pgbackrest info --repo={index} exited {out.returncode}: "
+                                 f"{(out.stderr or out.stdout).strip()[:300]}")
+            summary = repo_summary(stanza, out.stdout)
+        except self._ERRORS as exc:
+            cache[str(index)] = {"at": now, "error": str(exc)}
+            raise
         cache[str(index)] = {"at": now, "summary": summary}
         return summary
 
@@ -409,14 +444,24 @@ class Watchdog:
             problems.append(f"stanza status {summary['status_code']} ({summary['status_message']})")
         # WAL: alert only when a COMPLETED segment has been missing here for the
         # limit -- an idle database completes none, so it never alerts.
-        behind = state.setdefault("archive_behind_since", {})
+        # The clock follows one segment: the newest completed when the repository
+        # was first seen behind. It is met once the repository holds that
+        # segment, however far the database has moved on since (under steady
+        # writes a repository is always a little behind the live position).
+        behind = state.setdefault("archive_waiting", {})
         limit = self.cfg.getint("watchdog", "archive_max_lag_minutes", 10) * 60
         newest = summary["max_wal"]
-        if newest is None or newest < self._last_completed_wal(last_completed):
-            since = behind.setdefault(str(index), now)
-            if now - since > limit:
-                problems.append(f"newest archived WAL is {newest or 'none'}; completed segments after it have "
-                                f"waited over {limit // 60} min (since {_iso(since)})")
+        target = self._last_completed_wal(last_completed)
+        waiting = behind.get(str(index))
+        if isinstance(waiting, dict) and newest is not None and newest >= waiting.get("segment", ""):
+            waiting = None  # met: re-arm on the current target below if still behind
+        if newest is None or newest < target:
+            if not isinstance(waiting, dict):
+                waiting = {"segment": target, "since": now}
+            behind[str(index)] = waiting
+            if now - waiting["since"] > limit:
+                problems.append(f"newest archived WAL is {newest or 'none'}; segment {waiting['segment']}, "
+                                f"completed by {_iso(waiting['since'])}, is still missing after {limit // 60} min")
         else:
             behind.pop(str(index), None)
         hours = self.cfg.getint("watchdog", "backup_max_age_hours", 26)
@@ -442,19 +487,34 @@ class Watchdog:
             return Check("archiver.dropped_wal", "UNKNOWN",
                          f"no {stanza}-archive-push*.log under {log_dir}: a drop could not be seen")
         offsets = state.setdefault("pgbackrest_log_offsets", {})
+        rotated = None
         for path in logs:
-            found, offsets[path] = dropped_wal_lines(path, offsets.get(path))
+            mark = offsets.get(path) if isinstance(offsets.get(path), dict) else None
+            found = []
+            if mark and mark.get("ino") != os.stat(path).st_ino:
+                # Rotated by rename: finish the old file from where the last run stopped.
+                if rotated is None:
+                    rotated = {os.stat(p).st_ino: p for p in glob.glob(os.path.join(log_dir, f"{stanza}-archive-push*"))}
+                old = rotated.get(mark.get("ino"))
+                if old and old != path:
+                    found, _ = dropped_wal_lines(old, mark)
+            more, offsets[path] = dropped_wal_lines(path, mark)
+            found += more
             for at, line in found:
                 at = at if at is not None else self.clock()
                 prior = state.get("dropped_wal")
                 if not prior or at >= prior["at"]:
                     state["dropped_wal"] = {"at": at, "line": line}
         drop = state.get("dropped_wal")
-        if not drop:
+        if not isinstance(drop, dict):
             return Check("archiver.dropped_wal", "OK", f"no dropped WAL in {len(logs)} archive-push log(s)")
         # PITR across the gap is impossible until a backup begun after it exists.
         pending = sorted(i for i, s in summaries.items()
                          if s is None or (s["last_backup_start"] or 0) <= drop["at"])
+        if pending and drop.get("unknown"):
+            return Check("archiver.dropped_wal", "UNKNOWN",
+                         f"{drop['line']} (at {_iso(drop['at'])}); cleared when a backup begun after it completes on "
+                         + ", ".join(f"repo{i}" for i in pending))
         if pending:
             return Check("archiver.dropped_wal", "ALERT",
                          f"pgBackRest dropped WAL at {_iso(drop['at'])} ({drop['line']}): point-in-time recovery "
@@ -462,7 +522,7 @@ class Watchdog:
                          + ", ".join(f"repo{i}" for i in pending))
         state.pop("dropped_wal", None)
         return Check("archiver.dropped_wal", "OK",
-                     f"the WAL dropped at {_iso(drop['at'])} is behind a newer backup on every repository")
+                     f"every repository has a backup begun after {_iso(drop['at'])} ({drop['line']})")
 
     def check_replica_identity(self) -> Check:
         offenders = replica_identity_offenders(self.pub, self.cfg.publication)
@@ -503,11 +563,19 @@ class Watchdog:
         return self.cfg.get("watchdog", "state_file", fallback="/var/lib/qontinui-pg/watchdog-state.json") or ""
 
     def _state(self) -> dict:
+        return self._read_state()[0]
+
+    def _read_state(self) -> tuple[dict, str | None]:
+        """The state, and why it could not be read (None when it was read, or
+        does not exist yet: a first run)."""
         try:
             with open(self._state_path(), encoding="utf-8") as fh:
-                return json.load(fh)
-        except (OSError, ValueError):
-            return {}
+                state = json.load(fh)
+        except FileNotFoundError:
+            return {}, None
+        except (OSError, ValueError) as exc:
+            return {}, str(exc)
+        return (state, None) if isinstance(state, dict) else ({}, "not a JSON object")
 
     def _save_state(self, state: dict) -> None:
         path = self._state_path()
@@ -557,7 +625,7 @@ class Watchdog:
         state = self._state()
         sent = state.get("sent", {})
         renotify = self.cfg.getint("watchdog", "renotify_minutes", 60) * 60
-        now = time.time()
+        now = self.clock()
         fresh = {}
         for c in bad:
             key = f"{c.name}:{c.status}"
