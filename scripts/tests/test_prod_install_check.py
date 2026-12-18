@@ -89,23 +89,23 @@ class ExpectCommit(unittest.TestCase):
         self.assertFalse([ln for ln in self.lines(res, "FAIL") if self.sha[:12] + ":" in ln], res.stdout)
 
     def test_a_stale_installed_file_fails_by_name(self) -> None:
-        # The window's shape: the clone moved on, the installed restore.sh did not.
-        (self.opt / "local/prod/scripts/restore.sh").write_text("#!/usr/bin/env bash\necho old\n", encoding="utf-8")
+        # The window's shape: the clone moved on, the installed deploy.sh did not.
+        (self.opt / "local/prod/scripts/deploy.sh").write_text("#!/usr/bin/env bash\necho old\n", encoding="utf-8")
         (self.opt / "object-store" / "stray-file").write_text("x\n", encoding="utf-8")
         res = self.check("--expect-commit", self.sha)
         self.assertEqual(res.returncode, 1)
         fails = self.lines(res, "FAIL")
-        self.assertTrue([ln for ln in fails if "local/prod/scripts/restore.sh" in ln and "differ" in ln], res.stdout)
+        self.assertTrue([ln for ln in fails if "local/prod/scripts/deploy.sh" in ln and "differ" in ln], res.stdout)
         self.assertTrue([ln for ln in fails if "Only in" in ln and "stray-file" in ln], res.stdout)
         self.assertTrue([ln for ln in fails if "2 file(s) under" in ln], res.stdout)
 
     def test_bytecode_written_by_running_a_script_is_not_drift(self) -> None:
-        # Running envfile.py / render_env.py from $OPT as root writes __pycache__ there.
+        # Running envfile.py from $OPT as root writes __pycache__ there.
         tracked = self.git("ls-files")
         self.assertNotIn("__pycache__", tracked, "the fixture committed bytecode")
         pyc = self.opt / "local/prod/scripts/__pycache__"
         pyc.mkdir(exist_ok=True)
-        (pyc / "render_env.cpython-313.pyc").write_bytes(b"\0pyc")
+        (pyc / "envfile.cpython-313.pyc").write_bytes(b"\0pyc")
         res = self.check("--expect-commit", self.sha)
         self.assertIn(f"OK   {self.opt}/local/prod and {self.opt}/object-store equal {self.sha}", res.stdout,
                       res.stdout + res.stderr)
@@ -113,13 +113,13 @@ class ExpectCommit(unittest.TestCase):
 
     def test_another_commit_fails_on_the_stamp_and_the_files(self) -> None:
         old = self.sha
-        (self.clone / "local/prod/scripts/restore.sh").write_text("#!/usr/bin/env bash\necho new\n",
+        (self.clone / "local/prod/scripts/deploy.sh").write_text("#!/usr/bin/env bash\necho new\n",
                                                                   encoding="utf-8")
-        self.git("commit", "-q", "-am", "restore.sh moves on")
+        self.git("commit", "-q", "-am", "deploy.sh moves on")
         new = self.git("rev-parse", "HEAD").strip()
         res = self.check("--expect-commit", new)
         self.assertIn(f"FAIL {self.opt} was installed from {old}, not {new}", res.stdout, res.stdout)
-        self.assertTrue([ln for ln in self.lines(res, "FAIL") if "scripts/restore.sh" in ln], res.stdout)
+        self.assertTrue([ln for ln in self.lines(res, "FAIL") if "scripts/deploy.sh" in ln], res.stdout)
 
     def test_a_dirty_install_fails(self) -> None:
         (self.opt / "INSTALLED_FROM").write_text(f"{self.sha} dirty\n", encoding="utf-8")

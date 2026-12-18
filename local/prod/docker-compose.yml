@@ -19,21 +19,24 @@
 #     (db 1, since 2026-12-17) for its cache, rate limits and ARQ job queue, so
 #     a Redis restart also drops web's queued jobs. One maxmemory and one
 #     allkeys-lru pool cover both databases: web load can evict coord keys.
-#   * Secrets live in /data/prod/secrets (0700 root), rendered by
-#     scripts/env-from-ecs.sh from the live ECS task definitions plus
-#     env/*.overrides.env. Nothing secret is committed and no default here is a
+#   * Secrets live in /data/prod/secrets (0700 root): coord.env, web.env,
+#     migrator.env and compose.env, rendered once before the cutover (from the
+#     ECS task definitions and secrets, the IAM keys, and passwords generated
+#     on Nilan) and maintained there by hand since the AWS teardown of
+#     2026-12-18. Nothing secret is committed and no default here is a
 #     credential: a missing compose.env fails `docker compose config` loudly
 #     (${VAR:?}) rather than starting with a guessable value.
 #
 # Exposure: nothing publishes on the tailnet or any public interface. The
 # public path is Cloudflare Tunnel -> edge (Caddy) -> coord / web; cloudflared
 # dials OUT, so no inbound port is opened. The edge also publishes on loopback
-# only, for probes on Nilan and for `ssh -L` from spaceship during the
-# rehearsal. scripts/tests/test_prod_stack.py pins all of this.
+# only, for probes on Nilan and for `ssh -L` from spaceship.
+# scripts/tests/test_prod_stack.py pins all of this.
 #
 # Images: coord, web and migrator are first-party images tagged locally as
-# qontinui-prod-<name>:<tag> (pulled from ECR and retagged before cutover, built
-# on Nilan by scripts/deploy.sh after it). Third-party images are pinned by
+# qontinui-prod-<name>:<tag>, built on Nilan by the deploy workflows and rolled
+# by scripts/deploy.sh (pulled from ECR before the cutover; ECR was deleted on
+# 2026-12-18). Third-party images are pinned by
 # digest with their push dates (scripts/tests/test_image_pins.py).
 
 name: qontinui-prod
@@ -66,16 +69,18 @@ services:
         condition: service_healthy
       object-store-init:
         condition: service_completed_successfully
-    # coord's three git areas -- mirrors/ (COORD_MIRRORS_ROOT, in
-    # env/coord.overrides.env), merge-scratch/ and coord-git/ -- live under ONE
+    # coord's three git areas -- mirrors/, merge-scratch/ and coord-git/ -- live under ONE
     # bind of /data/prod/coord. link(2) answers EXDEV across any two mounts, even
     # two binds of one filesystem, and git clone then COPIES silently, so a slot
     # clone shares its objects with the mirror or the coord-git bare only when
-    # all three are under one mount. Without the two roots set here, scratch and
+    # all three are under one mount. Without the roots set here, scratch and
     # coord-git default to ~/.qontinui in the overlay layer on the UNENCRYPTED
     # /data disk, holding other tenants' private source. environment: overrides
     # env_file:, and scripts/tests/test_prod_stack.py pins the bind and roots.
     environment:
+      # Same value coord.env has carried since the cutover; set here so the one
+      # bind is pinned in git now that the env files are maintained by hand.
+      COORD_MIRRORS_ROOT: /var/lib/qontinui-coord/mirrors
       COORD_MERGE_SCRATCH_ROOT: /var/lib/qontinui-coord/merge-scratch
       COORD_GIT_ROOT: /var/lib/qontinui-coord/coord-git
     volumes:
@@ -335,49 +340,6 @@ services:
       # stop `up` before a tunnel exists. The tunnel profile is switched on
       # only together with the token (set-compose-env.sh --tunnel-token).
       TUNNEL_TOKEN: ${TUNNEL_TOKEN:-}
-
-  # Print the sha256 of each named variable as a container receives it from its
-  # env file, never the value. scripts/env-from-ecs.sh compares these with the
-  # digests it computed from the source, which is how a multi-line PEM mangled
-  # by env-file quoting is caught before coord starts. One service per env
-  # file, because coord.env and web.env share names (DATABASE_URL, ...).
-  envcheck-coord:
-    image: amazon/aws-cli:2.39.6@sha256:eccdb3ec77e159d43ca6a750a70738c546883138be7f094498294a1477ec7e42 # released: 2026-11-06 pinned: 2026-12-15
-    profiles: [envcheck]
-    restart: "no"
-    network_mode: none
-    env_file: [/data/prod/secrets/coord.env]
-    entrypoint:
-      - /bin/sh
-      - -c
-      - |
-        # printenv appends one newline; head -c -1 takes exactly that one off, so
-        # a value that itself ends in a newline (a PEM) keeps it, as $$( ) would not.
-        for n in $$ENVCHECK_NAMES; do
-          printenv "$$n" >/dev/null || { echo "$$n MISSING"; continue; }
-          printf '%s %s\n' "$$n" "$$(printenv "$$n" | head -c -1 | sha256sum | cut -c1-64)"
-        done
-    environment:
-      ENVCHECK_NAMES: ${ENVCHECK_NAMES:-}
-
-  envcheck-web:
-    image: amazon/aws-cli:2.39.6@sha256:eccdb3ec77e159d43ca6a750a70738c546883138be7f094498294a1477ec7e42 # released: 2026-11-06 pinned: 2026-12-15
-    profiles: [envcheck]
-    restart: "no"
-    network_mode: none
-    env_file: [/data/prod/secrets/web.env]
-    entrypoint:
-      - /bin/sh
-      - -c
-      - |
-        # printenv appends one newline; head -c -1 takes exactly that one off, so
-        # a value that itself ends in a newline (a PEM) keeps it, as $$( ) would not.
-        for n in $$ENVCHECK_NAMES; do
-          printenv "$$n" >/dev/null || { echo "$$n MISSING"; continue; }
-          printf '%s %s\n' "$$n" "$$(printenv "$$n" | head -c -1 | sha256sum | cut -c1-64)"
-        done
-    environment:
-      ENVCHECK_NAMES: ${ENVCHECK_NAMES:-}
 
 networks:
   qontinui-prod:

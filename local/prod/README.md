@@ -1,12 +1,15 @@
 # local/prod: Qontinui production on Nilan
 
-This directory moves production (coord, web, Postgres, NATS, the S3 buckets) off
-AWS onto Nilan, then runs it there. The plan is
+This directory runs production (coord, web, Postgres, NATS, the object store)
+on Nilan. Production moved here from AWS by dump and restore in the
+2026-12-17 window; the plan is
 `qontinui-dev-notes/plans/2026-12-15-production-moves-off-aws-onto-nilan-by-dump-and-restore.md`,
 and the runbook with measured values and the cutover checklist is
 `qontinui-dev-notes/runbooks/2026-12-15-production-off-aws-onto-nilan.md`.
-Read those for the why. This file covers what each piece is and the order to run
-them in.
+The one-time migration scripts (the ECR/ECS/RDS/S3 exports, the restore, the
+env rendering from ECS) were deleted with the AWS teardown on 2026-12-18
+(plan `2026-12-17-tear-down-the-aws-production-stack`); read them in git
+history. This file covers what each remaining piece is and how to run it.
 
 ## What runs where
 
@@ -36,29 +39,61 @@ one credential chain for both.
 
 ## Two kinds of script
 
-- **DRIVER** scripts run on the operator workstation (spaceship), where the AWS
-  CLI and boto3 hold the account's credentials. They reach Nilan over ssh (host
-  `$QONTINUI_PROD_HOST`, default `nilan`). Secrets go from AWS into the driver's
-  memory and over ssh stdin into root-only files on Nilan. None is printed, put
-  on a command line, or written to the workstation's disk.
+- **DRIVER**: `scripts/iam-keys.sh` is the one left. It runs on the operator
+  workstation (spaceship), where the AWS CLI holds the account's credentials
+  (the IAM users for Cognito and SES stay in AWS), and reaches Nilan over ssh
+  (host `$QONTINUI_PROD_HOST`, default `nilan`). The secret goes from AWS into
+  its memory and over ssh stdin into a root-only file on Nilan. It is never
+  printed, put on a command line, or written to the workstation's disk.
 - **NILAN** scripts run as root from the installed copy,
-  `/opt/qontinui-prod/local/prod/scripts`. Long ones run detached under
-  `systemd-run` in `prod.slice` and log to `/data/prod/logs/<unit>.log`.
-  The driver waits for a `DONE ok` line there.
+  `/opt/qontinui-prod/local/prod/scripts`.
 
 | Script | Kind | Does |
 |---|---|---|
 | `install.sh` | Nilan | `--prepare-volume`, install / `--enable`, `--check [--expect-commit <sha>]`, `--uninstall` |
-| `scripts/iam-keys.sh` | driver | creates the IAM users' access keys straight into `/data/prod/secrets/iam-*.json` |
-| `scripts/pull-images.sh` | driver | pulls the images production runs now from ECR to Nilan, digest-checked |
-| `scripts/env-from-ecs.sh` → `receive-env.sh` | driver → Nilan | renders `coord.env`, `web.env`, `migrator.env`, `compose.env` from the live task definitions and secrets, and proves each value arrives intact (`envcheck`) |
-| `scripts/dump.sh rds\|prestage-ledger\|jetstream\|fetch\|clean` | driver | one-off Fargate exports to S3, then a presigned download to `/data/prod/transfer/<run>`; `prestage-ledger` copies `coord.git_write_ledger` ahead of the window |
-| `scripts/restore.sh` | Nilan | roles, `pg_restore -j 32` (in sections around the prestaged ledger), analyze, exact-count comparison |
-| `scripts/restore-jetstream.sh` | Nilan | puts the exported JetStream store in place |
-| `scripts/sync-buckets.sh` | driver | copies coord's two buckets into the local store; re-runs copy only the delta |
+| `scripts/iam-keys.sh` | driver | creates the IAM users' access keys straight into `/data/prod/secrets/iam-*.json`; after a `--rotate`, put the new keys into the env files by hand (below) |
 | `scripts/deploy.sh` | Nilan | rolls coord or web to an image on the host (web migrates first), with health check and rollback |
+| `scripts/set-compose-env.sh` | Nilan | upserts the image tags, or the tunnel token, in `compose.env` |
+| `scripts/set-pg-password.sh` | Nilan | sets the local `qontinui_user` password from `/data/prod/secrets/generated.json` |
 | `scripts/logical-dump.sh` | Nilan (timer) | nightly `pg_dump` of the non-coord schemas, 14 kept |
 | `deploy-runner/install-deploy-runner.sh` | Nilan | the two production-deploy GitHub Actions runners; `--check`, `--uninstall` |
+
+**The env files are maintained by hand.** `/data/prod/secrets` holds
+`coord.env` and `web.env` (rendered once from the ECS task definitions before
+the cutover), `migrator.env`, `compose.env` (`COORD_TAG`, `WEB_TAG`,
+`MIGRATOR_TAG`, `REDIS_PASSWORD`, `NATS_PASSWORD`, `S3_ACCESS_KEY`,
+`S3_SECRET_KEY`, `METRICS_TOKEN`, and `TUNNEL_TOKEN` with `COMPOSE_PROFILES`),
+`generated.json` (the passwords made on Nilan) and `iam-*.json`. Nothing
+renders them any more. Change the image tags only through `deploy.sh`, which
+takes the deploy lock itself. Every other edit, including
+`set-compose-env.sh --tunnel-token` (it takes no lock, because `deploy.sh`
+calls it while holding one), goes under the deploy lock so it cannot race a CI
+deploy that is rewriting `compose.env` or rolling back. Keep the files 0600 and
+recreate what reads the changed key:
+
+```bash
+# Nilan, as root
+flock /run/qontinui-prod-deploy.lock sh -c '
+  "${EDITOR:-vi}" /data/prod/secrets/coord.env &&
+  docker compose -f /opt/qontinui-prod/local/prod/docker-compose.yml \
+    --env-file /data/prod/secrets/compose.env up -d --no-deps coord'
+```
+
+coord's IAM key is in two places, `coord.env` and `compose.env`
+(`S3_ACCESS_KEY` / `S3_SECRET_KEY`, the object store's root key), so after
+`iam-keys.sh --rotate` change both and recreate `object-store` and `coord`
+together; web's key is in `web.env` only. The Redis and NATS passwords are
+copied too: `compose.env` (`REDIS_PASSWORD`, `NATS_PASSWORD`), the `REDIS_URL` /
+`NATS_URL` in `coord.env` and the `REDIS_URL` in `web.env`, and
+`generated.json`; change them all together. For the Postgres password see
+`set-pg-password.sh`.
+
+Setting the tunnel token under the lock:
+
+```bash
+flock /run/qontinui-prod-deploy.lock \
+  /opt/qontinui-prod/local/prod/scripts/set-compose-env.sh --tunnel-token < token.txt
+```
 
 ## Deploys from GitHub Actions (`deploy-runner/`)
 
@@ -98,13 +133,12 @@ only through its environment.
 
 ## Order
 
-**First, before running anything from `/opt/qontinui-prod`** (a rehearsal
-step, a window step, a restore): prove the installed copy is the commit that
+**First, before running anything from `/opt/qontinui-prod`**: prove the installed copy is the commit that
 was signed off, not whatever an earlier `install.sh` left there.
 
 ```bash
 # Nilan, from the clone (git fetch first: an unknown sha is exit 2, never a pass)
-sudo local/prod/install.sh --check --expect-commit <rehearsal sha>   # must exit 0
+sudo local/prod/install.sh --check --expect-commit <signed-off sha>   # must exit 0
 ```
 
 `install.sh` records the commit it copied in `/opt/qontinui-prod/INSTALLED_FROM`
@@ -117,7 +151,8 @@ check that was missing in the 2026-12-17 window, when an installed
 `restore.sh` from before the ledger prestage restored `coord.git_write_ledger`
 empty and still said `DONE ok`.
 
-One-time setup (Phase 1, mostly done on 2026-12-15; see the runbook):
+How Nilan was set up (2026-12-15 to the 2026-12-17 cutover; the runbook has
+every step). This is a record, **not a recipe to run while Nilan serves**:
 
 ```bash
 # Nilan, from a clone of this repo (a Linux clone: a Windows checkout has CRLF)
@@ -127,61 +162,22 @@ sudo local/prod/install.sh          # units, drop-ins, network, directories; sta
 # spaceship
 terraform -chdir=aws/staging apply -target=module.nilan_service_users
 local/prod/scripts/iam-keys.sh
-local/prod/scripts/pull-images.sh
-local/prod/scripts/env-from-ecs.sh
-# Nilan: the stateful pieces only, to prove them; coord and web stay stopped
-cd /opt/qontinui-prod/local/prod
-sudo docker compose --env-file /data/prod/secrets/compose.env up -d redis nats object-store object-store-init
-sudo /opt/qontinui-prod/local/prod/install.sh --check
+# then (scripts since deleted): env files rendered from ECS, images pulled from
+# ECR, database / JetStream / buckets copied from AWS and restored; then, in the
+# window, `touch /data/prod/SERVING` and `install.sh --enable`.
 ```
 
-**coord and web stay stopped until the cutover.** Their env files carry
-production's live credentials (GitHub App, pager, mail). A coord started
-against an empty database or a rehearsal copy would run its workers beside the
-one in AWS and act on GitHub and the pager a second time, from the wrong state.
-`restore.sh` refuses to run while either container runs.
-
-Rehearsal (Phase 2), with production still serving. RUN is a UTC timestamp,
-and later steps take the one `dump.sh rds` printed:
-
-```bash
-local/prod/scripts/dump.sh rds 20261216T090000Z
-local/prod/scripts/dump.sh jetstream 20261216T090000Z --live
-local/prod/scripts/dump.sh fetch 20261216T090000Z
-ssh nilan sudo systemd-run --unit prodmove-restore-20261216T090000Z --slice prod.slice \
-  /opt/qontinui-prod/local/prod/scripts/restore.sh 20261216T090000Z --replace
-local/prod/scripts/sync-buckets.sh D:/prodmove-buckets
-```
-
-**`coord.git_write_ledger` is copied ahead.** The rehearsal dump took 5 h 40 m
-because one pg_dump worker copied this table (57 GB, ~12.3 M rows, almost all
-of it `applied_result` entries for refs that did not move). Days before the
-window, with production serving:
-
-```bash
-local/prod/scripts/dump.sh prestage-ledger 20261218T090000Z   # read-only; then fetched to Nilan
-```
-
-It copies every row up to a watermark W (the newest id created over an hour
-earlier) with `applied_result` compacted by `LEDGER_COMPACT_SQL_EXPR` in
-`scripts/aws_helpers.py` (the same `{refs, unchanged_count}` shape
-qontinui-coord#5253 writes; a change to it means prestaging again), and records W, its start time and the row count in
-`transfer/<run>/ledger-prestage/`. In the window, `dump.sh rds RUN
---ledger-prestaged <prestage run>` (or `latest`) leaves the table's data out of
-pg_dump (DDL, indexes and the sequence value stay) and adds `ledger-delta/`: the
-rows with id > W, still pending, or applied after the prestage, plus every id the
-table holds. `restore.sh` then loads the prestage and the delta between
-pg_restore's data and post-data sections, drops prestaged rows production no
-longer holds, and checks the table against those ids. Keep the prestage run on
-Nilan (and in S3) until the restore is verified.
-
-The cutover (Phase 5) is the same sequence inside the announced window, with
-coord and web scaled to 0 in ECS and NATS stopped first, and `dump.sh rds`
-given `--ledger-prestaged`. `restore.sh` runs
-with `--strict-counts`; then `sudo touch /data/prod/SERVING` (from here on
-`restore.sh --replace` refuses: `qontinui_db` is production) and
-`sudo install.sh --enable`. Cloudflare DNS switches to the tunnel last. The
-runbook's checklist gives every step and its go/no-go reading.
+**Never start coord or web on a second host while Nilan serves.** Their env
+files carry production's live credentials (GitHub App, pager, mail): a second
+coord would run its workers beside Nilan's and act on GitHub and the pager a
+second time, from the wrong state. That covers more than `touch
+/data/prod/SERVING` and `install.sh --enable`: `deploy.sh` starts the service
+it rolls without checking SERVING, and a second host's deploy runners
+(`deploy-runner/`) join the same `qontinui-prod-deploy` pool as Nilan's, so
+installing them there lets an ordinary deploy start coord on it. Moving
+production to another host is a cutover of its own (stop and uninstall Nilan's
+runners and services first, then copy the database, JetStream store and object
+store); no script here does it, so plan it.
 
 **coord's git areas move onto the one `/data/prod/coord` bind** (plan
 `2026-12-18-coord-merge-scratch-and-coord-git-move-onto-the-luks-volume`).
@@ -218,7 +214,7 @@ that lands mid-copy can leave a bare half-written.
 - **`ENVIRONMENT=staging` and the `staging` names stay.** They are production's
   names (`qontinui-staging` IS production), and coord and web key behaviour on
   them. Renaming them is a separate change.
-- **coord's AWS-observer workers are switched off** in `env/coord.overrides.env`.
+- **coord's AWS-observer workers are switched off** in `coord.env`.
   They watch ECS, RDS and the ALB, which no longer serve anything. The Cognito
   and auth observers stay on.
 - **web's `REDIS_URL` points at Nilan's local Redis, db 1** (coord uses db 0
