@@ -247,10 +247,11 @@ class PgBackRestReposTest(unittest.TestCase):
         for unit in ("watchdog", "seqsync", "partitions", "backup-full-repo1", "backup-diff-repo2"):
             with self.subTest(unit=unit):
                 lines = self.read(f"etc/systemd/system/qontinui-pg-{unit}.service").splitlines()
-                keys = {x.split("=", 1)[0].strip(): x.split("=", 1)[1].strip() for x in lines if "=" in x}
-                self.assertFalse({"Requires", "BindsTo", "Wants", "Requisite", "PartOf", "Upholds"} & set(keys),
-                                 lines)
-                self.assertEqual(keys.get("After"), cluster, lines)
+                pairs = [(x.split("=", 1)[0].strip(), x.split("=", 1)[1].split()) for x in lines
+                         if "=" in x and not x.lstrip().startswith("#")]
+                self.assertFalse({"Requires", "BindsTo", "Wants", "Requisite", "PartOf", "Upholds"}
+                                 & {k for k, _ in pairs}, lines)
+                self.assertIn(cluster, [v for k, vs in pairs if k == "After" for v in vs], lines)
         passes = []
         for n in (1, 2):
             path = self.conf_d(f"qontinui-repo{n}-cipher.conf")

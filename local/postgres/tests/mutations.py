@@ -405,6 +405,24 @@ MUTATIONS = {
         "            held = ({k: t for k, t in held.items() if _finite(t)}\n",
         ["test_watchdog_primary.PrimaryWatchdogTest"],
     ),
+    "timer-unit-requires-the-cluster": (
+        "templates/systemd/qontinui-pg-seqsync.service",
+        "After=postgresql@{version}-{cluster}.service\n",
+        "Requires=postgresql@{version}-{cluster}.service\nAfter=postgresql@{version}-{cluster}.service\n",
+        ["test_installer.PgBackRestReposTest"],
+    ),
+    "watchdog-recovery-reads-ok": (
+        "lib/qpg/watchdog.py",
+        "        if in_recovery == \"t\":\n",
+        "        if in_recovery == \"never\":\n",
+        ["test_watchdog_primary.PrimaryWatchdogTest"],
+    ),
+    "watchdog-postgres-down-dedupes-on-error-text": (
+        "lib/qpg/watchdog.py",
+        "            return Check(c.name, c.status, c.message, dedupe=\"the cluster does not answer\")\n",
+        "            return c\n",
+        ["test_watchdog_primary.PrimaryWatchdogTest"],
+    ),
     "watchdog-primary-never-asks-postgres": (
         "lib/qpg/watchdog.py",
         "            checks.append(self._guard(\"postgres\", self.check_postgres))\n",
