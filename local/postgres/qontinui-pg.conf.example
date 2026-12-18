@@ -93,6 +93,9 @@ follower_lag_alert_seconds = 1800
 free_space_floor_gb = 30
 renotify_minutes = 60
 state_file = /var/lib/qontinui-pg/watchdog-state.json
+# Where the notice dedupe is kept while the state file cannot be saved (the
+# watchdog unit's RuntimeDirectory, on tmpfs).
+sent_fallback_file = /run/qontinui-pg-watchdog/sent.json
 # A command printing RDS AllocatedStorage; absent, notices state it as UNKNOWN.
 allocated_storage_cmd =
 # A6: the reverse subscription on RDS during D8's window.
