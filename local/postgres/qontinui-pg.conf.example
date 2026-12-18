@@ -22,7 +22,13 @@ app_role = qontinui_user
 follower_role = qontinui_follower
 # Physical replication users admitted over hostssl (Phase 5's rack standby). Empty: none.
 replication_users =
-# The host's tailnet certificate (`tailscale cert`).
+# The host's tailnet certificate (`tailscale cert`), or a self-signed one.
+# Use an ECDSA (P-256) or RSA key, NEVER ED25519: libpq clients (psql, pg_dump,
+# psycopg2) cannot hash an ED25519 certificate for SCRAM channel binding and
+# fail every connection with "could not find digest for NID UNDEF".
+# Self-signed, e.g.: openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1
+#   -sha256 -days 3650 -nodes -keyout server.key -out server.crt -subj /CN=<host>
+#   -addext subjectAltName=IP:<tailnet ip>,DNS:<host>
 ssl_cert_file = REPLACE_ME
 ssl_key_file = REPLACE_ME
 
