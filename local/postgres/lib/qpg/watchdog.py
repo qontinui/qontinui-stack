@@ -256,6 +256,10 @@ class Check:
     # How bad, among notices with the same dedupe: inside the renotify window
     # only a higher rank is noticed again, so a figure flapping across a step is not.
     rank: int = 0
+    # The separate problems a message joins, each without its moving figures: inside
+    # the window only a problem not yet noticed is news, so one problem flapping
+    # beside a lasting one is not. Empty: the dedupe text is compared whole.
+    clauses: tuple = ()
 
 
 def replica_identity_offenders(pub, publication: str) -> list[str]:
@@ -429,9 +433,13 @@ class Watchdog:
 
     def check_free_space(self) -> Check:
         path = self.cfg.require("cluster", "data_directory")
-        floor = float(self.cfg.get("watchdog", "free_space_floor_gb", fallback="30") or 30)
-        if not math.isfinite(floor) or floor < 0:
-            raise ConfigError(f"[watchdog] free_space_floor_gb = {floor}: a finite number of GB, 0 or more")
+        raw = (self.cfg.get("watchdog", "free_space_floor_gb", fallback="30") or "").strip() or "30"
+        try:
+            floor = float(raw)
+        except ValueError:
+            floor = math.nan
+        if not math.isfinite(floor) or floor < 0:  # 0 is no floor: never an ALERT
+            raise ConfigError(f"[watchdog] free_space_floor_gb = {raw}: a finite number of GB, 0 or more")
         free = shutil.disk_usage(path).free / 1e9
         text = f"{path}: {free:.1f} GB free (floor {floor:.0f} GB)"
         # Ranked by halving band below the floor (below 1/2 of it is 1, below 1/4 is 2, ...),
@@ -679,15 +687,20 @@ class Watchdog:
                             + (" though a full backup is running" if full_grace and not unread else ""))
         if unknowns:
             note = "; ".join(unknowns)
+        # Each problem is compared without its WAL names and times: a lag that persists
+        # while the repository makes progress, or one flapping beside a failed unit, is
+        # one notice per window; a problem not yet noticed is news.
+        clauses = tuple(_stable(p) for p in problems)
+        if unknowns:
+            note = "; ".join(unknowns)
             if problems:
                 text = f"repo{index}: " + "; ".join(problems) + f"; {note}"
-                return Check(f"archiver.repo{index}", "ALERT", text, dedupe=_stable(text))
+                return Check(f"archiver.repo{index}", "ALERT", text, dedupe=f"repo{index}",
+                             clauses=(*clauses, _stable(note)))
             return Check(f"archiver.repo{index}", "UNKNOWN", f"repo{index}: {note}")
         if problems:
-            text = f"repo{index}: " + "; ".join(problems)
-            # A lag that persists while the repository makes progress moves only its WAL
-            # names and times: one notice per window, not one per `info` read.
-            return Check(f"archiver.repo{index}", "ALERT", text, dedupe=_stable(text))
+            return Check(f"archiver.repo{index}", "ALERT", f"repo{index}: " + "; ".join(problems),
+                         dedupe=f"repo{index}", clauses=clauses)
         return Check(f"archiver.repo{index}", "OK",
                      f"repo{index}: newest WAL {newest}, last backup {_iso(last)}, last full {_iso(full)}"
                      + (f"; a {' and '.join(running)} backup is running" if running else ""))
@@ -1194,8 +1207,13 @@ class Watchdog:
             at = prior.get("at") if isinstance(prior, dict) else None
             same = c.dedupe or c.message
             rank = prior.get("rank", 0) if isinstance(prior, dict) else 0
-            if (_finite(at) and prior.get("dedupe", prior.get("message")) == same
-                    and 0 <= now - at < renotify and (not isinstance(rank, int) or c.rank <= rank)):
+            if type(rank) is not int or not 0 <= rank <= 64:
+                rank = -1  # malformed: any rank is news, never silence
+            held = prior.get("clauses") if isinstance(prior, dict) else None
+            held = set(held) if isinstance(held, list) and all(isinstance(x, str) for x in held) else None
+            current = (_finite(at) and prior.get("dedupe", prior.get("message")) == same
+                       and 0 <= now - at < renotify)
+            if current and c.rank <= rank and (not c.clauses or (held is not None and set(c.clauses) <= held)):
                 fresh[key] = prior
                 continue
             try:
@@ -1209,7 +1227,10 @@ class Watchdog:
             if self.notifier.enabled and not posted:  # a relay refusal is returned, not raised
                 unsent.append(f"{c.name} (not posted; see the notice-post-failed log)")
                 continue
-            fresh[key] = {"message": c.message, "dedupe": same, "rank": c.rank, "at": now}
+            entry = {"message": c.message, "dedupe": same, "rank": c.rank, "at": now}
+            if c.clauses:  # what this window has noticed: the earlier problems stay known
+                entry["clauses"] = sorted(set(c.clauses) | (held if current and held else set()))
+            fresh[key] = entry
         if unsent:
             notify = Check("watchdog.notify", "UNKNOWN", "these notices could not be sent and are retried next "
                            "run: " + "; ".join(unsent))

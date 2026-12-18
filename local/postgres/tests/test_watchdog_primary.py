@@ -1707,6 +1707,68 @@ class PrimaryWatchdogTest(unittest.TestCase):
         self.assertEqual(sum(lag), 1, lag)
         self.assertEqual(sum(absent), 1, absent)
 
+    def test_50g8q6_a_problem_flapping_beside_a_lasting_one_is_not_renoticed(self):
+        self.write_config({("watchdog", "repo_check_minutes"): "1"})
+        self.host.results["qontinui-pg-backup-diff-repo1.service"] = "exit-code"  # lasts until a good run
+        self.run_checks()
+        sent = []
+        for minute in range(1, 50):
+            self.now += 60
+            self.cluster.last_completed = f"000000010000000A000000{0x20 + minute:02X}"
+            caught_up = minute % 15 >= 12  # behind for 12 minutes, caught up for 3
+            newest = 0x20 + minute if caught_up else 0x10
+            self.host.info[1] = info_json(max_wal=f"000000010000000A000000{newest:02X}")
+            w = self.watchdog()
+            w.run()
+            sent.append(sum(1 for n in w.notifier.sent if n["artifact_refs"]["check"] == "archiver.repo1"))
+        self.assertEqual(sum(sent[:11]), 0, sent)  # already noticed (the failed unit) in the first run
+        self.assertEqual(sent.count(1), 1, sent)  # the lag, once: its flapping is not news
+        # A problem not yet noticed in this window is news.
+        self.host.results["qontinui-pg-backup-full-repo1.service"] = "exit-code"
+        self.host.results["qontinui-pg-backup-diff-repo1.service"] = "success"
+        self.now += 60
+        w = self.watchdog()
+        w.run()
+        self.assertIn("archiver.repo1", json.dumps([n["artifact_refs"] for n in w.notifier.sent]))
+        # The first problem returning alone is not news either: the window remembers both.
+        self.host.results["qontinui-pg-backup-full-repo1.service"] = "success"
+        self.host.results["qontinui-pg-backup-diff-repo1.service"] = "exit-code"
+        self.now += 60
+        w = self.watchdog()
+        w.run()
+        self.assertNotIn("archiver.repo1", json.dumps([n["artifact_refs"] for n in w.notifier.sent]))
+
+    def test_50g8q7_a_malformed_stored_rank_never_silences_an_escalation(self):
+        self.write_config({("watchdog", "free_space_floor_gb"): "30"})
+        from qpg import watchdog as wd_module
+        self.addCleanup(setattr, wd_module.shutil, "disk_usage", wd_module.shutil.disk_usage)
+        for bad in (0.5, 10**30, "x", None, -3):
+            with self.subTest(rank=bad):
+                self.tearDown()
+                self.setUp()
+                self.write_config({("watchdog", "free_space_floor_gb"): "30"})
+                wd_module.shutil.disk_usage = lambda path: shutil._ntuple_diskusage(10**12, 0, int(14.9e9))
+                self.run_checks()
+                self.edit_state(lambda state, b=bad: state["sent"]["free_space:ALERT"].update(rank=b))
+                self.now += 60
+                wd_module.shutil.disk_usage = lambda path: shutil._ntuple_diskusage(10**12, 0, 0)
+                w = self.watchdog()
+                w.run()
+                self.assertEqual(sum(1 for n in w.notifier.sent if n["artifact_refs"]["check"] == "free_space"), 1)
+
+    def test_50g8q8_a_floor_of_zero_is_no_floor_and_a_bad_one_names_its_key(self):
+        from qpg import watchdog as wd_module
+        self.addCleanup(setattr, wd_module.shutil, "disk_usage", wd_module.shutil.disk_usage)
+        wd_module.shutil.disk_usage = lambda path: shutil._ntuple_diskusage(10**12, 0, 0)
+        self.write_config({("watchdog", "free_space_floor_gb"): "0"})
+        self.assertEqual(self.run_checks()["free_space"].status, "OK")
+        self.write_config({("watchdog", "free_space_floor_gb"): ""})
+        self.assertEqual(self.run_checks()["free_space"].status, "ALERT")  # empty: the 30 GB default
+        self.write_config({("watchdog", "free_space_floor_gb"): "thirty"})
+        c = self.run_checks()["free_space"]
+        self.assertEqual(c.status, "UNKNOWN")
+        self.assertIn("free_space_floor_gb = thirty", c.message)
+
     def test_50g8q5_a_broken_stderr_with_an_unsaveable_state_keeps_every_check(self):
         from qpg import notify as notify_module
         from qpg import watchdog as wd_module
