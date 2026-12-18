@@ -282,8 +282,8 @@ class PrimaryWatchdogTest(unittest.TestCase):
         self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "ALERT")
 
     def test_32h_an_empty_log_rotated_is_not_confused_with_its_sibling(self):
-        async_log = os.path.join(self.logs, "qontinui-archive-push.log")
-        with open(async_log, "w", encoding="utf-8") as fh:
+        sync_log = os.path.join(self.logs, "qontinui-archive-push.log")
+        with open(sync_log, "w", encoding="utf-8") as fh:
             fh.write("2027-01-15 06:00:00.000 P00   INFO: archive-push command begin\n")
         with open(self.push_log, "w", encoding="utf-8") as fh:
             fh.write("")  # empty at the last run
@@ -295,6 +295,60 @@ class PrimaryWatchdogTest(unittest.TestCase):
         with open(self.push_log, "w", encoding="utf-8") as fh:
             fh.write("")
         self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "ALERT")
+
+    def rotate(self, keep_old: bool = True):
+        """logrotate's rename: the live log becomes .1 and a new one is created."""
+        os.replace(self.push_log, self.push_log + ".1")
+        with open(self.push_log, "w", encoding="utf-8") as fh:
+            fh.write("2027-01-15 07:00:00.000 P00   INFO: archive-push:async command begin\n")
+        if not keep_old:
+            os.remove(self.push_log + ".1")  # after the new log exists: its inode is not reused
+
+    def newer_backups(self):
+        for repo in (1, 2):
+            self.host.info[repo] = info_json(backups=[("full", NOW - 2 * 86400), ("diff", self.now + 700)])  # began after now
+        self.now += 4 * 60  # past repo_check_minutes, so `info` is read again
+
+    def test_32i_a_vanished_copy_clears_after_a_newer_backup_and_stays_cleared(self):
+        self.run_checks()
+        self.rotate(keep_old=False)
+        self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "UNKNOWN")
+        self.newer_backups()
+        for _ in range(3):
+            c = self.run_checks()["archiver.dropped_wal"]
+            self.assertEqual(c.status, "OK", c.message)
+            self.now += 60
+
+    def test_32j_compressing_an_already_read_rotated_copy_loses_nothing(self):
+        self.run_checks()
+        self.rotate()
+        self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "OK")
+        os.replace(self.push_log + ".1", self.push_log + ".2.gz")  # delaycompress, one rotation later
+        c = self.run_checks()["archiver.dropped_wal"]
+        self.assertEqual(c.status, "OK", c.message)
+
+    def test_32k_an_empty_log_written_rotated_and_removed_is_unknown(self):
+        with open(self.push_log, "w", encoding="utf-8") as fh:
+            fh.write("")
+        self.run_checks()
+        with open(self.push_log, "a", encoding="utf-8") as fh:
+            fh.write("2027-01-15 07:59:00.000 P00   WARN: dropped WAL file '000000010000000A000000F0' because "
+                     "archive queue exceeded 20GB\n")
+        self.rotate(keep_old=False)
+        c = self.run_checks()["archiver.dropped_wal"]
+        self.assertEqual(c.status, "UNKNOWN", c.message)
+
+    def test_32l_a_copy_removed_between_listing_and_reading_is_skipped(self):
+        import qpg.watchdog as wd
+        real_glob, real_isfile = wd.glob.glob, wd.os.path.isfile
+        ghost = self.push_log + ".1"  # listed, then compressed before it is opened
+        wd.glob.glob = lambda pattern: real_glob(pattern) + ([ghost] if pattern.endswith("*") else [])
+        wd.os.path.isfile = lambda p: p == ghost or real_isfile(p)
+        try:
+            c = self.run_checks()["archiver.dropped_wal"]
+        finally:
+            wd.glob.glob, wd.os.path.isfile = real_glob, real_isfile
+        self.assertEqual(c.status, "OK", c.message)
 
     def test_32e_a_rotated_copy_that_is_gone_is_unknown(self):
         self.run_checks()
@@ -414,6 +468,11 @@ class PrimaryWatchdogTest(unittest.TestCase):
         checks = self.run_checks()
         self.assertEqual(checks["archiver.repo1"].status, "OK", checks["archiver.repo1"].message)
         self.assertEqual(checks["archiver.repo2"].status, "OK", checks["archiver.repo2"].message)
+        state["dropped_wal"] = {"seen": {"at": float("inf"), "line": "x"}}
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(state, fh)  # Infinity: json.load parses it back
+        self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "UNKNOWN")
+        state.pop("dropped_wal")
         for bad in ({"offset": "end"}, {"offset": -5, "ino": 1, "head_len": 0, "head": ""}):
             state["pgbackrest_log_marks"] = {"1": bad}
             with open(path, "w", encoding="utf-8") as fh:
@@ -446,6 +505,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
 
     def test_37_a_state_file_that_cannot_be_saved_keeps_every_other_check(self):
         self.cluster.archiver = ["7", "2027-01-15 08:00:00+00", "2027-01-15 07:00:00+00", "true"]
+        self.host.info[1] = info_json(max_wal="000000010000000A000000F0")  # behind
         w = self.watchdog()
 
         def full(state):
@@ -454,7 +514,9 @@ class PrimaryWatchdogTest(unittest.TestCase):
         checks = {c.name: c for c in w.run()}
         self.assertEqual(checks["archiver"].status, "ALERT")
         self.assertEqual(checks["archiver.state"].status, "UNKNOWN")
-        self.assertIn("archiver.repo1", checks)
+        # Its lag clock is not kept either: UNKNOWN, never a quiet OK.
+        self.assertEqual(checks["archiver.repo1"].status, "UNKNOWN", checks["archiver.repo1"].message)
+        self.assertEqual(checks["archiver.repo2"].status, "OK")
 
     def test_38_a_corrupt_state_read_first_by_another_check_still_records_the_loss(self):
         # On the subscriber role check_apply_lag reads the state before check_archiver.
@@ -476,6 +538,68 @@ class PrimaryWatchdogTest(unittest.TestCase):
         c = self.run_checks()["archiver.dropped_wal"]
         self.assertEqual(c.status, "ALERT", c.message)
         self.assertIn(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(seen_at)), c.message)
+
+    def test_39b_each_drop_clears_on_its_own_time(self):
+        seen_at = NOW - HOUR  # after both repositories' last backup began (NOW - 2 h)
+        self.drop(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(seen_at)))
+        self.run_checks()
+        with open(os.path.join(self.tmp, "state.json"), "w", encoding="utf-8") as fh:
+            fh.write("{not json")  # a possible drop at NOW
+        c = self.run_checks()["archiver.dropped_wal"]
+        self.assertEqual(c.status, "ALERT", c.message)
+        self.assertIn("a possible drop", c.message)
+        # A backup begun between the seen drop and the possible one.
+        for repo in (1, 2):
+            self.host.info[repo] = info_json(backups=[("full", NOW - 2 * 86400), ("diff", NOW - 1800)])
+        self.now += 4 * 60
+        c = self.run_checks()["archiver.dropped_wal"]
+        self.assertEqual(c.status, "UNKNOWN", c.message)
+        self.assertNotIn("point-in-time recovery", c.message)
+        # A later seen drop older than the possible one does not shorten its wait.
+        self.drop(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(NOW - 1500)))
+        self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "ALERT")
+        for repo in (1, 2):
+            self.host.info[repo] = info_json(backups=[("full", NOW - 2 * 86400), ("diff", NOW - 300)])
+        self.now += 4 * 60
+        self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "UNKNOWN")
+
+    def test_34b_a_corrupt_state_that_cannot_be_replaced_is_found_again(self):
+        path = os.path.join(self.tmp, "state.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("{not json")
+
+        def full(state):
+            raise OSError(28, "No space left on device")
+        for _ in range(3):
+            w = self.watchdog()
+            w._save_state = full
+            c = {c.name: c for c in w.run()}["archiver.dropped_wal"]
+            self.assertEqual(c.status, "UNKNOWN", c.message)
+            self.now += 60
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads a 000 file")
+    def test_36b_a_repository_behind_without_a_state_file_is_unknown_not_ok(self):
+        self.run_checks()
+        path = os.path.join(self.tmp, "state.json")
+        os.chmod(path, 0)
+        self.host.info[1] = info_json(max_wal="000000010000000A000000F0")
+        try:
+            for _ in range(15):
+                c = self.run_checks()["archiver.repo1"]
+                self.assertEqual(c.status, "UNKNOWN", c.message)
+                self.assertIn("lag clock", c.message)
+                self.now += 60
+        finally:
+            os.chmod(path, 0o600)
+
+    def test_40f_a_lag_clock_started_before_a_backward_clock_step_still_alerts(self):
+        self.host.info[1] = info_json(max_wal="000000010000000A000000F0")
+        self.run_checks()
+        self.now -= HOUR
+        for _ in range(15):  # the limit (10 min) plus one `info` cache period (3 min), and margin
+            self.now += 60
+            c = self.run_checks()["archiver.repo1"]
+        self.assertEqual(c.status, "ALERT", c.message)
 
     def test_40e_a_clock_stepped_back_does_not_raise_a_false_lag_alert(self):
         self.run_checks()  # info read now
@@ -584,10 +708,10 @@ class ParsingTest(unittest.TestCase):
         with tempfile.NamedTemporaryFile("w", delete=False, suffix=".log") as fh:
             fh.write("2027-01-15 06:00:00.000 P00   WARN: dropped WAL file 'A' because archive queue exceeded 1GB\n")
         try:
-            found, mark = dropped_wal_lines(fh.name, None)
+            found, mark = dropped_wal_lines(fh.name, {})
             self.assertEqual(len(found), 1)
             self.assertIsNotNone(found[0][0])
-            self.assertEqual(dropped_wal_lines(fh.name, mark), ([], mark))
+            self.assertEqual(dropped_wal_lines(fh.name, {str(mark["ino"]): mark}), ([], mark))
         finally:
             os.unlink(fh.name)
 
