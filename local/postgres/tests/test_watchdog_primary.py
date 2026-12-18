@@ -219,7 +219,54 @@ class PrimaryWatchdogTest(unittest.TestCase):
     def test_31_a_drop_already_behind_a_newer_backup_does_not_alert(self):
         old = time.localtime(NOW - 30 * 86400)
         self.drop(time.strftime("%Y-%m-%d %H:%M:%S", old))
+        c = self.run_checks()["archiver.dropped_wal"]
+        self.assertEqual(c.status, "OK")
+        self.assertIn("1 dropped-WAL line(s) found, each before a backup every repository holds", c.message)
+
+    def at(self, epoch: float):
+        self.drop(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(epoch)))
+
+    def test_31c_a_drop_in_the_same_second_as_the_newest_backup_start_alerts(self):
+        self.at(NOW - 2 * HOUR - 600)  # both repositories' newest backup started this second
+        self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "ALERT")
+
+    def test_31d_a_drop_between_two_repositories_newest_starts_alerts(self):
+        self.host.info[1] = info_json(backups=[("full", NOW - 2 * 86400), ("diff", NOW - HOUR)])
+        self.at(NOW - 6000)  # after repo2's newest start (NOW-7800), before repo1's (NOW-4200)
+        c = self.run_checks()["archiver.dropped_wal"]
+        self.assertEqual(c.status, "ALERT", c.message)
+        self.assertIn("on repo2", c.message)
+
+    def test_31e_no_watermark_is_taken_while_a_repository_is_unreadable(self):
+        self.host.info[1] = info_json(backups=[("full", NOW - 2 * 86400), ("diff", NOW - HOUR)])
+        self.host.info_rc[2] = 1
+        self.at(NOW - 6000)  # covered on repo1; repo2 cannot say
+        self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "ALERT")
+
+    def test_31f_the_watermark_never_moves_back(self):
+        newer = info_json(backups=[("full", NOW - 2 * 86400), ("diff", NOW - HOUR)])
+        self.host.info = {1: newer, 2: newer}
+        self.at(NOW - 6000)
         self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "OK")
+        self.host.info = {1: info_json(), 2: info_json()}  # a repository now reports an older newest backup
+        self.now += 4 * 60
+        shutil.copy(self.push_log, self.push_log + ".1")  # copytruncate: the drop is read again
+        with open(self.push_log, "w", encoding="utf-8") as fh:
+            fh.write("")
+        c = self.run_checks()["archiver.dropped_wal"]
+        self.assertEqual(c.status, "OK", c.message)
+
+    def test_31g_a_watermark_ahead_of_the_clock_is_discarded(self):
+        self.run_checks()
+        path = os.path.join(self.tmp, "state.json")
+        with open(path, encoding="utf-8") as fh:
+            state = json.load(fh)
+        state["dropped_wal_cleared_through"] = self.now + 3600
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(state, fh)
+        self.at(NOW - HOUR)
+        self.now += 60
+        self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "ALERT")
 
     def test_31b_a_covered_drop_re_read_while_a_repository_is_unreadable_stays_covered(self):
         self.drop(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(NOW - 3 * HOUR)))  # before both backups
@@ -410,9 +457,56 @@ class PrimaryWatchdogTest(unittest.TestCase):
         self.drop(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(NOW - HOUR)))
         self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "ALERT")
         os.replace(self.push_log, self.push_log + ".1")  # rotated without `create`, nothing archived since
-        c = self.run_checks()["archiver.dropped_wal"]
+        self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "ALERT")
+        self.cluster.last_completed = "000000010000000A000000FF"  # pushed, yet no live log appears
+        for _ in range(4):
+            self.now += 60
+            c = self.run_checks()["archiver.dropped_wal"]
         self.assertEqual(c.status, "ALERT", c.message)
+        self.assertIn("pushes are not logged", c.message)
+
+    def test_33e_an_idle_rotation_without_create_is_ok_until_wal_is_pushed_unlogged(self):
+        self.run_checks()
+        os.replace(self.push_log, self.push_log + ".1")
+        for _ in range(3):  # idle: nothing completes, so nothing can be written or missed
+            self.now += 60
+            c = self.run_checks()["archiver.dropped_wal"]
+            self.assertEqual(c.status, "OK", c.message)
+            self.assertIn("absent since its rotation", c.message)
+        self.cluster.last_completed = "000000010000000A000000FF"
+        self.now += 60
+        self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "OK", "the push writes it in moments")
+        self.now += 3 * 60
+        c = self.run_checks()["archiver.dropped_wal"]
+        self.assertEqual(c.status, "UNKNOWN", c.message)
+        self.assertIn("pushes are not logged", c.message)
+        with open(self.push_log, "w", encoding="utf-8") as fh:
+            fh.write("2027-01-15 06:00:00.000 P00   INFO: archive-push:async command begin\n")
+        self.now += 60
+        self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "OK")
+        os.replace(self.push_log, self.push_log + ".2")  # a later idle rotation starts its own count
+        self.now += 5 * 60
+        c = self.run_checks()["archiver.dropped_wal"]
+        self.assertEqual(c.status, "OK", c.message)
+
+    def test_33f_a_rotated_away_log_with_no_live_log_is_unknown(self):
+        self.run_checks()
+        os.remove(self.push_log)  # gone, and no copy continues it
+        c = self.run_checks()["archiver.dropped_wal"]
+        self.assertEqual(c.status, "UNKNOWN", c.message)
         self.assertIn("could not be seen", c.message)
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads a 000 file")
+    def test_33g_a_possible_drop_names_what_could_not_be_read(self):
+        self.run_checks()
+        self.rotate(keep_old=False)  # a possible drop
+        os.chmod(self.push_log, 0)
+        try:
+            c = self.run_checks()["archiver.dropped_wal"]
+        finally:
+            os.chmod(self.push_log, 0o600)
+        self.assertEqual(c.status, "UNKNOWN", c.message)
+        self.assertIn("cannot read", c.message)
 
     @unittest.skipIf(os.geteuid() == 0, "root reads a 000 file")
     def test_33d_an_unreadable_log_copy_never_hides_a_pending_drop(self):
@@ -642,6 +736,31 @@ class PrimaryWatchdogTest(unittest.TestCase):
             self.now += 60
         aside = [n for n in os.listdir(self.tmp) if n.startswith("state.json.corrupt-")]
         self.assertEqual(len(aside), 1, aside)
+
+    def test_34c_a_corrupt_copy_cut_short_is_made_again(self):
+        path = os.path.join(self.tmp, "state.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("{not json")
+        import qpg.watchdog as wd
+        real = wd.shutil.copy2
+
+        def short(src, dst):
+            with open(dst, "w", encoding="utf-8") as fh:
+                fh.write("{no")
+            raise OSError(28, "No space left on device")
+        wd.shutil.copy2 = short
+        try:
+            self.run_checks()
+        finally:
+            wd.shutil.copy2 = real
+        with open(path, "w", encoding="utf-8") as fh:  # the replacement was not saved: still corrupt
+            fh.write("{not json")
+        self.now += 60
+        self.run_checks()
+        aside = [n for n in os.listdir(self.tmp) if n.startswith("state.json.corrupt-")]
+        self.assertEqual(len(aside), 1, aside)
+        with open(os.path.join(self.tmp, aside[0]), encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "{not json")
 
     @unittest.skipIf(os.geteuid() == 0, "root reads a 000 file")
     def test_36b_a_repository_behind_without_a_state_file_is_unknown_not_ok(self):

@@ -351,6 +351,21 @@ MUTATIONS = {
         "            if False:\n",
         ["test_watchdog_primary.PrimaryWatchdogTest"],
     ),
+    # Phase 3: the dropped-WAL watermark takes the NEWEST repository's backup,
+    # so a drop only one repository covers is thrown away unreported.
+    "watchdog-watermark-newest-repo": (
+        "lib/qpg/watchdog.py",
+        "                min(starts), state.get(",
+        "                max(starts), state.get(",
+        ["test_watchdog_primary.PrimaryWatchdogTest"],
+    ),
+    # Phase 3: the watermark is taken while a repository cannot be read.
+    "watchdog-watermark-without-every-repo": (
+        "lib/qpg/watchdog.py",
+        "        if summaries and len(starts) == len(summaries) and all(starts):\n",
+        "        if starts and all(starts):\n",
+        ["test_watchdog_primary.PrimaryWatchdogTest"],
+    ),
     # Phase 3: the primary still opens the subscriber-era publisher connection.
     "watchdog-primary-reads-publisher": (
         "lib/qpg/watchdog.py",
