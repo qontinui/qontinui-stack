@@ -221,6 +221,18 @@ class PrimaryWatchdogTest(unittest.TestCase):
         self.drop(time.strftime("%Y-%m-%d %H:%M:%S", old))
         self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "OK")
 
+    def test_31b_a_covered_drop_re_read_while_a_repository_is_unreadable_stays_covered(self):
+        self.drop(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(NOW - 3 * HOUR)))  # before both backups
+        self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "OK")
+        self.host.info_rc[1] = 1
+        self.now += 4 * 60
+        shutil.copy(self.push_log, self.push_log + ".1")  # copytruncate: the copy is a new inode, read whole
+        with open(self.push_log, "w", encoding="utf-8") as fh:
+            fh.write("")
+        checks = self.run_checks()
+        self.assertEqual(checks["archiver.repo1"].status, "UNKNOWN")
+        self.assertEqual(checks["archiver.dropped_wal"].status, "OK", checks["archiver.dropped_wal"].message)
+
     def test_32_a_rotated_log_is_read_from_its_start(self):
         # Long enough that the new file passes the old offset: only the inode tells.
         with open(self.push_log, "a", encoding="utf-8") as fh:
@@ -318,6 +330,8 @@ class PrimaryWatchdogTest(unittest.TestCase):
             c = self.run_checks()["archiver.dropped_wal"]
             self.assertEqual(c.status, "OK", c.message)
             self.now += 60
+        with open(os.path.join(self.tmp, "state.json"), encoding="utf-8") as fh:
+            self.assertNotIn("dropped_wal", json.load(fh), "a cleared drop was kept")
 
     def test_32j_compressing_an_already_read_rotated_copy_loses_nothing(self):
         self.run_checks()
@@ -390,6 +404,32 @@ class PrimaryWatchdogTest(unittest.TestCase):
         for repo in (1, 2):
             self.host.info[repo] = info_json(backups=[("full", NOW - 2 * 86400), ("diff", NOW + 900)])
         self.now += 4 * 60
+        self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "OK")
+
+    def test_33c_a_pending_drop_stays_an_alert_while_the_live_log_is_absent(self):
+        self.drop(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(NOW - HOUR)))
+        self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "ALERT")
+        os.replace(self.push_log, self.push_log + ".1")  # rotated without `create`, nothing archived since
+        c = self.run_checks()["archiver.dropped_wal"]
+        self.assertEqual(c.status, "ALERT", c.message)
+        self.assertIn("could not be seen", c.message)
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads a 000 file")
+    def test_33d_an_unreadable_log_copy_never_hides_a_pending_drop(self):
+        self.drop(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(NOW - HOUR)))
+        self.run_checks()
+        self.rotate()
+        os.chmod(self.push_log + ".1", 0)
+        try:
+            c = self.run_checks()["archiver.dropped_wal"]
+            self.assertEqual(c.status, "ALERT", c.message)
+            self.assertIn("cannot read", c.message)
+            self.newer_backups()
+            c = self.run_checks()["archiver.dropped_wal"]
+            self.assertEqual(c.status, "UNKNOWN", c.message)  # covered, but one copy is still unread
+            self.assertIn("cannot read", c.message)
+        finally:
+            os.chmod(self.push_log + ".1", 0o600)
         self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "OK")
 
     def test_33_no_archive_push_log_is_unknown(self):
@@ -468,11 +508,20 @@ class PrimaryWatchdogTest(unittest.TestCase):
         checks = self.run_checks()
         self.assertEqual(checks["archiver.repo1"].status, "OK", checks["archiver.repo1"].message)
         self.assertEqual(checks["archiver.repo2"].status, "OK", checks["archiver.repo2"].message)
-        state["dropped_wal"] = {"seen": {"at": float("inf"), "line": "x"}}
-        with open(path, "w", encoding="utf-8") as fh:
-            json.dump(state, fh)  # Infinity: json.load parses it back
-        self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "UNKNOWN")
+        for absurd in (float("inf"), 1e300, 1e15):  # Infinity: json.load parses it back
+            state["dropped_wal"] = {"seen": {"at": absurd, "line": "x"}}
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(state, fh)
+            self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "UNKNOWN", absurd)
         state.pop("dropped_wal")
+        self.host.info[1] = info_json(max_wal="000000010000000A000000F0")  # behind
+        for bad in ({"since": NOW}, {"segment": 5, "since": NOW}):
+            state["archive_waiting"] = {"1": bad}
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(state, fh)
+            self.assertEqual(self.run_checks()["archiver.repo1"].status, "OK", bad)
+        self.host.info[1] = info_json()
+        state.pop("archive_waiting")
         for bad in ({"offset": "end"}, {"offset": -5, "ino": 1, "head_len": 0, "head": ""}):
             state["pgbackrest_log_marks"] = {"1": bad}
             with open(path, "w", encoding="utf-8") as fh:
@@ -517,6 +566,21 @@ class PrimaryWatchdogTest(unittest.TestCase):
         # Its lag clock is not kept either: UNKNOWN, never a quiet OK.
         self.assertEqual(checks["archiver.repo1"].status, "UNKNOWN", checks["archiver.repo1"].message)
         self.assertEqual(checks["archiver.repo2"].status, "OK")
+
+    def test_37b_a_lag_clock_kept_on_disk_runs_on_while_saving_fails(self):
+        self.host.info[1] = info_json(max_wal="000000010000000A000000F0")  # behind
+        self.run_checks()  # the clock starts and is saved
+
+        def full(state):
+            raise OSError(28, "No space left on device")
+        statuses = []
+        for _ in range(12):
+            self.now += 60
+            w = self.watchdog()
+            w._save_state = full
+            statuses.append({c.name: c for c in w.run()}["archiver.repo1"].status)
+        self.assertNotIn("UNKNOWN", statuses)
+        self.assertEqual(statuses[-1], "ALERT")
 
     def test_38_a_corrupt_state_read_first_by_another_check_still_records_the_loss(self):
         # On the subscriber role check_apply_lag reads the state before check_archiver.
@@ -576,6 +640,8 @@ class PrimaryWatchdogTest(unittest.TestCase):
             c = {c.name: c for c in w.run()}["archiver.dropped_wal"]
             self.assertEqual(c.status, "UNKNOWN", c.message)
             self.now += 60
+        aside = [n for n in os.listdir(self.tmp) if n.startswith("state.json.corrupt-")]
+        self.assertEqual(len(aside), 1, aside)
 
     @unittest.skipIf(os.geteuid() == 0, "root reads a 000 file")
     def test_36b_a_repository_behind_without_a_state_file_is_unknown_not_ok(self):
@@ -703,6 +769,34 @@ class ParsingTest(unittest.TestCase):
         self.assertEqual(s["max_wal"], CURRENT_DONE)
         with self.assertRaises(ValueError):
             repo_summary("other", info_json())
+
+    def test_an_impossible_time_renders_instead_of_raising(self):
+        from qpg.watchdog import _iso
+        for absurd in (1e300, -1e300, float("nan")):
+            self.assertIn("invalid time", _iso(absurd))
+
+    def test_dropped_wal_lines_keys_the_mark_by_the_file_it_opened(self):
+        import qpg.watchdog as wd
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "x.log")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("2027-01-15 06:00:00.000 P00   WARN: dropped WAL file 'A' because archive queue exceeded 1GB\n")
+            _, mark = dropped_wal_lines(path, {})
+            real_open = open
+
+            def swap_after_open(p, *a, **k):  # logrotate renames a new file in right after the open
+                fh = real_open(p, *a, **k)
+                with real_open(p + ".new", "w", encoding="utf-8") as new:
+                    new.write("")
+                os.replace(p + ".new", p)
+                return fh
+            wd.open = swap_after_open
+            try:
+                found, again = dropped_wal_lines(path, {str(mark["ino"]): mark})
+            finally:
+                del wd.open
+            self.assertEqual(found, [], "an already-read line was read again")
+            self.assertEqual(again["ino"], mark["ino"])
 
     def test_dropped_wal_lines_reads_from_the_offset(self):
         with tempfile.NamedTemporaryFile("w", delete=False, suffix=".log") as fh:
