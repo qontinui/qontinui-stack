@@ -405,6 +405,12 @@ MUTATIONS = {
         "            held = ({k: t for k, t in held.items() if _finite(t)}\n",
         ["test_watchdog_primary.PrimaryWatchdogTest"],
     ),
+    "watchdog-unseen-note-keeps-error-digits": (
+        "lib/qpg/watchdog.py",
+        "                stable = stable.replace(u, _shape(_stable(u)))\n",
+        "                stable = stable.replace(u, _stable(u))\n",
+        ["test_watchdog_primary.PrimaryWatchdogTest"],
+    ),
     "watchdog-read-failure-keeps-error-text": (
         "lib/qpg/watchdog.py",
         "    return Check(name, \"UNKNOWN\", text[:600], dedupe=_shape(text))\n",

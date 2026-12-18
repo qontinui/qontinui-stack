@@ -111,7 +111,7 @@ _ISO_TIME = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
 def _shape(text: str) -> str:
     """An error's text with its numbers and addresses masked: what a repeat notice
     of a read failure is compared on (psql's "Failed on request of size N")."""
-    return re.sub(r"0x[0-9a-fA-F]+|\d+", "#", text)[:300]
+    return re.sub(r"0x[0-9a-fA-F]+|\d+", "#", text)[:600]
 
 
 def _unreadable(name: str, exc: BaseException, what: str = "could not read") -> Check:
@@ -831,8 +831,9 @@ class Watchdog:
             # The missing-live-log note names the newest completed segment, which moves
             # with every segment: compared without it. A drop's own time and line stay.
             stable = text
+            # The note may carry a read error, whose numbers vary run to run: masked too.
             for u in unseen:
-                stable = stable.replace(u, _stable(u))
+                stable = stable.replace(u, _shape(_stable(u)))
             return Check("archiver.dropped_wal", status, text, dedupe=stable if stable != text else "")
         if seen_on:
             return check("ALERT", f"pgBackRest dropped WAL at {_iso(seen['at'])} ({seen['line']}): point-in-time "
@@ -1153,7 +1154,7 @@ class Watchdog:
         now = self.clock()
         renotify = self._renotify()
         # Deduped on the error's shape: numbers and addresses in its text vary run to run.
-        key = _shape(full)
+        key = _shape(full)[:300]
         dry = getattr(self.notifier, "forced_dry_run", False)
         try:
             with open(sidecar, encoding="utf-8") as fh:
