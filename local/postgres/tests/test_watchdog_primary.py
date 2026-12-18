@@ -278,6 +278,60 @@ class PrimaryWatchdogTest(unittest.TestCase):
         c = self.run_checks()["archiver.dropped_wal"]
         self.assertEqual(c.status, "OK", c.message)
 
+    def test_31j_a_fast_clock_corrected_after_the_backup_was_seen_hides_no_drop(self):
+        self.now = NOW + 2 * HOUR  # the clock runs 2 h fast through the backup and its sighting
+        fast = info_json(backups=[("full", NOW - 2 * 86400), ("diff", self.now - 60)])
+        self.host.info = {1: fast, 2: fast}
+        self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "OK")
+        self.now = NOW + 360  # NTP steps it back; the backup really began at about NOW - 660
+        self.at(NOW + 300)  # a drop after the backup really began
+        c = self.run_checks()["archiver.dropped_wal"]
+        self.assertEqual(c.status, "ALERT", c.message)
+        with open(os.path.join(self.tmp, "state.json"), encoding="utf-8") as fh:
+            state = json.load(fh)
+        self.assertLessEqual(state.get("dropped_wal_cleared_through", 0), self.now)
+
+    def test_31k_a_failed_listing_keeps_the_sightings(self):
+        ahead = info_json(backups=[("full", NOW - 2 * 86400), ("diff", NOW - 2 * HOUR), ("diff", NOW + HOUR)])
+        self.host.info = {1: ahead, 2: ahead}
+        self.at(NOW - 60)
+        self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "ALERT")
+        self.host.info = {i: info_json(backups=[], code=99) for i in (1, 2)}  # a stanza error lists none
+        self.now += 4 * 60
+        self.run_checks()
+        self.host.info = {1: ahead, 2: ahead}
+        self.now += 2 * HOUR  # past the ahead stamp: that backup must stay excluded
+        c = self.run_checks()["archiver.dropped_wal"]
+        self.assertEqual(c.status, "ALERT", c.message)
+
+    def test_31l_a_sighting_from_a_cached_listing_is_dated_by_its_read(self):
+        ahead = info_json(backups=[("full", NOW - 2 * 86400), ("diff", NOW + 660)])  # starts NOW + 60
+        self.host.info = {1: ahead, 2: ahead}
+        self.at(NOW + 30)
+        self.run_checks()
+        path = os.path.join(self.tmp, "state.json")
+        with open(path, encoding="utf-8") as fh:
+            state = json.load(fh)
+        state.pop("backup_seen")  # forgotten; the listing read at NOW is still cached
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(state, fh)
+        self.now += 120
+        c = self.run_checks()["archiver.dropped_wal"]
+        self.assertEqual(c.status, "ALERT", c.message)  # read at NOW, the NOW + 60 start was ahead
+
+    def test_31m_sightings_of_a_repository_no_longer_configured_are_dropped(self):
+        self.run_checks()
+        path = os.path.join(self.tmp, "state.json")
+        with open(path, encoding="utf-8") as fh:
+            state = json.load(fh)
+        state["backup_seen"]["3"] = {"100": NOW}
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(state, fh)
+        self.now += 60
+        self.run_checks()
+        with open(path, encoding="utf-8") as fh:
+            self.assertEqual(sorted(json.load(fh)["backup_seen"]), ["1", "2"])
+
     def test_31g_a_watermark_ahead_of_the_clock_is_discarded(self):
         self.run_checks()
         path = os.path.join(self.tmp, "state.json")
@@ -574,14 +628,17 @@ class PrimaryWatchdogTest(unittest.TestCase):
         path = os.path.join(self.tmp, "state.json")
         with open(path, encoding="utf-8") as fh:
             state = json.load(fh)
-        state["live_log_absent"] = {"wal": "000000010000000A000000FE", "moved_at": self.now + 10 * 60}
-        with open(path, "w", encoding="utf-8") as fh:
-            json.dump(state, fh)
-        statuses = []
-        for _ in range(4):  # no further segment completes
-            self.now += 60
-            statuses.append(self.run_checks()["archiver.dropped_wal"].status)
-        self.assertEqual(statuses[-1], "UNKNOWN", statuses)
+        for ahead in (10 * 60, 2 * 86400):
+            state["live_log_absent"] = {"wal": "000000010000000A000000FE", "moved_at": self.now + ahead}
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(state, fh)
+            statuses = []
+            for _ in range(4):  # no further segment completes
+                self.now += 60
+                statuses.append(self.run_checks()["archiver.dropped_wal"].status)
+            self.assertEqual(statuses[-1], "UNKNOWN", (ahead, statuses))
+            with open(path, encoding="utf-8") as fh:
+                state = json.load(fh)
 
     def test_33l_a_rotated_copy_still_being_written_is_never_finished(self):
         self.run_checks()
@@ -595,6 +652,18 @@ class PrimaryWatchdogTest(unittest.TestCase):
         self.now += 60
         c = self.run_checks()["archiver.dropped_wal"]
         self.assertEqual(c.status, "UNKNOWN", c.message)
+
+    def test_33m_a_rotated_copy_growing_a_partial_line_is_never_finished(self):
+        self.run_checks()
+        os.replace(self.push_log, self.push_log + ".1")
+        for _ in range(6):  # a line being written, never finished: no new complete line, still growing
+            with open(self.push_log + ".1", "a", encoding="utf-8") as fh:
+                fh.write("2027-01-15 07")
+            self.now += 60
+            self.run_checks()
+        os.remove(self.push_log + ".1")
+        self.now += 60
+        self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "UNKNOWN")
 
     def test_33k_a_daily_rotation_with_compression_and_no_create_stays_ok(self):
         self.run_checks()
@@ -753,10 +822,12 @@ class PrimaryWatchdogTest(unittest.TestCase):
             self.assertEqual(self.run_checks()["archiver.repo1"].status, "OK", bad)
         self.host.info[1] = info_json()
         state.pop("archive_waiting")
-        state["backup_seen"] = {"1": "x"}
+        state["backup_seen"] = {"1": "x"}  # forgetting sightings is a possible drop, never a wedge
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(state, fh)
-        self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "OK")
+        c = self.run_checks()["archiver.dropped_wal"]
+        self.assertEqual(c.status, "UNKNOWN", c.message)
+        self.assertIn("backup_seen", c.message)
         state.pop("backup_seen")
         for bad in ({"offset": "end"}, {"offset": -5, "ino": 1, "head_len": 0, "head": ""}):
             state["pgbackrest_log_marks"] = {"1": bad}

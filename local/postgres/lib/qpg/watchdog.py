@@ -206,7 +206,7 @@ def dropped_wal_lines(path: str, marks: dict) -> tuple[list[tuple[float | None, 
             found.append((at, line[:300]))
         head_len = min(end, _HEAD_BYTES)
         head = _head_digest(fh, head_len)
-    idle = int(mark.get("idle", 0)) + 1 if continued and end == offset else 0
+    idle = int(mark.get("idle", 0)) + 1 if continued and st.st_size == offset else 0
     return found, {"ino": st.st_ino, "offset": end, "head_len": head_len, "head": head,
                    "name": os.path.basename(path), "idle": idle}
 
@@ -592,6 +592,7 @@ class Watchdog:
             # it is old. Never moved back: once a drop is covered on every
             # repository it is not revisited (the sticky record drops it the
             # same way), even if a backup is lost later.
+            # A covering start is never ahead of now (start <= sighting <= now).
             state["dropped_wal_cleared_through"] = max(
                 min(cover.values()), state.get("dropped_wal_cleared_through", float("-inf")))
         unseen = []  # why a drop may have gone unread in this run (UNKNOWN unless a seen drop is pending)
@@ -689,9 +690,13 @@ class Watchdog:
         A start counts only if it was not ahead of the clock when this watchdog
         first saw that backup: one stamped by a clock that later stepped back
         would otherwise cover drops logged after the backup really began, once
-        the clock passed it again. First sightings are kept in the state."""
+        the clock passed it again. First sightings are kept in the state; one
+        ahead of the clock means the clock stepped back since, so it is taken
+        again at now (a backup stamped by the fast clock is then excluded)."""
         now = self.clock()
         seen_all = state.setdefault("backup_seen", {})
+        for gone in set(seen_all) - {str(i) for i in summaries}:  # a repository no longer configured
+            del seen_all[gone]
         cover = {}
         for index, summary in summaries.items():
             if summary is None:
@@ -702,8 +707,12 @@ class Watchdog:
                 starts = [summary["last_backup_start"]] if summary.get("last_backup_start") else []
             keys = {str(int(start)): start for start in starts}
             old = seen_all.get(str(index)) or {}
-            seen = {k: old.get(k, now) for k in keys}  # backups expired from the repository are forgotten
-            seen_all[str(index)] = seen
+            at = min(summary.get("read_at", now), now)
+            seen = {k: min(old.get(k, at), now) for k in keys}
+            if summary["status_code"] == 0:  # backups expired from a sound listing are forgotten
+                seen_all[str(index)] = seen
+            else:
+                seen_all[str(index)] = {**old, **seen}
             cover[index] = max((start for k, start in keys.items() if start <= seen[k]), default=0)
         return cover
 
@@ -863,14 +872,16 @@ class Watchdog:
             state.pop("dropped_wal_cleared_through")
         absent = state.get("live_log_absent")
         if absent is not None and not (isinstance(absent, dict) and _WAL_NAME.fullmatch(str(absent.get("wal")))
-                                       and ("moved_at" not in absent or when(absent["moved_at"]))):
+                                       and ("moved_at" not in absent or num(absent["moved_at"], 0))):
             state.pop("live_log_absent")
         elif absent is not None and absent.get("moved_at", 0) > now:
             absent["moved_at"] = now  # the clock stepped back: keep the segment, restart its grace
         seen = state.get("backup_seen")
         if seen is not None and not (isinstance(seen, dict) and all(
-                isinstance(v, dict) and all(when(t) for t in v.values()) for v in seen.values())):
+                isinstance(v, dict) and all(num(t, 0) for t in v.values()) for v in seen.values())):
+            # Forgetting a sighting can re-admit a backup judged unsound earlier.
             state.pop("backup_seen")
+            lost.append("a malformed backup_seen")
         for key, field in (("archive_waiting", "since"), ("repo_info", "at")):
             table = state.get(key)
             if table is not None and not isinstance(table, dict):
