@@ -379,7 +379,8 @@ MUTATIONS = {
     # repository reads OK while its units are unknown.
     "watchdog-unread-units-read-ok": (
         "lib/qpg/watchdog.py",
-        '            return Check(f"archiver.repo{index}", "UNKNOWN", f"repo{index}: {note}")\n',
+        '            return Check(f"archiver.repo{index}", "UNKNOWN", f"repo{index}: {note}",\n'
+        '                         dedupe=f"repo{index}: " + "; ".join(unknown_tags))\n',
         "            pass\n",
         ["test_watchdog_primary.PrimaryWatchdogTest"],
     ),
