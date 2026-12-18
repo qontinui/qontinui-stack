@@ -103,6 +103,8 @@ def _run(argv: list[str]) -> subprocess.CompletedProcess:
     return subprocess.run(argv, capture_output=True, text=True, timeout=180, check=False)
 
 
+# The highest rank a check gives (free_space's halving band); a stored rank outside 0..MAX_RANK is malformed.
+MAX_RANK = 64
 _ISO_TIME = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
 
 
@@ -444,7 +446,7 @@ class Watchdog:
         text = f"{path}: {free:.1f} GB free (floor {floor:.0f} GB)"
         # Ranked by halving band below the floor (below 1/2 of it is 1, below 1/4 is 2, ...),
         # so a disk that keeps falling is noticed again, and one flapping across a band is not.
-        band = 64 if free <= 0 else min(64, int(math.log2(floor / free))) if free < floor else 0
+        band = MAX_RANK if free <= 0 else min(MAX_RANK, int(math.log2(floor / free))) if free < floor else 0
         return Check("free_space", "ALERT" if free < floor else "OK", text,
                      dedupe=f"{path}: below the floor of {floor:.0f} GB", rank=band)
 
@@ -623,10 +625,12 @@ class Watchdog:
         lag_limit = self.cfg.getint("watchdog", "archive_max_lag_minutes", 10) * 60
         newest = summary["max_wal"]
         unknowns = []  # what could not be read: never OK, an ALERT when anything else is wrong
+        unknown_tags = []  # the same, without the error text, which may differ every run
         try:
             target = self._last_completed_wal(last_completed)
         except self._ERRORS as exc:
             target = None
+            unknown_tags.append("unknown: the last completed WAL segment")
             unknowns.append(f"the last completed WAL segment could not be read ({exc}), so "
                             + ("no new lag clock could be started" if isinstance(behind.get(str(index)), dict)
                                else "the archive lag was not judged"))
@@ -660,6 +664,7 @@ class Watchdog:
                             "it covers a dropped WAL, cannot be judged")
         unread = units if isinstance(units, Exception) else None
         if unread:
+            unknown_tags.append("unknown: the backup units")
             unknowns.append(f"the backup units could not be read ({unread})")
         running = []
         for kind, (bad, active) in ({} if unread else units).items():
@@ -685,8 +690,6 @@ class Watchdog:
             problems.append(f"last full backup {_iso(full) if full else 'never'} is older than {days} d"
                             + (f" and {grace} h" if full_grace else "")
                             + (" though a full backup is running" if full_grace and not unread else ""))
-        if unknowns:
-            note = "; ".join(unknowns)
         # Each problem is compared without its WAL names and times: a lag that persists
         # while the repository makes progress, or one flapping beside a failed unit, is
         # one notice per window; a problem not yet noticed is news.
@@ -696,8 +699,9 @@ class Watchdog:
             if problems:
                 text = f"repo{index}: " + "; ".join(problems) + f"; {note}"
                 return Check(f"archiver.repo{index}", "ALERT", text, dedupe=f"repo{index}",
-                             clauses=(*clauses, _stable(note)))
-            return Check(f"archiver.repo{index}", "UNKNOWN", f"repo{index}: {note}")
+                             clauses=(*clauses, *unknown_tags))
+            return Check(f"archiver.repo{index}", "UNKNOWN", f"repo{index}: {note}",
+                         dedupe=f"repo{index}: " + "; ".join(unknown_tags))
         if problems:
             return Check(f"archiver.repo{index}", "ALERT", f"repo{index}: " + "; ".join(problems),
                          dedupe=f"repo{index}", clauses=clauses)
@@ -1207,13 +1211,16 @@ class Watchdog:
             at = prior.get("at") if isinstance(prior, dict) else None
             same = c.dedupe or c.message
             rank = prior.get("rank", 0) if isinstance(prior, dict) else 0
-            if type(rank) is not int or not 0 <= rank <= 64:
+            if type(rank) is not int or not 0 <= rank <= MAX_RANK:
                 rank = -1  # malformed: any rank is news, never silence
+            # Each problem a notice named, with when it was last named. Only those named
+            # within the window count, so one that comes and goes is named again on time.
             held = prior.get("clauses") if isinstance(prior, dict) else None
-            held = set(held) if isinstance(held, list) and all(isinstance(x, str) for x in held) else None
+            held = ({k: t for k, t in held.items() if _finite(t) and 0 <= now - t < renotify}
+                    if isinstance(held, dict) and all(isinstance(k, str) for k in held) else None)
             current = (_finite(at) and prior.get("dedupe", prior.get("message")) == same
                        and 0 <= now - at < renotify)
-            if current and c.rank <= rank and (not c.clauses or (held is not None and set(c.clauses) <= held)):
+            if current and c.rank <= rank and (not c.clauses or (held is not None and set(c.clauses) <= set(held))):
                 fresh[key] = prior
                 continue
             try:
@@ -1228,8 +1235,8 @@ class Watchdog:
                 unsent.append(f"{c.name} (not posted; see the notice-post-failed log)")
                 continue
             entry = {"message": c.message, "dedupe": same, "rank": c.rank, "at": now}
-            if c.clauses:  # what this window has noticed: the earlier problems stay known
-                entry["clauses"] = sorted(set(c.clauses) | (held if current and held else set()))
+            if c.clauses:  # this notice names every current problem; earlier ones keep their own time
+                entry["clauses"] = {**(held if current and held else {}), **dict.fromkeys(c.clauses, now)}
             fresh[key] = entry
         if unsent:
             notify = Check("watchdog.notify", "UNKNOWN", "these notices could not be sent and are retried next "

@@ -1769,6 +1769,83 @@ class PrimaryWatchdogTest(unittest.TestCase):
         self.assertEqual(c.status, "UNKNOWN")
         self.assertIn("free_space_floor_gb = thirty", c.message)
 
+    def repo1_notices(self, minutes, step=None):
+        """Run once a minute for `minutes`, calling step(minute, watchdog) first; per-run
+        count of archiver.repo1 notices."""
+        sent = []
+        for minute in range(minutes):
+            self.now += 60
+            w = self.watchdog()
+            if step:
+                step(minute, w)
+            w.run()
+            sent.append(sum(1 for n in w.notifier.sent if n["artifact_refs"]["check"] == "archiver.repo1"))
+        return sent
+
+    def test_50g8q9_an_unreadable_value_beside_a_problem_is_one_clause_whatever_its_error_text(self):
+        self.write_config({("watchdog", "repo_check_minutes"): "1"})
+        self.host.results["qontinui-pg-backup-diff-repo1.service"] = "exit-code"
+
+        def step(minute, w):
+            if minute % 10 < 7:  # out of memory, with a different request size every run
+                w._last_completed_wal = lambda memo, n=minute: (_ for _ in ()).throw(
+                    ValueError(f"out of memory: Failed on request of size {1000 + n}"))
+        sent = self.repo1_notices(30, step)
+        self.assertEqual(sent, [1] + [0] * 29)
+        with open(os.path.join(self.tmp, "state.json"), encoding="utf-8") as fh:
+            entry = json.load(fh)["sent"]["archiver.repo1:ALERT"]
+        self.assertEqual(len(entry["clauses"]), 2, entry)  # the failed unit, and the unread WAL: not one per error
+
+    def test_50g8q9b_an_unreadable_value_alone_is_one_unknown_whatever_its_error_text(self):
+        self.write_config({("watchdog", "repo_check_minutes"): "1"})
+
+        def step(minute, w):
+            w._last_completed_wal = lambda memo, n=minute: (_ for _ in ()).throw(
+                ValueError(f"out of memory: Failed on request of size {1000 + n}"))
+        sent = []
+        for minute in range(10):
+            self.now += 60
+            w = self.watchdog()
+            step(minute, w)
+            checks = {c.name: c for c in w.run()}
+            sent.append(sum(1 for n in w.notifier.sent if n["artifact_refs"]["check"] == "archiver.repo1"))
+        self.assertEqual(checks["archiver.repo1"].status, "UNKNOWN", checks["archiver.repo1"].message)
+        self.assertEqual(sent, [1] + [0] * 9)
+
+    def test_50g8q10_a_stored_entry_without_its_problems_is_news(self):
+        self.write_config({("watchdog", "repo_check_minutes"): "1"})
+        self.host.results["qontinui-pg-backup-diff-repo1.service"] = "exit-code"
+        self.assertEqual(self.repo1_notices(1), [1])
+        for clauses in (None, "list", "not a time", float("nan"), "future"):
+            with self.subTest(clauses=clauses):
+                def forget(state, cl=clauses):
+                    entry = state["sent"]["archiver.repo1:ALERT"]
+                    named = list(entry["clauses"])
+                    if cl is None:
+                        del entry["clauses"]
+                    elif cl == "list":  # the shape before each problem carried its time
+                        entry["clauses"] = named
+                    else:
+                        entry["clauses"] = dict.fromkeys(named, self.now + 3600 if cl == "future" else cl)
+                self.edit_state(forget)
+                self.assertEqual(self.repo1_notices(1), [1])
+                self.assertEqual(self.repo1_notices(1), [0])  # healed
+
+    def test_50g8q11_a_problem_that_comes_and_goes_is_named_again_after_its_own_window(self):
+        self.write_config({("watchdog", "repo_check_minutes"): "1"})
+        self.host.results["qontinui-pg-backup-diff-repo1.service"] = "exit-code"  # lasts throughout
+        old = info_json(backups=[("full", NOW - 2 * 86400), ("diff", NOW - 30 * HOUR)])
+        fresh = info_json(backups=[("full", NOW - 2 * 86400), ("diff", NOW - HOUR)])
+
+        def step(minute, w):
+            # The age problem shows at minutes 0-4 and again at 70-74; a second unit
+            # fails at 40-44, a new problem whose notice extends the window.
+            self.host.info[1] = old if minute < 5 or 70 <= minute < 75 else fresh
+            self.host.results["qontinui-pg-backup-full-repo1.service"] = (
+                "exit-code" if 40 <= minute < 45 else "success")
+        sent = self.repo1_notices(80, step)
+        self.assertEqual([m for m, n in enumerate(sent) if n], [0, 40, 70], sent)
+
     def test_50g8q5_a_broken_stderr_with_an_unsaveable_state_keeps_every_check(self):
         from qpg import notify as notify_module
         from qpg import watchdog as wd_module
