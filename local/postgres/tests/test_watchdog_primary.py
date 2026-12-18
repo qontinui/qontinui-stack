@@ -1873,37 +1873,37 @@ class PrimaryWatchdogTest(unittest.TestCase):
         self.write_config({("watchdog", "repo_check_minutes"): "1"})
         oom = "psql: ERROR:  out of memory\nDETAIL:  Failed on request of size {} in memory context \"ExecutorState\"."
 
-        def archiver(minute, w):
+        def fail_archiver(minute, w):
             w._archiver_stats = lambda n=minute: (_ for _ in ()).throw(
                 PgError("pg_stat_archiver", 1, oom.format(8192 + n)))
-        sent, checks = self.notices_for("archiver", 10, archiver)
+        sent, checks = self.notices_for("archiver", 10, fail_archiver)
         self.assertEqual(checks["archiver"].status, "UNKNOWN", checks["archiver"].message)
         self.assertIn("Failed on request of size", checks["archiver"].message)
         self.assertEqual(sent, [1] + [0] * 9)
 
-        def info(minute, w):
+        def fail_info(minute, w):
             w._repo_info = lambda stanza, index, state, n=minute: (_ for _ in ()).throw(
                 ValueError(f"Expecting value: line 1 column {n + 2} (char {n + 1})"))
-        sent, checks = self.notices_for("archiver.repo1", 10, info)
+        sent, checks = self.notices_for("archiver.repo1", 10, fail_info)
         self.assertEqual(checks["archiver.repo1"].status, "UNKNOWN", checks["archiver.repo1"].message)
         self.assertEqual(sent, [1] + [0] * 9)
 
-        def whole(minute, w):
+        def fail_whole(minute, w):
             w.check_archiver = lambda n=minute: (_ for _ in ()).throw(OSError(f"fd {n + 3} went away"))
         self.now += 2 * HOUR  # the first window has passed
-        sent, checks = self.notices_for("archiver", 10, whole)
+        sent, checks = self.notices_for("archiver", 10, fail_whole)
         self.assertEqual(sent, [1] + [0] * 9)
 
-        def state(minute, w):
+        def fail_state(minute, w):
             w._state = lambda n=minute: (_ for _ in ()).throw(ValueError(f"bad byte at offset {n + 9}"))
-        sent, checks = self.notices_for("archiver.state", 10, state)
+        sent, checks = self.notices_for("archiver.state", 10, fail_state)
         self.assertIn("cannot read the watchdog state", checks["archiver.state"].message)
         self.assertEqual(sent, [1] + [0] * 9)
 
-        def save(minute, w):
+        def fail_save(minute, w):
             w._save_state = lambda st, n=minute: (_ for _ in ()).throw(OSError(f"short write: {n + 40} of 512 bytes"))
         self.now += 2 * HOUR
-        sent, checks = self.notices_for("archiver.state", 10, save)
+        sent, checks = self.notices_for("archiver.state", 10, fail_save)
         self.assertIn("cannot save the watchdog state", checks["archiver.state"].message)
         self.assertEqual(sent, [1] + [0] * 9)
 
