@@ -198,13 +198,16 @@ host that already runs production:
 # Nilan, from an updated clone of this repo
 sudo local/prod/install.sh                         # creates merge-scratch/ and coord-git/, refreshes /opt/qontinui-prod
 sudo /opt/qontinui-prod/local/prod/install.sh --check
+# keep coord-git: it can hold bares coord itself hosts, whose refs exist nowhere
+# else, so copy it out of the overlay BEFORE the container is recreated
+sudo docker cp qontinui-prod-coord:/root/.qontinui/coord-git/. /data/prod/coord/coord-git/
 # then the next coord deploy (deploy-coord.yml, or deploy.sh coord <current tag>)
 # recreates the container on the new compose
 ```
 
-The old merge scratch and coord-git in the container's overlay layer are
-discarded with it: the scratch is a cache, and coord re-seeds its bares from the
-mirrors at boot.
+The old merge scratch in the container's overlay layer is discarded with it: it
+is a cache. coord-git is NOT a cache (a coord-origin bare lives only there), which
+is why the step above copies it onto the volume first.
 
 ## Things that look wrong but are deliberate
 
