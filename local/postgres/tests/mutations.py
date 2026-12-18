@@ -347,7 +347,7 @@ MUTATIONS = {
     # Phase 3: a repository missing completed WAL never alerts.
     "watchdog-repo-behind-silent": (
         "lib/qpg/watchdog.py",
-        "            if now - since > limit:\n",
+        '            if now - waiting["since"] > limit:\n',
         "            if False:\n",
         ["test_watchdog_primary.PrimaryWatchdogTest"],
     ),

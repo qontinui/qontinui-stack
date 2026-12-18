@@ -83,13 +83,18 @@ if [ "$MODE" = check ]; then OPT="${QONTINUI_PROD_OPT:-$OPT}"; fi
 # for this one call instead of tripping git's ownership check.
 git_repo() { git -c safe.directory="$REPO" -C "$REPO" "$@"; }
 # What INSTALLED_FROM records: the commit, plus " dirty" when the two copied
-# trees differ from it (a modified or untracked file in either).
+# trees differ from it (a modified, untracked or ignored file in either, since
+# cp copies all three). Python bytecode is not part of the tree: the copy drops
+# it and every comparison skips it (running a script from $OPT writes it again).
 installed_from() {
   local head
   head="$(git_repo rev-parse HEAD 2>/dev/null)" || { echo unknown; return; }
-  if [ -n "$(git_repo status --porcelain -- local/prod object-store 2>/dev/null)" ]; then echo "$head dirty"
+  if git_repo status --porcelain --ignored -- local/prod object-store 2>/dev/null | grep -qv "$PYCACHE/"; then
+    echo "$head dirty"
   else echo "$head"; fi
 }
+PYCACHE=__pycache__
+tree_diff() { diff -rq -x "$PYCACHE" "$1" "$2"; }
 say() { echo "==> $*"; }
 run() { if [ "$DRY" = 1 ]; then echo "+ (dry-run) $*"; else "$@"; fi; }
 on_crypt() { local src; src="$(findmnt -no SOURCE -T "$1" 2>/dev/null | head -1)"; [ -n "$src" ] && lsblk -nso TYPE "$src" 2>/dev/null | grep -qx crypt; }
@@ -147,6 +152,7 @@ install_all() {
   # clone's group-writable bits are dropped right after.
   run cp -a --no-preserve=ownership "$HERE" "$OPT.new/local/prod"
   run cp -a --no-preserve=ownership "$REPO/object-store" "$OPT.new/object-store"
+  run find "$OPT.new" -depth -type d -name "$PYCACHE" -exec rm -rf {} +
   # Which commit this is, so `--check --expect-commit` can tell a stale install
   # from the one a rehearsal was signed off on.
   local from; from="$(installed_from)"
@@ -230,9 +236,9 @@ check() {
   else echo "INFO $OPT has no INSTALLED_FROM (installed before it was recorded): its commit is UNKNOWN"; fi
   # Both trees install_all copies, not only local/prod.
   verdict "$OPT/local/prod matches this checkout" "$OPT/local/prod differs from this checkout (re-run install.sh)" \
-    diff -rq "$HERE" "$OPT/local/prod"
+    tree_diff "$HERE" "$OPT/local/prod"
   verdict "$OPT/object-store matches this checkout" "$OPT/object-store differs from this checkout (re-run install.sh)" \
-    diff -rq "$REPO/object-store" "$OPT/object-store"
+    tree_diff "$REPO/object-store" "$OPT/object-store"
   if [ -n "$EXPECT" ]; then expect_commit; fi
   if [ -s "$VOL_MNT/secrets/compose.env" ]; then
     verdict "compose config resolves with compose.env" "compose config does not resolve" \
@@ -266,7 +272,7 @@ expect_commit() {
   else bad "$OPT was installed from ${stamp:-an unrecorded commit}, not $SHA"; fi
   for t in local/prod object-store; do
     while IFS= read -r line; do bad "$line"; n=$((n + 1)); done \
-      < <(diff -rq "$tmp/$t" "$OPT/$t" 2>&1 | sed "s#$tmp/#${SHA:0:12}:#g")
+      < <(tree_diff "$tmp/$t" "$OPT/$t" 2>&1 | sed "s#$tmp/#${SHA:0:12}:#g")
   done
   rm -rf "$tmp"
   if [ "$n" = 0 ]; then ok "$OPT/local/prod and $OPT/object-store equal $SHA"

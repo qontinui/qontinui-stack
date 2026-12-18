@@ -78,11 +78,11 @@ def _positive_int(section: str, key: str, value: str) -> str:
 STANZA_RE = r"[A-Za-z0-9_-]+"
 
 
-def pgbackrest_stanza(cfg: Config, allow_placeholders: bool = False) -> str:
+def pgbackrest_stanza(cfg: Config) -> str:
     """The stanza reaches archive_command, the [stanza] header of pgbackrest.conf
     and every backup unit's ExecStart, so it is one word: a newline or a space
     in it would inject a line or an argument into each of them."""
-    stanza = _value(cfg, "pgbackrest", "stanza", allow_placeholders, "qontinui")
+    stanza = (cfg.get("pgbackrest", "stanza", fallback="qontinui") or "").strip() or "qontinui"
     if not re.fullmatch(STANZA_RE, stanza):
         raise ConfigError(f"[pgbackrest] stanza = {stanza!r}: only letters, digits, _ and -")
     return stanza
@@ -92,7 +92,7 @@ def render(cfg: Config, allow_placeholders: bool = False) -> list[Managed]:
     v = lambda s, k, d=None: _value(cfg, s, k, allow_placeholders, d)  # noqa: E731
     version, name = cluster(cfg)
     pgb = cfg.getbool("pgbackrest", "enabled", False)
-    stanza = pgbackrest_stanza(cfg, allow_placeholders)
+    stanza = pgbackrest_stanza(cfg)
     values = {
         "marker": MARKER,
         "version": version,
@@ -178,7 +178,9 @@ SFTP_CHECK_TYPES = ("strict", "fingerprint")
 BACKUP_LOCK_DIR = "qontinui-pg-backup"
 BACKUP_LOCK = f"/run/{BACKUP_LOCK_DIR}/backup.lock"
 # How long a backup waits for a sibling repository's run before its unit fails:
-# above the longest measured full backup (repo2, 10 h 27 min), so a slow run
+# above the longest measured full backup (repo2 over Tailscale, 10 h 27 min, in
+# the 2026-12-17 cutover rehearsal: qontinui-dev-notes runbook
+# 2026-12-15-production-off-aws-onto-nilan, window checklist), so a slow run
 # queues the next one rather than failing it.
 BACKUP_LOCK_WAIT_SECS = 43200
 CONF_D = "/etc/pgbackrest/conf.d"
@@ -375,12 +377,14 @@ def _secret_file_checks(path: str, want_keys: list[str], root: str) -> list[tupl
 
 
 def _indexed_repo_options(text: str) -> list[tuple[int, str, str]]:
-    """(index, full option name, value) for every repoN-* line of a pgBackRest file."""
+    """(index, full option name, value) for every repoN-* line of a pgBackRest
+    file. An un-indexed ``repo-*`` name (pgBackRest's deprecated spelling, still
+    read as repo1) counts as index 1."""
     found = []
     for raw in text.splitlines():
-        m = re.match(r"^\s*(repo([0-9]+)-[A-Za-z0-9-]+)\s*=\s*(.*?)\s*$", raw)
+        m = re.match(r"^\s*(repo([0-9]*)-[A-Za-z0-9-]+)\s*=\s*(.*?)\s*$", raw)
         if m:
-            found.append((int(m.group(2)), m.group(1), m.group(3)))
+            found.append((int(m.group(2) or 1), m.group(1), m.group(3)))
     return found
 
 
@@ -436,9 +440,10 @@ def check_pgbackrest(cfg: Config, root: str, allow_placeholders: bool) -> list[t
         for index, key, value in _indexed_repo_options(text):
             if index not in enabled:
                 stray.append(f"{key} in {label}")
-            if key in seen:
-                twice.append(f"{key} in {seen[key]} and {label}")
-            seen[key] = label
+            canonical = f"repo{index}-{key.split('-', 1)[1]}"  # repo-path and repo1-path are one option
+            if canonical in seen:
+                twice.append(f"{key} in {seen[canonical]} and {label}")
+            seen[canonical] = label
             why = _weakened(key, value)
             if why:
                 weak.append(f"{why} in {label}")
