@@ -45,15 +45,23 @@ class FakeCluster:
         self.archiver = ["0", "", "2027-01-15 07:59:00+00", "false"]
         self.last_completed = CURRENT_DONE
         self.queries: list[str] = []
+        self.down = False  # the cluster does not answer
 
     def rows(self, sql: str, canonical: bool = False):
         self.queries.append(sql)
+        if self.down:
+            raise PgError("admin", 2, "psql: error: connection to server failed")
         if "pg_stat_archiver" in sql:
             return [list(self.archiver)]
         raise AssertionError(f"unexpected query: {sql}")
 
     def scalar(self, sql: str):
         self.queries.append(sql)
+        if self.down:
+            raise PgError("admin", 2, 'psql: error: connection to server on socket "/run/postgresql/.s.PGSQL.5432" '
+                          "failed: No such file or directory")
+        if sql == "SELECT 1":
+            return "1"
         if "pg_walfile_name" in sql:
             return self.last_completed
         raise AssertionError(f"unexpected scalar: {sql}")
@@ -162,7 +170,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
         self.assertIsNone(w.pub)
         names = {c.name for c in w.run()}
         self.assertFalse(names & SUBSCRIBER_ONLY, names)
-        self.assertEqual(names, {"free_space", "archiver", "archiver.repo1", "archiver.repo2",
+        self.assertEqual(names, {"postgres", "free_space", "archiver", "archiver.repo1", "archiver.repo2",
                                  "archiver.dropped_wal"})
 
     def test_02_subscriber_is_still_the_default(self):
@@ -1931,6 +1939,21 @@ class PrimaryWatchdogTest(unittest.TestCase):
         self.assertEqual(checks["archiver.dropped_wal"].status, "UNKNOWN", checks["archiver.dropped_wal"].message)
         self.assertIn("Failed on request of size", checks["archiver.dropped_wal"].message)
         self.assertEqual(sent, [1] + [0] * 9)
+
+    def test_50g8q14_a_down_primary_is_unknown_even_with_pgbackrest_off(self):
+        for enabled in ("false", "true"):
+            with self.subTest(pgbackrest=enabled):
+                self.tearDown()
+                self.setUp()
+                self.write_config({("pgbackrest", "enabled"): enabled})
+                self.assertEqual(self.run_checks()["postgres"].status, "OK")
+                self.cluster.down = True
+                sent, checks = self.notices_for("postgres", 5, lambda minute, w: None)
+                self.assertEqual(checks["postgres"].status, "UNKNOWN", checks["postgres"].message)
+                self.assertIn("connection to server", checks["postgres"].message)
+                self.assertEqual(sent, [1, 0, 0, 0, 0])
+                if enabled == "false":
+                    self.assertEqual(checks["archiver"].status, "OK")  # it reads nothing: postgres is the signal
 
     def test_50g8q5_a_broken_stderr_with_an_unsaveable_state_keeps_every_check(self):
         from qpg import notify as notify_module

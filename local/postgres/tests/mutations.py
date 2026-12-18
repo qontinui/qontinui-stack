@@ -405,6 +405,12 @@ MUTATIONS = {
         "            held = ({k: t for k, t in held.items() if _finite(t)}\n",
         ["test_watchdog_primary.PrimaryWatchdogTest"],
     ),
+    "watchdog-primary-never-asks-postgres": (
+        "lib/qpg/watchdog.py",
+        "            checks.append(self._guard(\"postgres\", self.check_postgres))\n",
+        "            pass\n",
+        ["test_watchdog_primary.PrimaryWatchdogTest"],
+    ),
     "watchdog-unseen-note-keeps-error-digits": (
         "lib/qpg/watchdog.py",
         "                stable = stable.replace(u, _shape(_stable(u)))\n",

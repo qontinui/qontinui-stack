@@ -445,6 +445,13 @@ class Watchdog:
             return Check("follower", "ALERT", f"publisher and subscriber schema versions differ for {mismatch} s")
         return Check("follower", "OK", f"status={status}")
 
+    def check_postgres(self) -> Check:
+        """The primary answers at all. Its other checks may read nothing from it
+        (free space is the filesystem's; with pgBackRest off the archiver reads
+        nothing), so without this a down primary could read all-OK."""
+        self.admin.scalar("SELECT 1")
+        return Check("postgres", "OK", "the cluster answers")
+
     def check_free_space(self) -> Check:
         path = self.cfg.require("cluster", "data_directory")
         raw = (self.cfg.get("watchdog", "free_space_floor_gb", fallback="30") or "").strip() or "30"
@@ -1197,6 +1204,8 @@ class Watchdog:
                 self._guard("apply_lag", self.check_apply_lag),
                 self._guard("follower", self.check_follower),
             ]
+        else:
+            checks.append(self._guard("postgres", self.check_postgres))
         checks.append(self._guard("free_space", self.check_free_space))
         checks += self._archiver_checks()
         if subscriber:
