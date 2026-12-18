@@ -136,34 +136,43 @@ def _head_digest(fh, size: int) -> str:
     return hashlib.sha256(fh.read(size)).hexdigest()
 
 
-def continues(path: str, mark: dict | None, same_inode: bool = True) -> bool:
-    """Whether ``path`` is the stream ``mark`` was taken on: at least ``offset``
-    long and starting with the same bytes (and, unless ``same_inode`` is False,
-    the same inode). False means it was rotated or truncated since."""
-    if not mark:
+_COMPRESSED = (".gz", ".xz", ".bz2", ".zst", ".lz4")
+
+
+def _continues(path: str, mark: dict) -> bool:
+    """Whether ``path`` holds the stream ``mark`` was taken on (the same file,
+    or a copy of it): at least ``offset`` long with the same first bytes. With
+    no first bytes recorded, only the same inode counts."""
+    try:
+        st = os.stat(path)
+        if st.st_size < int(mark.get("offset", 0)):
+            return False
+        if int(mark.get("head_len", 0)) == 0:
+            return st.st_ino == mark.get("ino")
+        with open(path, "rb") as fh:
+            return _head_digest(fh, int(mark["head_len"])) == mark.get("head")
+    except OSError:
         return False
-    st = os.stat(path)
-    if (same_inode and mark.get("ino") != st.st_ino) or st.st_size < int(mark.get("offset", 0)):
-        return False
-    if mark.get("head") is None:  # a mark written before the head digest existed
-        return mark.get("ino") == st.st_ino
-    with open(path, "rb") as fh:
-        return _head_digest(fh, int(mark.get("head_len", 0))) == mark["head"]
 
 
 def dropped_wal_lines(path: str, mark: dict | None) -> tuple[list[tuple[float | None, str]], dict]:
-    """The ``dropped WAL file`` lines of one log since ``mark`` ({ino, offset,
-    head_len, head} from the last run), and the new mark. A file that does not
-    continue the mark (rotated or truncated: the caller reads the old copy's
-    tail) is read from the start. A last line with no newline yet is left for
-    the next run: pgBackRest may be part-way through writing it. Each line comes
+    """The ``dropped WAL file`` lines of one log file since ``mark`` ({ino,
+    offset, head_len, head} from an earlier run on the same inode), and the new
+    mark. A file the mark does not continue (another inode, shorter than the
+    offset, or other first bytes: truncated in place) is read from the start;
+    re-reading an old drop is harmless, since a drop clears by backups begun
+    after its own timestamp. A last line with no newline yet is left for the
+    next run: pgBackRest may be part-way through writing it. Each line comes
     with its own timestamp (local time, as pgBackRest writes it), or None."""
-    st = os.stat(path)
-    offset = int(mark["offset"]) if continues(path, mark) else 0
-    found = []
     with open(path, "rb") as fh:
+        st = os.fstat(fh.fileno())
+        offset = 0
+        if mark and mark.get("ino") == st.st_ino and st.st_size >= int(mark.get("offset", 0)) \
+                and _head_digest(fh, int(mark.get("head_len", 0))) == mark.get("head"):
+            offset = int(mark["offset"])
         fh.seek(offset)
         end = offset
+        found = []
         for raw in fh:
             if not raw.endswith(b"\n"):
                 break
@@ -176,7 +185,8 @@ def dropped_wal_lines(path: str, mark: dict | None) -> tuple[list[tuple[float | 
             found.append((at, line[:300]))
         head_len = min(end, _HEAD_BYTES)
         head = _head_digest(fh, head_len)
-    return found, {"ino": st.st_ino, "offset": end, "head_len": head_len, "head": head}
+    return found, {"ino": st.st_ino, "offset": end, "head_len": head_len, "head": head,
+                   "name": os.path.basename(path)}
 
 
 @dataclass
@@ -372,14 +382,19 @@ class Watchdog:
             repos = hostcfg.pgbackrest_repos(self.cfg)
         except ConfigError as exc:
             return checks + [Check("archiver.repos", "UNKNOWN", f"cannot list the repositories: {exc}")]
-        state, lost = self._read_state()  # an OSError leaves the file alone and reads UNKNOWN
-        lost = lost or self._discard_malformed(state)
+        writable = True
+        try:
+            state = self._state()
+        except OSError as exc:
+            # The file may be intact: work from an empty state (every log is then
+            # re-read from its start, which finds any drop again) and leave it alone.
+            state, writable = {}, False
+            checks.append(Check("archiver.state", "UNKNOWN", f"cannot read the watchdog state ({exc}); "
+                                "the archive checks ran without it and it was left untouched"))
+        lost = self._discard_malformed(state)
         if lost:
-            # The sticky drop lives in this file: losing it may have forgotten a
-            # drop whose log has since rotated. Treat the loss as a drop at an
-            # unknown time up to now (UNKNOWN, cleared by a newer backup).
-            self._note_drop(state, self.clock(), f"the watchdog state was unreadable ({lost}); an earlier "
-                            "dropped WAL may have been forgotten", unknown=True)
+            self._note_drop(state, self.clock(), f"the watchdog state held {lost}; an earlier dropped WAL may "
+                            "have been forgotten", unknown=True)
         last_completed: list[str | None] = []  # read once, only when a repository needs it
         summaries: dict[int, dict | None] = {}
         for repo in repos:
@@ -393,7 +408,12 @@ class Watchdog:
             checks.append(self._guard(name, lambda r=repo: self._repo_check(
                 r.index, summaries[r.index], state, last_completed)))
         checks.append(self._guard("archiver.dropped_wal", lambda: self._dropped_wal(stanza, summaries, state)))
-        self._save_state(state)
+        if writable:
+            try:
+                self._save_state(state)
+            except OSError as exc:
+                checks.append(Check("archiver.state", "UNKNOWN", f"cannot save the watchdog state ({exc}): a "
+                                    "dropped WAL seen now is not remembered past this run"))
         return checks
 
     def _archiver_stats(self) -> Check:
@@ -414,7 +434,7 @@ class Watchdog:
         now = self.clock()
         every = self.cfg.getint("watchdog", "repo_check_minutes", 3) * 60
         hit = cache.get(str(index))
-        if isinstance(hit, dict) and now - hit.get("at", 0) < every:
+        if isinstance(hit, dict) and 0 <= now - hit["at"] < every:  # a clock stepped back re-reads
             if hit.get("error"):  # an unreachable repository is not re-dialled every minute
                 raise ValueError(hit["error"])
             return hit["summary"]
@@ -477,7 +497,7 @@ class Watchdog:
             behind[str(index)] = waiting
             # Judged on when `info` was READ, not now: a summary cached from
             # before the limit passed cannot say the segment is still missing.
-            if summary.get("read_at", now) - waiting["since"] > limit:
+            if min(summary.get("read_at", now), now) - waiting["since"] > limit:
                 problems.append(f"newest archived WAL is {newest or 'none'}; segment {waiting['segment']}, "
                                 f"completed by {_iso(waiting['since'])}, is still missing after {limit // 60} min")
         else:
@@ -500,53 +520,57 @@ class Watchdog:
 
     @staticmethod
     def _note_drop(state: dict, at: float, line: str, unknown: bool = False) -> None:
-        """Merge one drop (or one possible, unseen drop) into the sticky record:
-        it clears only once every repository has a backup begun after the
-        newest, and a seen drop outranks a possible one (ALERT, not UNKNOWN)."""
+        """Merge one drop (or one possible, unseen drop) into the sticky record.
+        It clears once every repository has a backup begun after
+        ``clear_after`` (the newest of everything merged); a seen drop outranks
+        a possible one (ALERT, not UNKNOWN) and keeps its own time and line."""
         prior = state.get("dropped_wal")
         if not prior:
-            state["dropped_wal"] = {"at": at, "line": line, "unknown": unknown}
+            state["dropped_wal"] = {"at": at, "clear_after": at, "line": line, "unknown": unknown}
             return
+        clear_after = max(at, prior["at"], prior.get("clear_after", prior["at"]))
         prior_unknown = bool(prior.get("unknown"))
-        if prior_unknown != unknown:
-            seen_line = prior["line"] if unknown else line  # the seen drop names the record
+        if prior_unknown == unknown:
+            keep_new = at >= prior["at"]
         else:
-            seen_line = line if at >= prior["at"] else prior["line"]
-        state["dropped_wal"] = {"at": max(at, prior["at"]), "line": seen_line, "unknown": prior_unknown and unknown}
+            keep_new = prior_unknown  # the seen one names the record
+        named = {"at": at, "line": line} if keep_new else {"at": prior["at"], "line": prior["line"]}
+        state["dropped_wal"] = {**named, "clear_after": clear_after, "unknown": prior_unknown and unknown}
 
     def _dropped_wal(self, stanza: str, summaries: dict, state: dict) -> Check:
         log_dir = self.cfg.get("watchdog", "pgbackrest_log_dir", fallback="/var/log/pgbackrest") or ""
-        logs = sorted(glob.glob(os.path.join(log_dir, f"{stanza}-archive-push*.log")))
-        if not logs:
+        live = sorted(glob.glob(os.path.join(log_dir, f"{stanza}-archive-push*.log")))
+        if not live:
             return Check("archiver.dropped_wal", "UNKNOWN",
                          f"no {stanza}-archive-push*.log under {log_dir}: a drop could not be seen")
-        offsets = state.setdefault("pgbackrest_log_offsets", {})
-        siblings = None
-        for path in logs:
-            mark = offsets.get(path)
-            found = []
-            if mark and not continues(path, mark):
-                # Rotated (renamed, or copied then truncated) since the last run:
-                # finish the old copy from where that run stopped.
-                if siblings is None:
-                    siblings = [p for p in glob.glob(os.path.join(log_dir, f"{stanza}-archive-push*"))
-                                if os.path.isfile(p)]
-                old = next((p for p in siblings if p != path and continues(p, mark, same_inode=False)), None)
-                if old:
-                    found, _ = dropped_wal_lines(old, dict(mark, ino=os.stat(old).st_ino))
-                else:
-                    self._note_drop(state, self.clock(), f"{os.path.basename(path)} was rotated and its old copy "
-                                    "is gone (compressed or removed): lines written before the rotation were not "
-                                    "read", unknown=True)
-            more, offsets[path] = dropped_wal_lines(path, mark)
-            for at, line in found + more:
+        # Every uncompressed copy, live and rotated, each followed by its own
+        # inode: a renamed copy keeps being read (its writer may still append),
+        # and a copytruncate copy is a new inode, read from its start.
+        files = [p for p in sorted(glob.glob(os.path.join(log_dir, f"{stanza}-archive-push*")))
+                 if os.path.isfile(p) and not p.endswith(_COMPRESSED)]
+        marks = state.get("pgbackrest_log_marks") or {}
+        fresh = {}
+        for path in files:
+            ino = str(os.stat(path).st_ino)
+            found, fresh[ino] = dropped_wal_lines(path, marks.get(ino))
+            for at, line in found:
                 self._note_drop(state, at if at is not None else self.clock(), line)
+        for ino, mark in marks.items():
+            if str(mark.get("name", "")).endswith(".log") and not any(_continues(p, mark) for p in files):
+                # Live at the last run, and no file continues it now: rotated and
+                # compressed (or removed) within a minute -- its inode number may
+                # even be reused already -- so its last lines were never read.
+                self._note_drop(state, self.clock(), f"{mark['name']} was rotated and its old copy is gone "
+                                "(compressed or removed): lines written before the rotation were not read",
+                                unknown=True)
+        state["pgbackrest_log_marks"] = fresh
         drop = state.get("dropped_wal")
         if not isinstance(drop, dict):
-            return Check("archiver.dropped_wal", "OK", f"no dropped WAL in {len(logs)} archive-push log(s)")
+            return Check("archiver.dropped_wal", "OK", f"no dropped WAL in {len(files)} archive-push log(s)")
         # PITR across the gap is impossible until a backup begun after it exists.
+        clear_after = drop.get("clear_after", drop["at"])
         pending = sorted(i for i, s in summaries.items()
-                         if s is None or (s["last_backup_start"] or 0) <= drop["at"])
+                         if s is None or (s["last_backup_start"] or 0) <= clear_after)
         if pending and drop.get("unknown"):
             return Check("archiver.dropped_wal", "UNKNOWN",
                          f"{drop['line']} (at {_iso(drop['at'])}); cleared when a backup begun after it completes on "
@@ -604,9 +628,11 @@ class Watchdog:
     def _read_state(self) -> tuple[dict, str | None]:
         """The state, and why it was lost (None when it was read, or does not
         exist yet: a first run). A file that does not parse is moved aside to
-        ``<file>.corrupt-<epoch>`` (kept for a reader) and counts as lost. Any
-        other OSError (EIO, EMFILE) is raised: the file may be intact, and a
-        run that wrote over it would throw the sticky drop away."""
+        ``<file>.corrupt-<epoch>`` (kept for a reader) and replaced at once by
+        one recording the loss as a possible drop -- whichever check reads it
+        first, the loss is never silent. Any other OSError (EIO, EACCES) is
+        raised: the file may be intact, and writing over it would throw the
+        sticky drop away."""
         path = self._state_path()
         try:
             with open(path, encoding="utf-8") as fh:
@@ -618,34 +644,39 @@ class Watchdog:
             return {}, None
         except ValueError as exc:
             why = str(exc)
+        state = {}
+        self._note_drop(state, self.clock(), f"the watchdog state was unreadable ({why}); an earlier dropped WAL "
+                        "may have been forgotten", unknown=True)
         try:
             os.replace(path, f"{path}.corrupt-{int(self.clock())}")
+            self._save_state(state)
         except OSError:
             pass
-        return {}, why
+        return state, why
 
     @staticmethod
     def _discard_malformed(state: dict) -> str | None:
         """Drop archiver entries a hand edit or a partial write left malformed,
         so a bad value cannot wedge a check at UNKNOWN for good. Returns why
-        when a dropped entry could have held a drop (offsets, the drop itself)."""
-        def num(v) -> bool:
-            return isinstance(v, (int, float)) and not isinstance(v, bool)
+        when a dropped entry could have held a drop (a log mark, the drop)."""
+        def num(v, low=None) -> bool:
+            return isinstance(v, (int, float)) and not isinstance(v, bool) and (low is None or v >= low)
         lost = []
         drop = state.get("dropped_wal")
         if drop is not None and not (isinstance(drop, dict) and num(drop.get("at"))
+                                     and num(drop.get("clear_after", drop.get("at")))
                                      and isinstance(drop.get("line"), str)):
             state.pop("dropped_wal")
-            lost.append("dropped_wal")
-        offsets = state.get("pgbackrest_log_offsets")
-        if offsets is not None and not isinstance(offsets, dict):
-            state.pop("pgbackrest_log_offsets")
-            lost.append("pgbackrest_log_offsets")
-        for path, mark in list((state.get("pgbackrest_log_offsets") or {}).items()):
-            if not (isinstance(mark, dict) and num(mark.get("offset")) and num(mark.get("ino"))
-                    and num(mark.get("head_len", 0))):
-                del state["pgbackrest_log_offsets"][path]
-                lost.append(f"pgbackrest_log_offsets[{path}]")
+            lost.append("a malformed dropped_wal")
+        marks = state.get("pgbackrest_log_marks")
+        if marks is not None and not isinstance(marks, dict):
+            state.pop("pgbackrest_log_marks")
+            lost.append("malformed pgbackrest_log_marks")
+        for ino, mark in list((state.get("pgbackrest_log_marks") or {}).items()):
+            if not (isinstance(mark, dict) and num(mark.get("offset"), 0) and num(mark.get("ino"))
+                    and num(mark.get("head_len", 0), 0) and isinstance(mark.get("head", ""), str)):
+                del state["pgbackrest_log_marks"][ino]
+                lost.append(f"a malformed log mark ({ino})")
         for key, field in (("archive_waiting", "since"), ("repo_info", "at")):
             table = state.get(key)
             if table is not None and not isinstance(table, dict):
@@ -654,7 +685,7 @@ class Watchdog:
             for k, v in list((table or {}).items()):
                 if not (isinstance(v, dict) and num(v.get(field))):
                     del table[k]
-        return f"malformed {', '.join(lost)}" if lost else None
+        return ", ".join(lost) or None
 
     def _save_state(self, state: dict) -> None:
         path = self._state_path()
@@ -722,5 +753,8 @@ class Watchdog:
                                  {"check": c.name, "status": c.status, "role": self.role})
         if state is not None:
             state["sent"] = fresh
-            self._save_state(state)
+            try:
+                self._save_state(state)
+            except OSError as exc:  # the checks above already said so; never lose them for it
+                log("watchdog-state-unsaved", str(exc))
         return checks

@@ -269,6 +269,33 @@ class PrimaryWatchdogTest(unittest.TestCase):
         self.assertEqual(c.status, "ALERT", c.message)
         self.assertIn("000000010000000A000000F0", c.message)
 
+    def test_32g_lines_appended_to_a_renamed_copy_after_the_rotation_are_read(self):
+        self.run_checks()
+        os.replace(self.push_log, self.push_log + ".1")
+        with open(self.push_log, "w", encoding="utf-8") as fh:
+            fh.write("2027-01-15 07:00:00.000 P00   INFO: archive-push:async command begin\n")
+        self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "OK")
+        # The writer still holds the renamed file open.
+        with open(self.push_log + ".1", "a", encoding="utf-8") as fh:
+            fh.write("2027-01-15 07:59:00.000 P00   WARN: dropped WAL file '000000010000000A000000F0' because "
+                     "archive queue exceeded 20GB\n")
+        self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "ALERT")
+
+    def test_32h_an_empty_log_rotated_is_not_confused_with_its_sibling(self):
+        async_log = os.path.join(self.logs, "qontinui-archive-push.log")
+        with open(async_log, "w", encoding="utf-8") as fh:
+            fh.write("2027-01-15 06:00:00.000 P00   INFO: archive-push command begin\n")
+        with open(self.push_log, "w", encoding="utf-8") as fh:
+            fh.write("")  # empty at the last run
+        self.run_checks()
+        with open(self.push_log, "a", encoding="utf-8") as fh:
+            fh.write("2027-01-15 07:59:00.000 P00   WARN: dropped WAL file '000000010000000A000000F0' because "
+                     "archive queue exceeded 20GB\n")
+        os.replace(self.push_log, self.push_log + ".1")
+        with open(self.push_log, "w", encoding="utf-8") as fh:
+            fh.write("")
+        self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "ALERT")
+
     def test_32e_a_rotated_copy_that_is_gone_is_unknown(self):
         self.run_checks()
         os.replace(self.push_log, self.push_log + ".1")
@@ -387,10 +414,11 @@ class PrimaryWatchdogTest(unittest.TestCase):
         checks = self.run_checks()
         self.assertEqual(checks["archiver.repo1"].status, "OK", checks["archiver.repo1"].message)
         self.assertEqual(checks["archiver.repo2"].status, "OK", checks["archiver.repo2"].message)
-        state["pgbackrest_log_offsets"] = {self.push_log: {"offset": "end"}}
-        with open(path, "w", encoding="utf-8") as fh:
-            json.dump(state, fh)
-        self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "UNKNOWN")
+        for bad in ({"offset": "end"}, {"offset": -5, "ino": 1, "head_len": 0, "head": ""}):
+            state["pgbackrest_log_marks"] = {"1": bad}
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(state, fh)
+            self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "UNKNOWN", bad)
         self.now += 4 * 60
         for repo in (1, 2):
             self.host.info[repo] = info_json(backups=[("full", NOW - 2 * 86400), ("diff", NOW + 900)])
@@ -408,10 +436,57 @@ class PrimaryWatchdogTest(unittest.TestCase):
             checks = self.run_checks()
         finally:
             os.chmod(path, 0o600)
-        self.assertEqual(checks["archiver"].status, "UNKNOWN")
+        # The other archive checks still run (every log re-read from its start).
+        self.assertEqual(checks["archiver.state"].status, "UNKNOWN")
+        self.assertEqual(checks["archiver.dropped_wal"].status, "ALERT", checks["archiver.dropped_wal"].message)
+        self.assertEqual(checks["archiver.repo1"].status, "OK")
         with open(path, "rb") as fh:
             self.assertEqual(fh.read(), before, "an unreadable state file was overwritten")
         self.assertEqual(self.run_checks()["archiver.dropped_wal"].status, "ALERT")
+
+    def test_37_a_state_file_that_cannot_be_saved_keeps_every_other_check(self):
+        self.cluster.archiver = ["7", "2027-01-15 08:00:00+00", "2027-01-15 07:00:00+00", "true"]
+        w = self.watchdog()
+
+        def full(state):
+            raise OSError(28, "No space left on device")
+        w._save_state = full
+        checks = {c.name: c for c in w.run()}
+        self.assertEqual(checks["archiver"].status, "ALERT")
+        self.assertEqual(checks["archiver.state"].status, "UNKNOWN")
+        self.assertIn("archiver.repo1", checks)
+
+    def test_38_a_corrupt_state_read_first_by_another_check_still_records_the_loss(self):
+        # On the subscriber role check_apply_lag reads the state before check_archiver.
+        self.run_checks()
+        path = os.path.join(self.tmp, "state.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("{not json")
+        w = self.watchdog()
+        w._state()
+        c = {c.name: c for c in w.check_archiver()}["archiver.dropped_wal"]
+        self.assertEqual(c.status, "UNKNOWN", c.message)
+
+    def test_39_a_merged_possible_drop_keeps_the_seen_drops_time(self):
+        seen_at = NOW - 3600
+        self.drop(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(seen_at)))
+        self.run_checks()
+        with open(os.path.join(self.tmp, "state.json"), "w", encoding="utf-8") as fh:
+            fh.write("{not json")
+        c = self.run_checks()["archiver.dropped_wal"]
+        self.assertEqual(c.status, "ALERT", c.message)
+        self.assertIn(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(seen_at)), c.message)
+
+    def test_40e_a_clock_stepped_back_does_not_raise_a_false_lag_alert(self):
+        self.run_checks()  # info read now
+        self.now -= 3600
+        self.cluster.last_completed = "000000010000000A000000FF"  # one more completes ...
+        for repo in (1, 2):  # ... and is archived at once
+            self.host.info[repo] = info_json(max_wal="000000010000000A000000FF")
+        for _ in range(15):
+            c = self.run_checks()["archiver.repo1"]
+            self.assertEqual(c.status, "OK", c.message)
+            self.now += 60
 
     def test_41_an_idle_database_never_alerts(self):
         # No segment completed since the repository's newest: nothing is missing.
