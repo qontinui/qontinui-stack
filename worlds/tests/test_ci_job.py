@@ -205,6 +205,18 @@ class CiJobTests(unittest.TestCase):
                         passed.append(version)
         self.assertEqual(len(passed), 4, passed)
 
+    def test_the_job_bounds_its_time_above_the_first_runs_cancellation(self) -> None:
+        """The first CI run was cancelled by the job's time bound at an hour, mid-suite and
+        passing (the workflow's comment cites the run and the measurement the bound is sized from),
+        so the bound is a number of minutes above that hour. It stays under two hours, the code
+        default of coord's candidate-CI hard cap (the workflow's comment names the setting and its
+        deployed value): past that cap coord stops waiting on a merge candidate's job that is still
+        running."""
+        bound = re.search(r"^    timeout-minutes: (\d+)\b", self.job, re.MULTILINE)
+        self.assertIsNotNone(bound, "the job's timeout-minutes is missing or not a plain number")
+        self.assertGreater(int(bound.group(1)), 60)
+        self.assertLess(int(bound.group(1)), 120)
+
     def test_the_job_runs_the_pinned_image_and_requires_postgresql(self) -> None:
         self.assertIn(f"QWORLD_PG_IMAGE: {pg.DEFAULT_PG_IMAGE}", self.job)
         self.assertIn("QWORLD_REQUIRE_PG=1", self.job)

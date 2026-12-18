@@ -263,7 +263,20 @@ jobs:
     name: generated worlds
     # the runner image is pinned (its psql is the worlds' client; a step asserts its major and minor)
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # Sized from the measured run, not guessed: the first run (PR #150, run 50242334337,
+    # 2026-12-18) was cancelled at the previous 60-minute bound with 935 of the suite's tests
+    # done and none failed (it was in test_rehearse; test_schema, test_sufficiency and
+    # test_values had not started). A local run of the same suite against the same image and a
+    # psql 16.15 client (2026-12-18, the "worlds tests" step's own command) reached that point
+    # in 24.3 min and finished the whole suite in 1712s (28.5 min): CI is about 2.5x slower here, so
+    # about 70 min. 110 leaves headroom without letting a real hang run on.
+    # It runs on coord's merge-candidate pushes too, so a qontinui-stack land waits for it: coord
+    # keeps waiting on a candidate's in-progress job past COORD_MERGE_CI_TIMEOUT, up to its
+    # candidate-CI hard cap (merge_scheduler::classify_candidate_ci_liveness). That cap is
+    # COORD_MERGE_CANDIDATE_CI_HARD_CAP_SECS, deployed at 15750 (qontinui-coord deploy/taskdef.json)
+    # with a code default of 7200 (120 min); 110 stays under both, and worlds/tests/test_ci_job.py
+    # holds the bound below that 120-minute default.
+    timeout-minutes: 110
     env:
       QWORLD_CI_PASSWORD: qworld-ci-not-a-secret
       QWORLD_PG_IMAGE: pgvector/pgvector:0.8.6-pg16@sha256:ccc6e83d6e35e931dc7c5def2022729d5a6c370318d099181995567ff1fb4d6b # released: 2026-08-13 pinned: 2026-11-22
