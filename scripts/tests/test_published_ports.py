@@ -18,10 +18,10 @@ Every OTHER tracked compose file publishes on ``127.0.0.1`` or ``[::1]`` only.
 The file list is globbed, so a compose file added later is covered without
 editing this test.
 
-The one exception is redis's item, whose binding the umbrella plan's T34 phase
-declares (D14). The exception asserts its own need: ``test_redis_exception_
-is_still_needed`` fails once redis's item has a host address, and whichever of
-the two changes lands second removes the exception.
+redis was the one exception until the umbrella plan's T34 phase declared its
+binding (D14; plan 2026-12-07-small-defects-found-by-the-in-house-services-
+triage, Phase 15): it is now a fleet item like postgres, and no exception is
+left.
 
 Standard library only: the CI job installs pytest and boto3, not PyYAML, so the
 compose text is read line by line.
@@ -44,6 +44,7 @@ LOOPBACK_HOSTS = {"127.0.0.1", "[::1]"}
 # (service, published default, container port)
 EXPECTED_FLEET = {
     ("postgres", 5433, 5432),
+    ("redis", 6380, 6379),
     ("object-store", 9100, 9000),
     ("object-store-seaweedfs", 9100, 9000),
     ("nats-1", 4223, 4222),
@@ -54,12 +55,12 @@ EXPECTED_FLEET = {
 # is plain `none`. A qualifier therefore belongs to exactly one port family.
 EXPECTED_AUTH = {
     ("postgres", 5432): "password",
+    ("redis", 6379): "password",
     ("object-store", 9000): "sigv4 (anonymous read: qontinui-dev)",
     ("object-store-seaweedfs", 9000): "sigv4 (anonymous read: qontinui-dev)",
     ("nats-1", 4222): "nats-user",
     ("coord", 9870): "jwt (some routes anonymous)",
 }
-REDIS_EXCEPTION = "redis"
 AUTH_VALUES = {"none", "password", "sigv4", "nats-user", "jwt"}
 COMMENT_RE = re.compile(
     r"^bind: (?P<bind>loopback|fleet); auth: (?P<auth>[a-z0-9-]+)"
@@ -326,7 +327,7 @@ def _port_part(value: str) -> str:
 
 
 def check_main(items: list[PortItem]) -> list[str]:
-    """Violations of the docker-compose.yml rules (redis excepted)."""
+    """Violations of the docker-compose.yml rules."""
     errors: list[str] = []
     loopback_v4 = {(it.service, _port_part(it.value)) for it in items if it.host == "127.0.0.1"}
     fleet_targets = {
@@ -342,8 +343,6 @@ def check_main(items: list[PortItem]) -> list[str]:
             continue
         if it.violation:
             errors.append(f"{where}: {it.violation}")
-            continue
-        if it.service == REDIS_EXCEPTION:
             continue
         if not it.value:
             errors.append(f"{where}: long-form item; use the short form with a host address")
@@ -403,7 +402,6 @@ def missing_v6_twins(items: list[PortItem]) -> list[str]:
         f"{it.file}:{it.line} ({it.service}): loopback item has no `[::1]` twin for {_port_part(it.value)} (D9)"
         for it in items
         if it.host == "127.0.0.1"
-        and it.service != REDIS_EXCEPTION
         and (it.service, _port_part(it.value)) not in v6
     ]
 
@@ -448,14 +446,12 @@ def test_every_loopback_item_has_its_v6_twin():
     assert len(v6) == 7, f"expected the 7 measured loopback twins, found {len(v6)}"
 
 
-def test_redis_exception_is_still_needed():
-    """D14: fails once redis's item has a host address -- then drop the exception."""
-    redis = [it for it in _items(MAIN_COMPOSE) if it.service == REDIS_EXCEPTION]
+def test_redis_is_a_fleet_item():
+    """D14, T34: redis's item binds the fleet address and declares its password."""
+    redis = [it for it in _items(MAIN_COMPOSE) if it.service == "redis"]
     assert len(redis) == 1, "expected exactly one redis ports item"
-    assert redis[0].host is None, (
-        "redis's item now names a host address: the umbrella's T34 phase has "
-        "declared it, so remove REDIS_EXCEPTION and add redis to the class set"
-    )
+    assert redis[0].host == FLEET_HOST
+    assert redis[0].comment == "bind: fleet; auth: password"
 
 
 def test_no_4226_item():
@@ -480,7 +476,7 @@ services:
       - "${QONTINUI_FLEET_BIND:-127.0.0.1}:${POSTGRES_PORT:-5433}:5432"  # bind: fleet; auth: password
   redis:
     ports:
-      - "${REDIS_PORT:-6380}:6379"
+      - "${QONTINUI_FLEET_BIND:-127.0.0.1}:${REDIS_PORT:-6380}:6379"  # bind: fleet; auth: password
   object-store:
     ports:
       - "${QONTINUI_FLEET_BIND:-127.0.0.1}:${S3_API_PORT:-9100}:9000"  # bind: fleet; auth: sigv4 (anonymous read: qontinui-dev)
@@ -593,10 +589,12 @@ def test_4226_item_fails():
     assert any("4226" in e for e in _check(bad))
 
 
-def test_redis_is_excepted_but_parsed():
-    items = parse_ports(GOOD, "fixture.yml")
-    redis = [it for it in items if it.service == "redis"]
-    assert len(redis) == 1 and redis[0].host is None
+def test_redis_without_a_host_address_is_reported():
+    text = GOOD.replace(
+        '      - "${QONTINUI_FLEET_BIND:-127.0.0.1}:${REDIS_PORT:-6380}:6379"  # bind: fleet; auth: password\n',
+        '      - "${REDIS_PORT:-6380}:6379"\n',
+    )
+    assert any("(redis): no host address" in e for e in _check(text))
 
 
 def test_other_file_rule():
@@ -639,8 +637,11 @@ def test_flow_ports_item_fails_closed():
     assert any("not a plain block entry" in e for e in _check(text))
 
 
-def test_redis_unreadable_is_not_excepted():
-    text = GOOD.replace('      - "${REDIS_PORT:-6380}:6379"\n', "      - *redis_port\n")
+def test_redis_unreadable_is_reported():
+    text = GOOD.replace(
+        '      - "${QONTINUI_FLEET_BIND:-127.0.0.1}:${REDIS_PORT:-6380}:6379"  # bind: fleet; auth: password\n',
+        "      - *redis_port\n",
+    )
     assert any("(redis): unreadable" in e for e in _check(text))
 
 

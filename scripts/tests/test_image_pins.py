@@ -209,7 +209,7 @@ def _repo_compose_files() -> list[Path]:
 
 class RepoPinsTests(unittest.TestCase):
     def test_the_scan_sees_the_files_it_must(self) -> None:
-        names = {str(p.relative_to(REPO)) for p in _repo_dockerfiles()}
+        names = {p.relative_to(REPO).as_posix() for p in _repo_dockerfiles()}
         for required in ("sccache/Dockerfile", "migrator/Dockerfile", "web-prod/Dockerfile",
                          "local/postgres/tests/Dockerfile", "object-store/Dockerfile"):
             self.assertIn(required, names)

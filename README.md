@@ -13,7 +13,7 @@ AWS (Cognito, the operator pager, the budget, two IAM users).
 | Service | Purpose | Default port |
 |---|---|---|
 | `postgres` | Canonical durable state (`project`, `coord`, `agent`, `auth`, `cloud` schemas + `pgvector`) | 5433 |
-| `redis` | Claims, presence, pub/sub | 6380 |
+| `redis` | Valkey 9 (Redis protocol): claims, presence, pub/sub | 6380 |
 | `object-store` | S3-compatible blob storage (snapshots, screenshots, recordings): versitygw, chosen by the D7 conformance subset; `object-store-seaweedfs` is its fallback behind `--profile fallback-store` | 9100 (S3 API; no console) |
 | `migrator` | One-shot — `alembic upgrade head` on `up`, exits 0 on no-op or success. Built from `./migrator/Dockerfile`. | — |
 
@@ -40,7 +40,8 @@ docker exec qontinui-canonical-postgres psql -U qontinui_user -d qontinui_db -c 
 # Expected: project, coord, agent, auth, cloud, public
 
 # Redis reachable
-docker exec qontinui-canonical-redis redis-cli ping
+# (REDIS_PASSWORD as in .env; export it first, or the compose default is used)
+docker exec -e REDISCLI_AUTH="${REDIS_PASSWORD:-qontinui_dev_redis}" qontinui-canonical-redis valkey-cli ping
 # Expected: PONG
 
 # Object store live, and the init sidecar created its buckets
@@ -84,11 +85,9 @@ loopback ports stay on `127.0.0.1`. Every published port in
 `docker-compose.yml` names its host address and declares its class in a
 `# bind: <loopback|fleet>; auth: <...>` comment: `loopback` ports bind
 `127.0.0.1` only, and `fleet` ports (postgres, the object store, NATS's client
-port, coord) bind `${QONTINUI_FLEET_BIND:-127.0.0.1}`. Another machine reaches
+port, coord, redis) bind `${QONTINUI_FLEET_BIND:-127.0.0.1}`. Another machine reaches
 the box only over the tailnet, and only when `QONTINUI_FLEET_BIND` is set to the
-box's tailnet address. The one exception is redis's `6380`, which has no
-declared bind yet and still publishes on every interface until the umbrella
-plan's T34 phase binds it. Setting `QONTINUI_FLEET_BIND`
+box's tailnet address. Setting `QONTINUI_FLEET_BIND`
 to anything other than loopback is a port exposure and needs non-default
 credentials; check before recreating:
 
@@ -101,11 +100,6 @@ equals its committed default, when bazel-remote leaves loopback without
 `--htpasswd_file`, when a port with no authentication of its own (jaeger, the
 NATS monitor, the sccache stats) leaves loopback, or when a service runs with
 `network_mode: host`. It exits 2 when it cannot read its input.
-On the default stack it exits 1 naming `redis` / `REDIS_PASSWORD` only: redis's
-port has no declared bind yet, so it publishes on every interface, until redis
-gets its bind (the umbrella plan's T34 phase). Rotating `REDIS_PASSWORD` does
-not clear it: the every-interface finding on redis's port is unconditional. So
-it cannot be used as a pass/fail gate on a default stack until T34 lands.
 It also exits 1 for any port that binds every interface or an address outside
 the tailnet ranges (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`), credentials or not.
 
