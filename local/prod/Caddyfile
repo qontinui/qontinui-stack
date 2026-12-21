@@ -52,6 +52,13 @@
 			request>headers>Referer delete
 		}
 	}
+	servers {
+		# cloudflared and loopback probes are the only clients; trust their
+		# X-Forwarded-For so coord and web see the real client address, as the
+		# ALB's X-Forwarded-For gave it.
+		trusted_proxies static private_ranges
+		client_ip_headers CF-Connecting-IP X-Forwarded-For
+	}
 }
 
 :80 {
