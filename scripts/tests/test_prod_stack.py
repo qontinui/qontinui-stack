@@ -337,8 +337,12 @@ class Scripts(unittest.TestCase):
                 self.assertTrue(text.startswith("# shellcheck shell=bash\n"), "lib.sh is sourced, never run")
                 continue
             self.assertTrue(text.startswith("#!/usr/bin/env bash\n"), p.name)
-            self.assertTrue("set -euo pipefail" in text or ". \"$here/lib.sh\"" in text,
-                            f"{p.name} is neither strict nor sourcing lib.sh")
+            # A script that must not abort mid-change (apply.sh rolls back on any
+            # failure) may run without -e, but only when it says so in a
+            # `# no-errexit:` comment directly above its `set -uo pipefail`.
+            deliberate = re.search(r"^# no-errexit: .*\n(?:#.*\n)*set -uo pipefail$", text, re.M)
+            self.assertTrue("set -euo pipefail" in text or ". \"$here/lib.sh\"" in text or deliberate,
+                            f"{p.name} is neither strict, nor sourcing lib.sh, nor a declared no-errexit script")
         self.assertIn("set -euo pipefail", (PROD / "scripts" / "lib.sh").read_text(encoding="utf-8"))
 
     def test_shellcheck_clean(self) -> None:

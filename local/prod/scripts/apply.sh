@@ -81,12 +81,16 @@
 #     recorded as applied, so every later run names them again until they are
 #     live and a root run with APPLY_ACK_PENDING=1 records it
 #   9 superseded: <sha> is no longer origin/main's head; nothing changed
+# no-errexit: -e is deliberately off. Every failing step is handled where it
+# happens, so a failure puts the previous commit back instead of aborting.
 set -uo pipefail
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 
 SHA="${1:-}"
-[ $# = 1 ] && [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "usage: apply.sh <40-hex sha>" >&2; exit 2; }
+if ! { [ $# = 1 ] && [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]; }; then
+  echo "usage: apply.sh <40-hex sha>" >&2; exit 2
+fi
 [ "$(id -u)" = 0 ] || { echo "apply.sh: run as root (sudo)" >&2; exit 2; }
 
 OPT=/opt/qontinui-prod
@@ -118,8 +122,9 @@ main() {
   # The two stamps, proved before anything changes.
   local inst old
   inst="$(head -1 "$OPT/INSTALLED_FROM" 2>/dev/null || true)"
-  [[ "$inst" =~ ^[0-9a-f]{40}$ ]] && git -C "$tmp/s" cat-file -e "$inst^{commit}" 2>/dev/null ||
-    { echo "FAIL $OPT was installed from '${inst:-UNKNOWN}', not a clean commit on the remote: refusing"; return 2; }
+  if ! { [[ "$inst" =~ ^[0-9a-f]{40}$ ]] && git -C "$tmp/s" cat-file -e "$inst^{commit}" 2>/dev/null; }; then
+    echo "FAIL $OPT was installed from '${inst:-UNKNOWN}', not a clean commit on the remote: refusing"; return 2
+  fi
   is_installed() {
     printf '%s\n' "$1" | grep -qxF "OK   $OPT was installed from $2" &&
       printf '%s\n' "$1" | grep -qxF "OK   $OPT/local/prod and $OPT/object-store equal $2"
@@ -138,8 +143,9 @@ main() {
     echo "FAIL no $APPLIED yet and $OPT already holds $SHA (a hand install.sh?): which commit production last ran is UNKNOWN; re-run as root with APPLY_BASE=<that commit>"
     return 2
   fi
-  [[ "$old" =~ ^[0-9a-f]{40}$ ]] && git -C "$tmp/s" cat-file -e "$old^{commit}" 2>/dev/null ||
-    { echo "FAIL $from reads '${old:-UNKNOWN}', not a commit on the remote: refusing"; return 2; }
+  if ! { [[ "$old" =~ ^[0-9a-f]{40}$ ]] && git -C "$tmp/s" cat-file -e "$old^{commit}" 2>/dev/null; }; then
+    echo "FAIL $from reads '${old:-UNKNOWN}', not a commit on the remote: refusing"; return 2
+  fi
   git -C "$tmp/s" merge-base --is-ancestor "$old" "$SHA" 2>/dev/null ||
     { echo "FAIL the last applied commit $old is not behind $SHA: refusing to move production sideways"; return 2; }
   if [ "$old" = "$SHA" ]; then
@@ -292,7 +298,9 @@ recreate() {
 recreate_edge() {
   # Under the deploy lock, so no deploy.sh is probing through the edge meanwhile.
   [ -e "$DEPLOY_LOCK" ] || : >>"$DEPLOY_LOCK"
-  exec 9<"$DEPLOY_LOCK" && flock -w 900 9 || { echo "FAIL the deploy lock stayed held for 15 min"; return 1; }
+  if ! { exec 9<"$DEPLOY_LOCK" && flock -w 900 9; }; then
+    echo "FAIL the deploy lock stayed held for 15 min"; return 1
+  fi
   local r=0 want got h i
   timeout -k 10 600 docker compose -f "$OPT/local/prod/docker-compose.yml" --env-file /data/prod/secrets/compose.env \
     up -d --no-deps --force-recreate edge >>"$tmp/edge.log" 2>&1 || { echo "FAIL docker compose up edge"; tail -3 "$tmp/edge.log"; r=1; }
@@ -332,7 +340,7 @@ recreate_tagged() {
   fi
   # A deploy.sh with no `current` arm (a revert to a commit before it): the
   # tags are read under the deploy lock, then deploy.sh takes it again.
-  var="$(printf '%s' "$svc" | tr a-z A-Z)_TAG"
+  var="$(printf '%s' "$svc" | tr '[:lower:]' '[:upper:]')_TAG"
   tags="$(flock -w 900 "$DEPLOY_LOCK" grep -E "^(${var}|MIGRATOR_TAG)=" /data/prod/secrets/compose.env)" ||
     { echo "FAIL the deploy lock stayed held for 15 min, or the tags are unreadable"; return 1; }
   tag="$(printf '%s\n' "$tags" | tag_of "$var")"
@@ -363,6 +371,8 @@ trap '' INT TERM HUP PIPE
 # 022, as `sudo` gives install.sh by hand: /opt must stay world-readable (the
 # hand path reads INSTALLED_FROM without root). The log is private by its dir.
 umask 022
+# Only the deepest directory (the log dir itself) needs to be private.
+# shellcheck disable=SC2174
 mkdir -p -m 0700 "$LOGDIR" 2>/dev/null || LOGDIR="$(mktemp -d /tmp/stack-apply-log.XXXXXX)"
 LOG="$LOGDIR/$(date -u +%Y%m%dT%H%M%SZ)-${SHA:0:12}.log"
 main >"$LOG" 2>&1
