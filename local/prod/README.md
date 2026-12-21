@@ -123,17 +123,26 @@ is coord's key path, nothing can create it, and coord refuses to start instead.
 So the risk is downtime and a disabled GitHub App identity, not a new key.
 
 Once coord has run healthy on the files (same `kid` in its log as before the
-move), delete the `coord.env.pre-pem-move.*` backups: each holds all three keys.
-After that, the way to run an older tree is to rebuild the three variables from
-the files, under the deploy lock, as root (nothing is printed):
+move), delete the `coord.env.pre-pem-move.*` backups (and any
+`coord.env.pre-restore` the recipe below left): each pre-move backup holds all
+three keys. After that, the way to run an older tree is to rebuild the three
+variables from the files, as root, under the deploy lock (nothing is printed).
+It refuses, changing nothing, if coord.env already carries one of them or a
+`coord.env.pre-restore` is in the way:
 
 ```sh
-cd /data/prod/secrets && cp -p coord.env coord.env.pre-restore && python3 - <<'PY'
-import os
+cd /data/prod/secrets && flock -w 900 /run/qontinui-prod-deploy.lock python3 - <<'PY'
+import os, re
 keys = {"GITHUB_APP_PRIVATE_KEY": "github-app.pem", "GITHUB_DEV_APP_PRIVATE_KEY": "github-dev-app.pem",
         "COORD_JWT_SIGNING_KEY": "coord-jwt-signing.pem"}
+raw = open("coord.env", "rb").read()
+for var in keys:
+    if re.search(r"(?m)^[ \t]*(export[ \t]+)?" + var + r"[ \t]*[=:]", raw.decode()):
+        raise SystemExit(f"refused: coord.env already carries {var}; nothing changed")
+fd = os.open("coord.env.pre-restore", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+os.write(fd, raw); os.close(fd)   # the stripped coord.env, kept: it holds no key
 tripwire = ("COORD_JWT_KEY_PATH=", "# move-pem-env-to-files.sh tripwire")
-lines = [l for l in open("coord.env").read().splitlines(True) if not l.startswith(tripwire)]
+lines = [l for l in raw.decode().splitlines(True) if not l.startswith(tripwire)]
 for var, name in keys.items():   # a PEM holds no quote, `$` or backslash: literal multi-line quoting
     lines.append(var + '="' + open("coord-keys/" + name).read() + '"' + chr(10))   # bytes kept verbatim
 fd = os.open("coord.env.new", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -142,7 +151,13 @@ PY
 ```
 
 Then `move-pem-env-to-files.sh --check` reports the keys as set again (NOT
-MOVED), which is the state an older tree needs. `move-pem-env-to-files.sh
+MOVED), which is the state an older tree needs.
+
+A coord.env that sets its own `COORD_JWT_KEY_PATH` is refused by the move (every
+coord deploy exits 2): delete that line, since docker-compose.yml's
+`environment:` overrides it anyway. A stripped coord.env whose tripwire line was
+removed fails `--check` and `--boot-check`: re-add
+`COORD_JWT_KEY_PATH=/proc/qontinui-pem-moved/coord-jwt-signing.pem`. `move-pem-env-to-files.sh
 --check` also names any `.pem-move.*` / `.coord.env.*` temp file an interrupted
 run left behind.
 

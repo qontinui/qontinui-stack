@@ -526,7 +526,7 @@ class Move(unittest.TestCase):
         # Without it, a stripped coord.env is not moved.
         os.chmod(self.env, 0o600)
         self.env.write_text(text.replace(pem.TRIPWIRE_VAR + "=", "X_REMOVED="), encoding="utf-8", newline="\n")
-        self.assertTrue(any("tripwire" in p for p in pem.check(str(self.env), str(self.keys))))
+        self.assertTrue(any("tripwire" in p and "re-add the line" in p for p in pem.check(str(self.env), str(self.keys))))
         self.assertTrue(any("tripwire" in p for p in pem.boot_check(str(self.env), str(self.keys),
                                                                       live_compose(self.keys))))
 
@@ -539,6 +539,7 @@ class Move(unittest.TestCase):
             with self.assertRaises(pem.MoveError) as cm:
                 pem.strip_env(str(self.env), str(self.keys), live_compose(self.keys))
         self.assertIn("already sets COORD_JWT_KEY_PATH", str(cm.exception))
+        self.assertIn("Delete that line", str(cm.exception))
         self.assertEqual(self.env.read_bytes(), before)
 
     def test_strip_refuses_unless_the_serving_compose_mounts_the_files_too(self) -> None:
@@ -656,6 +657,11 @@ class Cli(unittest.TestCase):
         self.assertEqual(values, VALUES)
         self.assertNotIn("COORD_JWT_KEY_PATH", text)
         self.assertNotIn("tripwire", text)
+        self.assertEqual((self.d / "coord.env.pre-restore").stat().st_mode & 0o777, 0o600)
+        r = subprocess.run([sys.executable, "-c", recipe], cwd=self.d, capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0, "a second run refuses")
+        self.assertIn("already carries", r.stderr)
+        self.assertEqual((self.d / "coord.env").read_text(encoding="utf-8"), text, "and changes nothing")
         self.assertEqual(self.cli("--check").returncode, 1)
         r = self.cli("--strip-env", "--compose-file", self.live())
         self.assertEqual(r.returncode, 0, r.stderr)

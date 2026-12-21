@@ -363,7 +363,8 @@ def tripwire_problem(text: str) -> str | None:
     except MoveError as e:
         return str(e)
     if len(got) != 1 or got[0].value != TRIPWIRE_VALUE:
-        return f"{TRIPWIRE_VAR} is not the single tripwire value {TRIPWIRE_VALUE}"
+        return (f"{TRIPWIRE_VAR} is not the single tripwire value {TRIPWIRE_VALUE}: re-add the line "
+                f"{TRIPWIRE_VAR}={TRIPWIRE_VALUE} (see local/prod/README.md)")
     return None
 
 
@@ -641,7 +642,8 @@ def strip_env(env_file: str, keys_dir: str, live_compose: str | None,
             raise MoveError(f"{os.path.join(keys_dir, name)} is {why}: coord.env not stripped")
 
     if any(e.key == TRIPWIRE_VAR for e in parse(text)):
-        raise MoveError(f"{env_file} already sets {TRIPWIRE_VAR}: not overwriting it; coord.env not stripped")
+        raise MoveError(f"{env_file} already sets {TRIPWIRE_VAR}: not overwriting it; coord.env not stripped. "
+                        f"Delete that line (docker-compose.yml's environment: overrides it anyway) and re-run")
     new_text = without(text, spans)
     if new_text and not new_text.endswith("\n"):
         new_text += "\n"
