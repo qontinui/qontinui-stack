@@ -178,6 +178,9 @@ def cmd_host(args, cfg) -> int:
         listen = admin.scalar("SHOW listen_addresses") or ""
         ssl = admin.scalar("SHOW ssl") or ""
         results += hostcfg.check_listen(listen, ssl, cfg)
+        # The rendered file can name the library while the running server has
+        # not loaded it (no restart yet, or postgresql.auto.conf overriding it).
+        results.append(hostcfg.check_preload(admin.scalar("SHOW shared_preload_libraries")))
         return _print_checks(results)
     # check
     return _print_checks(hostcfg.check_files(cfg, args.root, allow_placeholders=args.allow_placeholders))

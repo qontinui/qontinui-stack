@@ -588,6 +588,16 @@ def conf_value(text: str, key: str) -> str | None:
     return found
 
 
+def preload_list(value: str | None) -> list[str]:
+    """The library names in a shared_preload_libraries value, one entry per name."""
+    return [n.strip().strip('"') for n in (value or "").split(",") if n.strip()]
+
+
+def check_preload(value: str | None) -> tuple[bool, str]:
+    return ("pg_stat_statements" in preload_list(value),
+            f"shared_preload_libraries includes pg_stat_statements (coord's db-scope pre-flight) [{value or ''}]")
+
+
 def check_files(cfg: Config, root: str, allow_placeholders: bool = False) -> list[tuple[bool, str]]:
     out: list[tuple[bool, str]] = []
     rendered = render(cfg, allow_placeholders)
@@ -619,8 +629,7 @@ def check_files(cfg: Config, root: str, allow_placeholders: bool = False) -> lis
                     "log_destination includes jsonlog (the follower reads apply errors there)"))
         out.append((conf_value(conf, "max_sync_workers_per_subscription") == "1",
                     "max_sync_workers_per_subscription = 1 (D3)"))
-        out.append(("pg_stat_statements" in (conf_value(conf, "shared_preload_libraries") or ""),
-                    "shared_preload_libraries includes pg_stat_statements (coord's db-scope pre-flight)"))
+        out.append(check_preload(conf_value(conf, "shared_preload_libraries")))
     except OSError as exc:
         out.append((False, f"cannot read the cluster config: {exc}"))
     if cfg.getbool("pgbackrest", "enabled", False):

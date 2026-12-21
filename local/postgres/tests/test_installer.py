@@ -134,6 +134,23 @@ class InstallerTest(unittest.TestCase):
             "shared_preload_libraries = 'pg_stat_statements'", "shared_preload_libraries = ''"))
         self.assert_check_fails("pg_stat_statements")
 
+    def test_07c_pg_stat_statements_look_alike_fails(self):
+        # A name that only CONTAINS the library name does not load it.
+        self.edit(self.pgconf, lambda t: t.replace(
+            "shared_preload_libraries = 'pg_stat_statements'",
+            "shared_preload_libraries = 'pg_stat_statements_x, auto_explain'"))
+        self.assert_check_fails("pg_stat_statements")
+
+    def test_07d_preload_list_parsing(self):
+        import sys
+        sys.path.insert(0, os.path.join(SRC, "lib"))
+        from qpg import hostcfg
+        self.assertTrue(hostcfg.check_preload("auto_explain, pg_stat_statements")[0])
+        self.assertTrue(hostcfg.check_preload('"pg_stat_statements"')[0])
+        self.assertFalse(hostcfg.check_preload("pg_stat_statements_x")[0])
+        self.assertFalse(hostcfg.check_preload("")[0])
+        self.assertFalse(hostcfg.check_preload(None)[0])
+
     def test_08_queue_max_removed_fails(self):
         path = os.path.join(self.root, "etc/pgbackrest/pgbackrest.conf")
         self.edit(path, lambda t: t.replace("archive-push-queue-max=20GiB\n", ""))

@@ -38,7 +38,12 @@ log_file_mode = 0600
 # coord's db-scope pre-flight (plan
 # 2026-10-15-coord-tenant-isolation-has-no-database-enforcement, D5) reads the
 # statement list from pg_stat_statements; without the preload it answers
-# UNKNOWN and probes nothing. The extension itself is created in the database.
+# UNKNOWN and probes nothing. The preload makes the statistics available; the
+# view itself needs `CREATE EXTENSION pg_stat_statements` in the database, which
+# this installer does not run. The setting REPLACES any list set earlier (conf.d
+# is read after postgresql.conf), and it takes effect only after a restart:
+# `install.sh` restarts a cluster with no subscriptions itself and refuses on a
+# subscriber host until the restart is done by hand.
 shared_preload_libraries = 'pg_stat_statements'
 pg_stat_statements.track = top
 
