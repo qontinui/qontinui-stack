@@ -27,6 +27,7 @@ import io
 import json
 import os
 import random
+import re
 import shutil
 import stat
 import subprocess
@@ -377,8 +378,8 @@ class Move(unittest.TestCase):
         # os.replace has run: coord.env no longer carries the keys, so the key
         # files are their only copy. A signal or a failed directory fsync after
         # it must neither delete them nor claim "nothing changed".
-        real_replace, real_fsync = pem.replace, pem._fsync_dir
-        for name in ("signal", "fsync"):
+        real_replace, real_fsync, real_check = pem.replace, pem._fsync_dir, pem.check
+        for name in ("signal", "fsync", "check"):
             with self.subTest(name):
                 self.tearDown()
                 self.setUp()
@@ -391,16 +392,20 @@ class Move(unittest.TestCase):
                     if self.env.read_bytes() != self.before:
                         raise OSError(5, "Input/output error")
                     real_fsync(d)
+                def check(*a, **k):
+                    raise OSError(5, "Input/output error")
                 if name == "signal":
                     pem.replace = interrupted
-                else:
+                elif name == "fsync":
                     pem._fsync_dir = fsync
+                else:   # the post-replace end-state read itself fails
+                    pem.check = check
                 err = io.StringIO()
                 try:
                     with contextlib.redirect_stderr(err), self.assertRaises(pem.PostReplaceError) as cm:
                         pem.move(str(self.env), str(self.keys), [("compose", agreeing)])
                 finally:
-                    pem.replace, pem._fsync_dir = real_replace, real_fsync
+                    pem.replace, pem._fsync_dir, pem.check = real_replace, real_fsync, real_check
                 self.assertIn("coord.env rewritten; post-replace step failed", str(cm.exception))
                 self.assertIn("state is moved, run --check", str(cm.exception))
                 for var, _, fname, _ in pem.KEYS:
@@ -470,6 +475,16 @@ class Cli(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("stray temp file", r.stderr)
         self.assertEqual(self.cli().returncode, 0, "a stray temp file does not wedge a deploy")
+
+
+class Portability(unittest.TestCase):
+    def test_import_time_expressions_avoid_pep604(self) -> None:
+        # Annotations are not evaluated (from __future__ import annotations), but a
+        # module-level alias is: `str | None` there fails at import on Python < 3.10.
+        src = (SCRIPTS / "pem_env_move.py").read_text(encoding="utf-8")
+        alias = re.search(r"(?m)^Oracle = (.*)$", src).group(1)
+        self.assertNotIn("|", alias)
+        self.assertIn("from __future__ import annotations", src)
 
 
 class ComposeOverrides(unittest.TestCase):

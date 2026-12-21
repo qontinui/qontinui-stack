@@ -169,8 +169,9 @@ class Compose(unittest.TestCase):
         self.assertLess(deploy.index("exec 9>\"$LOCK\""), call, "under the deploy lock")
         self.assertLess(call, deploy.index("phase=rolling\nset_tag"), "before the tag switch and `up`")
         install = (PROD / "install.sh").read_text(encoding="utf-8")
+        self.assertLess(install.index("flock -w 900 9"), install.index("\n  move_keys_and_swap\n"),
+                        "the move and the swap run under the deploy lock")
         call = install.index('QONTINUI_PROD_DEPLOY_LOCK_HELD=1 "$OPT.new/local/prod/scripts/move-pem-env-to-files.sh"')
-        self.assertLess(install.index("flock -w 900 9"), call, "under the deploy lock")
         self.assertLess(call, install.index('run mv "$OPT.new" "$OPT"'), "before the new compose file goes live")
         self.assertIn("pem_env_move.py\" --check", install, "--check reports the end state")
         # The re-mint guard: refuse a tree without COORD_JWT_KEY_PATH once the key left coord.env.
@@ -178,6 +179,68 @@ class Compose(unittest.TestCase):
         self.assertLess(call, guard)
         self.assertLess(guard, install.index('run mv "$OPT.new" "$OPT"'))
         self.assertIn('swap_failed "could not move $OPT.new into place', install)
+
+    @unittest.skipIf(os.name == "nt" or shutil.which("bash") is None or shutil.which("python3") is None,
+                     "bash with POSIX paths: Linux")
+    def test_install_move_and_swap_never_leaves_the_old_tree_live_after_a_move(self) -> None:
+        # install.sh's move_keys_and_swap with a stub mover. Once coord.env may
+        # have lost COORD_JWT_SIGNING_KEY, every way out either puts the tree
+        # that mounts the key file live or prints DANGER: the old tree plus a
+        # moved coord.env would MINT a new JWT key at the next `up`.
+        install = (PROD / "install.sh").read_text(encoding="utf-8")
+        names = ("die", "say", "run", "jwt_key_moved", "compose_names_jwt_path", "old_tree_live", "danger",
+                 "swap_failed", "on_swap_abort", "move_keys_and_swap")
+        funcs = "\n".join(re.search(rf"(?ms)^{n}\(\) \{{.*?\n\}}$|^{n}\(\) \{{[^\n]*\}}$", install).group(0)
+                          for n in names)
+        with_path = COMPOSE
+        without_path = re.sub(r"(?m)^      COORD_JWT_KEY_PATH:.*\n", "", COMPOSE)
+
+        def scenario(mover_rc: int, rewrite: bool, check_rc: int = 0, new_has_path: bool = True,
+                     interrupt: bool = False) -> tuple[int, str, str]:
+            d = Path(tempfile.mkdtemp())
+            try:
+                (d / "vol" / "secrets").mkdir(parents=True)
+                (d / "vol" / "secrets" / "coord.env").write_text("A=1\nCOORD_JWT_SIGNING_KEY='k'\n")
+                for tree, compose in (("opt", without_path), ("opt.new", with_path if new_has_path else without_path)):
+                    (d / tree / "local" / "prod" / "scripts").mkdir(parents=True)
+                    (d / tree / "local" / "prod" / "docker-compose.yml").write_text(compose)
+                    (d / tree / "MARK").write_text(tree)
+                scripts = d / "opt.new" / "local" / "prod" / "scripts"
+                mover = scripts / "move-pem-env-to-files.sh"
+                mover.write_text("#!/usr/bin/env bash\n"
+                                 + (f"printf 'A=1\\n' > '{d}/vol/secrets/coord.env'\n" if rewrite else "")
+                                 + ("kill -INT $PPID; sleep 1\n" if interrupt else "")
+                                 + f"exit {mover_rc}\n")
+                mover.chmod(0o755)
+                (scripts / "pem_env_move.py").write_text(f"import sys\nsys.exit({check_rc})\n")
+                script = ("set -euo pipefail\nDRY=0\nVOL_MNT=\"$1\"\nOPT=\"$2\"\n" + funcs
+                          + "\nmove_keys_and_swap\necho SWAPPED\n")
+                r = subprocess.run(["bash", "-c", script, "_", str(d / "vol"), str(d / "opt")],
+                                   capture_output=True, text=True, timeout=30)
+                return r.returncode, r.stdout + r.stderr, (d / "opt" / "MARK").read_text() \
+                    if (d / "opt" / "MARK").exists() else "absent"
+            finally:
+                shutil.rmtree(d, ignore_errors=True)
+
+        rc, out, live = scenario(0, rewrite=True)
+        self.assertEqual((rc, live), (0, "opt.new"), out)
+        rc, out, live = scenario(3, rewrite=True, check_rc=0)
+        self.assertEqual((rc, live), (0, "opt.new"), "exit 3 with a passing --check: the swap goes on\n" + out)
+        rc, out, live = scenario(3, rewrite=True, check_rc=1)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DANGER", out)
+        self.assertEqual(live, "opt")
+        rc, out, live = scenario(1, rewrite=False)
+        self.assertEqual((rc, live), (2, "opt"), out)
+        self.assertNotIn("DANGER", out, "a refused move changed nothing")
+        rc, out, live = scenario(0, rewrite=True, new_has_path=False)
+        self.assertEqual((rc, live), (1, "opt"), "the re-mint guard refuses, and the trap says DANGER\n" + out)
+        self.assertIn("DANGER", out)
+        rc, out, live = scenario(0, rewrite=True, interrupt=True)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DANGER", out)
+        self.assertIn("stopped (INT)", out)
+        self.assertNotIn("SWAPPED", out)
 
     @unittest.skipIf(os.name == "nt" or shutil.which("bash") is None, "bash with POSIX paths: Linux")
     def test_install_remint_guard_helpers(self) -> None:

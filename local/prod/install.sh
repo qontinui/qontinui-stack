@@ -106,15 +106,72 @@ jwt_key_moved() {
 }
 compose_names_jwt_path() { grep -Eq '^      COORD_JWT_KEY_PATH: /run/secrets/[a-z_]+$' "$1"; }
 # swap_failed <what>: loud, and names the way back when the keys were moved.
-swap_failed() {
-  if jwt_key_moved && ! compose_names_jwt_path "$OPT/local/prod/docker-compose.yml" 2>/dev/null; then
-    echo "install.sh: $1." >&2
-    echo "install.sh: DANGER: coord.env no longer carries coord's PEM keys and $OPT is not a tree that mounts them." >&2
-    echo "install.sh: do NOT start or recreate coord. Re-run install.sh, or restore the newest" >&2
-    echo "install.sh: $VOL_MNT/secrets/coord.env.pre-pem-move.* over coord.env first." >&2
-    exit 1
+# old_tree_live: coord.env lost its JWT key but $OPT is not a tree that mounts the file.
+old_tree_live() { jwt_key_moved && ! compose_names_jwt_path "$OPT/local/prod/docker-compose.yml" 2>/dev/null; }
+# danger <what>: exit 1 with the way back. The next `up` from $OPT would mint a new JWT key.
+danger() {
+  echo "install.sh: $1." >&2
+  echo "install.sh: DANGER: coord.env no longer carries coord's PEM keys and $OPT is not a tree that mounts them." >&2
+  echo "install.sh: do NOT start or recreate coord. Re-run install.sh, or restore the newest" >&2
+  echo "install.sh: $VOL_MNT/secrets/coord.env.pre-pem-move.* over coord.env first." >&2
+  exit 1
+}
+swap_failed() { if old_tree_live; then danger "$1"; fi; die "$1"; }
+# The EXIT/INT/TERM/HUP trap between the key move and the new tree going live.
+# shellcheck disable=SC2317,SC2329  # invoked by the trap in move_keys_and_swap
+on_swap_abort() {
+  local rc=$?
+  trap - EXIT INT TERM HUP
+  if old_tree_live; then danger "stopped ($1) after coord's keys were moved, before the new tree was in place"; fi
+  if [ "$1" = EXIT ]; then exit "$rc"; fi
+  exit 130
+}
+# move_keys_and_swap: move coord's PEM keys out of coord.env, then put $OPT.new
+# live. Once the move may have rewritten coord.env, every way out of here either
+# finishes the swap or prints DANGER.
+move_keys_and_swap() {
+  local mrc=0 s
+  if [ -s "$VOL_MNT/secrets/coord.env" ]; then
+    if [ "$DRY" = 1 ]; then echo "+ (dry-run) $OPT.new/local/prod/scripts/move-pem-env-to-files.sh"
+    else
+      for s in EXIT INT TERM HUP; do
+        # shellcheck disable=SC2064  # $s is meant to expand now, once per signal
+        trap "on_swap_abort $s" "$s"
+      done
+      QONTINUI_PROD_DEPLOY_LOCK_HELD=1 "$OPT.new/local/prod/scripts/move-pem-env-to-files.sh" || mrc=$?
+      case "$mrc" in
+        0) ;;
+        3)
+          # coord.env WAS rewritten, then a later step failed. If the end state
+          # checks out, the new tree is exactly what it needs: go on with the swap.
+          if python3 "$OPT.new/local/prod/scripts/pem_env_move.py" --check \
+              --env-file "$VOL_MNT/secrets/coord.env" --keys-dir "$VOL_MNT/secrets/coord-keys"; then
+            say "the key move rewrote coord.env and the end state checks out: swapping in the tree that mounts the keys"
+          else
+            trap - EXIT INT TERM HUP
+            danger "the key move rewrote coord.env, then failed, and --check does not pass"
+          fi ;;
+        *)
+          trap - EXIT INT TERM HUP
+          die "coord's PEM keys were not moved out of coord.env (reason above); $OPT not swapped" ;;
+      esac
+    fi
   fi
-  die "$1"
+  # Fail closed on the one combination that re-mints coord's JWT key: a coord.env
+  # without COORD_JWT_SIGNING_KEY meeting a compose file without COORD_JWT_KEY_PATH
+  # (jwt.rs then MINTS at its $HOME default and every device JWT stops verifying).
+  if [ "$DRY" = 0 ] && jwt_key_moved && ! compose_names_jwt_path "$OPT.new/local/prod/docker-compose.yml"; then
+    die "coord.env carries no COORD_JWT_SIGNING_KEY but $OPT.new's compose file sets no COORD_JWT_KEY_PATH: coord would mint a new JWT key; $OPT not swapped"
+  fi
+  # After a move, the OLD tree in $OPT may predate the key files: a half-done swap
+  # must not leave it serving. A missing $OPT fails closed (nothing starts from it).
+  if [ -d "$OPT" ] && ! run mv "$OPT" "$OPT.old"; then
+    swap_failed "could not move the current $OPT aside; it is still the OLD tree"
+  fi
+  if ! run mv "$OPT.new" "$OPT"; then
+    swap_failed "could not move $OPT.new into place; $OPT is absent (nothing starts from it) and the old tree is $OPT.old"
+  fi
+  trap - EXIT INT TERM HUP
 }
 run() { if [ "$DRY" = 1 ]; then echo "+ (dry-run) $*"; else "$@"; fi; }
 on_crypt() { local src; src="$(findmnt -no SOURCE -T "$1" 2>/dev/null | head -1)"; [ -n "$src" ] && lsblk -nso TYPE "$src" 2>/dev/null | grep -qx crypt; }
@@ -191,26 +248,7 @@ install_all() {
   # The new compose file mounts coord's PEM keys from /data/prod/secrets/coord-keys
   # and qontinui-prod.service runs `up` from $OPT at boot: move the keys out of
   # coord.env (a no-op once moved) before that file goes live, under the lock.
-  if [ -s "$VOL_MNT/secrets/coord.env" ]; then
-    if [ "$DRY" = 1 ]; then echo "+ (dry-run) $OPT.new/local/prod/scripts/move-pem-env-to-files.sh"
-    elif ! QONTINUI_PROD_DEPLOY_LOCK_HELD=1 "$OPT.new/local/prod/scripts/move-pem-env-to-files.sh"; then
-      die "coord's PEM keys were not moved out of coord.env (reason above); $OPT not swapped"
-    fi
-  fi
-  # Fail closed on the one combination that re-mints coord's JWT key: a coord.env
-  # without COORD_JWT_SIGNING_KEY meeting a compose file without COORD_JWT_KEY_PATH
-  # (jwt.rs then MINTS at its $HOME default and every device JWT stops verifying).
-  if [ "$DRY" = 0 ] && jwt_key_moved && ! compose_names_jwt_path "$OPT.new/local/prod/docker-compose.yml"; then
-    die "coord.env carries no COORD_JWT_SIGNING_KEY but $OPT.new's compose file sets no COORD_JWT_KEY_PATH: coord would mint a new JWT key; $OPT not swapped"
-  fi
-  # After a move, the OLD tree in $OPT may predate the key files: a half-done swap
-  # must not leave it serving. A missing $OPT fails closed (nothing starts from it).
-  if [ -d "$OPT" ] && ! run mv "$OPT" "$OPT.old"; then
-    swap_failed "could not move the current $OPT aside; it is still the OLD tree"
-  fi
-  if ! run mv "$OPT.new" "$OPT"; then
-    swap_failed "could not move $OPT.new into place; $OPT is absent (nothing starts from it) and the old tree is $OPT.old"
-  fi
+  move_keys_and_swap
   if [ "$DRY" = 0 ]; then exec 9>&-; fi
   run rm -rf "$OPT.old"
   say "units"

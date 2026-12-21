@@ -53,7 +53,7 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
-from typing import Callable
+from typing import Callable, Dict, Optional
 
 # (content variable, path variable, file name under the keys dir, compose secret name)
 KEYS: tuple[tuple[str, str, str, str], ...] = (
@@ -238,7 +238,8 @@ def sha(b: bytes) -> str:
 # Oracles: each returns name -> sha256 hex (or None: absent). Values never leave memory.
 # ---------------------------------------------------------------------------
 
-Oracle = Callable[[], dict[str, str | None]]
+# typing spellings: this alias is evaluated at import, so it must parse on Python < 3.10.
+Oracle = Callable[[], Dict[str, Optional[str]]]
 
 
 def coord_environment_keys(compose_text: str) -> set[str]:
@@ -527,16 +528,20 @@ def move(env_file: str, keys_dir: str, oracles: list[tuple[str, Oracle]],
         if isinstance(e, OSError):
             raise MoveError(f"{type(e).__name__}: {e.strerror or e}; nothing changed") from e
         raise
+    # From here on coord.env IS rewritten: whatever fails is a PostReplaceError
+    # (exit 3, "state is moved"), never a refusal that claims nothing changed.
     try:
         _fsync_dir(os.path.dirname(os.path.abspath(env_file)))
-    except OSError as e:
+        probs = check(env_file, keys_dir)
+        if probs:   # cannot happen after the checks above; say so loudly if it does
+            raise PostReplaceError("coord.env was rewritten but the end state is wrong: " + "; ".join(probs)
+                                   + f" (restore {backup})")
+        say(f"coord.env rewritten without {', '.join(sorted(values))} (0600)")
+    except PostReplaceError:
+        raise
+    except BaseException as e:
         raise PostReplaceError(f"coord.env rewritten; post-replace step failed: {e!r}; "
                                f"state is moved, run --check (backup {backup})") from e
-    probs = check(env_file, keys_dir)
-    if probs:   # cannot happen after the checks above; say so loudly if it does
-        raise PostReplaceError("coord.env was rewritten but the end state is wrong: " + "; ".join(probs)
-                        + f" (restore {backup})")
-    say(f"coord.env rewritten without {', '.join(sorted(values))} (0600)")
     return "moved"
 
 
@@ -573,7 +578,10 @@ def main(argv: list[str]) -> int:
                 oracles.append(("running coord", c))
         move(a.env_file, a.keys_dir, oracles, a.allow_container_drift)
     except PostReplaceError as e:
-        say(f"MOVED, THEN FAILED: {e}")
+        try:
+            say(f"MOVED, THEN FAILED: {e}")
+        except BaseException:  # a stderr with no reader must not turn 3 into a traceback's 1
+            pass
         return 3
     except MoveError as e:
         say(f"REFUSED: {e}")

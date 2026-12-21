@@ -113,6 +113,13 @@ in its log as before the move), delete the `coord.env.pre-pem-move.*` backups:
 each holds all three keys. `move-pem-env-to-files.sh --check` also names any
 `.pem-move.*` / `.coord.env.*` temp file an interrupted run left behind.
 
+All three keys are REQUIRED, the creation App's (`GITHUB_DEV_APP_PRIVATE_KEY`)
+included, although coord itself treats that App as optional: a compose file
+secret cannot be conditional. Retiring the creation App therefore means changing
+both `docker-compose.yml` (its secret and `GITHUB_DEV_APP_PRIVATE_KEY_PATH`) and
+`KEYS` in `scripts/pem_env_move.py`, in one commit; deleting only the key file
+makes every coord deploy refuse (exit 2, nothing changed).
+
 Setting the tunnel token under the lock:
 
 ```bash
