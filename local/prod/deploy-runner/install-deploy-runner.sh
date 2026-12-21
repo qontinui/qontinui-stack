@@ -3,28 +3,30 @@
 # (root). Plan: qontinui-dev-notes plans/2026-12-15-production-moves-off-aws-onto-nilan-by-dump-and-restore.md,
 # Phase 4 / D6.
 #
-#   sudo install-deploy-runner.sh [--only coord|web]   install / update, register, start
+#   sudo install-deploy-runner.sh [--only coord|web|stack]   install / update, register, start
 #   sudo install-deploy-runner.sh --check               read-only verdict
-#   sudo install-deploy-runner.sh --uninstall [--only coord|web]
-#   sudo install-deploy-runner.sh --verify-guard coord|web   (the units' ExecStartPre)
-#        install-deploy-runner.sh --render-hook coord|web    print a rendered hook (no root)
+#   sudo install-deploy-runner.sh --uninstall [--only coord|web|stack]
+#   sudo install-deploy-runner.sh --verify-guard coord|web|stack   (the units' ExecStartPre)
+#        install-deploy-runner.sh --render-hook coord|web|stack    print a rendered hook (no root)
 #
 # Run it from your own account with sudo (`gh` mints the registration token as
-# $SUDO_USER, who needs admin on both repos), from the INSTALLED copy, after
+# $SUDO_USER, who needs admin on all three repos), from the INSTALLED copy, after
 # local/prod/install.sh has put a root-owned deploy.sh in place:
 #   sudo /opt/qontinui-prod/local/prod/deploy-runner/install-deploy-runner.sh
 #
-# WHAT IT MAKES, per service (coord, web):
+# WHAT IT MAKES, per service (coord, web, stack):
 #   repo      qontinui/qontinui-<svc>, a REPO-scoped runner
 #   name      <hostname -s>-prod-deploy-<svc>
 #   labels    self-hosted, qontinui-prod-deploy, qontinui-host-<hostname -s>
 #             (--no-default-labels; the host label is the fleet's routing-dead
 #             host declaration)
 #   user      qontinui-deploy-<svc>: system account with a FIXED uid and gid
-#             (coord 69801, web 69802; see uid_of), shell /usr/sbin/nologin,
-#             home /var/lib/qontinui-prod-deploy/<svc> (0700), member of
-#             `docker` (the ROOTFUL daemon: deploy.sh, as root, must see the
-#             images the job builds) and of nothing else
+#             (coord 69801, web 69802, stack 69803; see uid_of), shell
+#             /usr/sbin/nologin, home /var/lib/qontinui-prod-deploy/<svc>
+#             (0700). coord and web are members of `docker` (the ROOTFUL
+#             daemon: deploy.sh, as root, must see the images the job builds)
+#             and of nothing else; stack builds no image and is a member of
+#             nothing (groups_of)
 #   runner    /opt/qontinui-prod-deploy/<svc>, root:qontinui-deploy-<svc> 1770
 #             (sticky): the user can create .runner, .credentials, _diag, _work;
 #             it cannot replace root's files -- the runner package (bin/,
@@ -37,14 +39,17 @@
 #             admits:
 #               coord: qontinui/qontinui-coord/.github/workflows/deploy-coord.yml@refs/heads/main
 #               web:   qontinui/qontinui-web/.github/workflows/deploy-web.yml@refs/heads/main
+#               stack: qontinui/qontinui-stack/.github/workflows/deploy-stack.yml@refs/heads/main
 #             named twice: the root-owned .env and the unit's Environment=.
 #   unit      qontinui-prod-deploy-runner@<svc>.service (prod.slice); its
 #             ExecStartPre=+ runs --verify-guard, so the runner never listens
 #             unless the hook, .env and .path are intact.
 #   sudo      /etc/sudoers.d/qontinui-prod-deploy (this directory's `sudoers`,
 #             0440, `visudo -cf` checked before it is moved into place):
-#             NOPASSWD for exactly `deploy.sh <svc> <40 hex>`, by sudo regex
-#             (sudo >= 1.9.10 is required and checked).
+#             NOPASSWD for exactly `deploy.sh <svc> <40 hex>` (coord, web) and
+#             `apply.sh <40 hex>` (stack: apply a landed qontinui-stack
+#             commit, scripts/apply.sh), by sudo regex (sudo >= 1.9.10 is
+#             required and checked).
 #
 # WHY THE HOOK IS THE BOUNDARY. A repo-scoped runner takes a job from any
 # workflow on any branch of its repo that names its labels, and its user is
@@ -83,7 +88,7 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-SERVICES=(coord web)
+SERVICES=(coord web stack)
 LABEL=qontinui-prod-deploy
 ROOT=/opt/qontinui-prod-deploy
 LIB=/usr/local/lib/qontinui-prod-deploy
@@ -92,6 +97,7 @@ CACHE=/var/cache/qontinui-prod-deploy
 UNIT_FILE=/etc/systemd/system/qontinui-prod-deploy-runner@.service
 SUDOERS=/etc/sudoers.d/qontinui-prod-deploy
 DEPLOY_SH=/opt/qontinui-prod/local/prod/scripts/deploy.sh
+APPLY_SH=/opt/qontinui-prod/local/prod/scripts/apply.sh
 RUNNER_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
 SUDO_MIN=1.9.10
 # The runner release, PINNED (not "latest": this account is root-equivalent on
@@ -103,7 +109,7 @@ RUNNER_VERSION=2.339.0
 RUNNER_SHA256=f0838d46be1acab720e7d01fdb60ff7b3b5b6c763c3de9d045aadfcbbb4a1599
 
 repo_of() { echo "qontinui/qontinui-$1"; }
-workflow_of() { case "$1" in coord) echo deploy-coord.yml ;; web) echo deploy-web.yml ;; esac; }
+workflow_of() { case "$1" in coord) echo deploy-coord.yml ;; web) echo deploy-web.yml ;; stack) echo deploy-stack.yml ;; esac; }
 wfref_of() { echo "$(repo_of "$1")/.github/workflows/$(workflow_of "$1")@refs/heads/main"; }
 user_of() { echo "qontinui-deploy-$1"; }
 # uid_of <svc>: the runner user's FIXED uid, used as its gid too. Not left to
@@ -114,14 +120,20 @@ user_of() { echo "qontinui-deploy-$1"; }
 # 69801.. sits above login.defs' UID_MAX (60000), below every /etc/subuid range
 # (100000..), and clear of the uids images commonly use. uid_free refuses one
 # that is in use anyway, and no kill here selects by uid (see stop_runner).
-uid_of() { case "$1" in coord) echo 69801 ;; web) echo 69802 ;; esac; }
+uid_of() { case "$1" in coord) echo 69801 ;; web) echo 69802 ;; stack) echo 69803 ;; esac; }
+# groups_of <svc>: the user's ONLY supplementary group(s). coord and web build
+# images on the rootful daemon, which deploy.sh (root) then runs; stack builds
+# nothing and only runs `sudo apply.sh <sha>`, so it gets no docker access.
+groups_of() { case "$1" in coord|web) echo docker ;; stack) echo "" ;; esac; }
+# rule_of <svc>: the one command line `sudo -l -U <user>` must list.
+rule_of() { case "$1" in coord|web) echo "(root) NOPASSWD: $DEPLOY_SH ^$1 [0-9a-f]{40}\$" ;; stack) echo "(root) NOPASSWD: $APPLY_SH ^[0-9a-f]{40}\$" ;; esac; }
 dir_of() { echo "$ROOT/$1"; }
 hook_of() { echo "$LIB/job-started-$1.sh"; }
 unit_of() { echo "qontinui-prod-deploy-runner@$1.service"; }
 host_short() { hostname -s | tr '[:upper:]' '[:lower:]'; }
 name_of() { echo "$(host_short)-prod-deploy-$1"; }
 env_content() { printf 'LANG=C.UTF-8\nACTIONS_RUNNER_HOOK_JOB_STARTED=%s' "$(hook_of "$1")"; }
-is_service() { case "$1" in coord|web) return 0 ;; *) return 1 ;; esac; }
+is_service() { case "$1" in coord|web|stack) return 0 ;; *) return 1 ;; esac; }
 
 die() { echo "install-deploy-runner: $*" >&2; exit 2; }        # nothing changed yet
 fail() { echo "install-deploy-runner: $*" >&2; exit 1; }       # after a change
@@ -365,9 +377,9 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --check) MODE=check ;;
     --uninstall) MODE=uninstall ;;
-    --only) is_service "${2:-}" || die "--only takes coord or web"; ONLY=$2; shift ;;
-    --verify-guard) is_service "${2:-}" || die "--verify-guard takes coord or web"; MODE=verify; ONLY=$2; shift ;;
-    --render-hook) is_service "${2:-}" || die "--render-hook takes coord or web"; MODE=render; ONLY=$2; shift ;;
+    --only) is_service "${2:-}" || die "--only takes coord, web or stack"; ONLY=$2; shift ;;
+    --verify-guard) is_service "${2:-}" || die "--verify-guard takes coord, web or stack"; MODE=verify; ONLY=$2; shift ;;
+    --render-hook) is_service "${2:-}" || die "--render-hook takes coord, web or stack"; MODE=render; ONLY=$2; shift ;;
     --root-safe) [ -n "${2:-}" ] || die "--root-safe takes a path"; MODE=rootsafe; RS_PATH=$2; shift ;;   # tests
     -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
     *) die "unknown argument $1" ;;
@@ -409,6 +421,8 @@ if [ "$MODE" = check ]; then
   else bad "$SUDOERS missing, different from this checkout, not root 0440, or rejected by visudo"; fi
   if root_safe "$DEPLOY_SH"; then ok "$DEPLOY_SH and its directories are root-owned and unwritable"
   else bad "$DEPLOY_SH (or a directory above it) is missing or writable by a non-root user: re-run local/prod/install.sh"; fi
+  if root_safe "$APPLY_SH"; then ok "$APPLY_SH and its directories are root-owned and unwritable"
+  else bad "$APPLY_SH (or a directory above it) is missing or writable by a non-root user: re-run local/prod/install.sh"; fi
   if cmp -s "$HERE/qontinui-prod-deploy-runner@.service" "$UNIT_FILE"; then ok "unit template matches this checkout"; else bad "unit template missing or differs"; fi
   if root_safe "$LIB/install-deploy-runner.sh" && cmp -s "$0" "$LIB/install-deploy-runner.sh"; then ok "$LIB/install-deploy-runner.sh (ExecStartPre) matches this script"
   else bad "$LIB/install-deploy-runner.sh missing, not root-safe, or differs from this script"; fi
@@ -420,9 +434,10 @@ if [ "$MODE" = check ]; then
     if id "$u" >/dev/null 2>&1; then
       groups_=$(id -nG "$u")
       shell_=$(getent passwd "$u" | cut -d: -f7)
-      if [ "$shell_" = /usr/sbin/nologin ] && [ "$groups_" = "$u docker" ]; then
-        ok "$svc: user $u (nologin; groups exactly $u docker)"
-      else bad "$svc: user $u shell '$shell_' groups '$groups_' (want /usr/sbin/nologin and exactly '$u docker')"; fi
+      g_=$(groups_of "$svc"); want_groups="$u${g_:+ $g_}"
+      if [ "$shell_" = /usr/sbin/nologin ] && [ "$groups_" = "$want_groups" ]; then
+        ok "$svc: user $u (nologin; groups exactly $want_groups)"
+      else bad "$svc: user $u shell '$shell_' groups '$groups_' (want /usr/sbin/nologin and exactly '$want_groups')"; fi
       if [ "$(id -u "$u")" = "$(uid_of "$svc")" ] && [ "$(id -g "$u")" = "$(uid_of "$svc")" ]; then ok "$svc: $u has the fixed uid/gid $(uid_of "$svc")"
       else bad "$svc: $u is uid $(id -u "$u") gid $(id -g "$u"), not the fixed $(uid_of "$svc") (re-run the installer to move it)"; fi
       fp=$(foreign_procs "$svc")
@@ -433,8 +448,8 @@ if [ "$MODE" = check ]; then
     # `|| cmds=`: a missing user makes sudo -l fail, and under pipefail that would end --check
     # here, before the remaining rows print. The empty value then reports the row as bad.
     cmds=$(sudo -l -U "$u" 2>/dev/null | awk '/may run the following commands/ {on=1; next} on && NF {sub(/^[ \t]+/, ""); print}') || cmds=
-    if [ "$cmds" = "(root) NOPASSWD: $DEPLOY_SH ^$svc [0-9a-f]{40}\$" ]; then ok "$svc: sudo -l -U $u lists exactly one command, the deploy.sh $svc rule"
-    else bad "$svc: sudo -l -U $u lists '$(printf '%s' "$cmds" | tr '\n' ';')', not exactly the deploy.sh $svc <40 hex> rule"; fi
+    if [ "$cmds" = "$(rule_of "$svc")" ]; then ok "$svc: sudo -l -U $u lists exactly one command, its rule: $(rule_of "$svc")"
+    else bad "$svc: sudo -l -U $u lists '$(printf '%s' "$cmds" | tr '\n' ';')', not exactly the one rule '$(rule_of "$svc")'"; fi
     vf="$(dir_of "$svc")/.qontinui-runner-version"
     if [ -f "$vf" ] && [ "$(stat -c %u "$vf")" = 0 ] && [ "$(cat "$vf")" = "$RUNNER_VERSION" ]; then ok "$svc: runner package $RUNNER_VERSION (the pinned release)"
     else bad "$svc: runner package is '$(cat "$vf" 2>/dev/null || echo none)', not the pinned $RUNNER_VERSION (re-run the installer)"; fi
@@ -511,6 +526,7 @@ getent group docker >/dev/null || die "no docker group (the rootful daemon's soc
 v=$(sudo_version)
 { [ -n "$v" ] && version_ge "$v" "$SUDO_MIN"; } || die "sudo ${v:-UNKNOWN} is older than $SUDO_MIN: the regex argument rule would not parse"
 root_safe "$DEPLOY_SH" || die "$DEPLOY_SH (or a directory above it) is missing or writable by a non-root user: run local/prod/install.sh first"
+root_safe "$APPLY_SH" || die "$APPLY_SH (or a directory above it) is missing or writable by a non-root user: run local/prod/install.sh first"
 verify_path || die "a directory of the runner PATH $RUNNER_PATH is not root-owned and unwritable"
 visudo -cf "$HERE/sudoers" >/dev/null || die "$HERE/sudoers does not parse (visudo -cf)"
 for svc in "${SERVICES[@]}"; do render_hook "$svc" >/dev/null; done
@@ -569,7 +585,7 @@ for svc in "${SERVICES[@]}"; do
   say "$svc: user $u"
   ensure_user "$svc"
   { [ "$(id -u "$u")" != 0 ] && [ "$(id -u "$u")" != "$OP_UID" ]; } || fail "$u resolves to root or the operator"
-  usermod -s /usr/sbin/nologin -G docker "$u"   # exactly docker as a supplementary group
+  usermod -s /usr/sbin/nologin -G "$(groups_of "$svc")" "$u"   # exactly groups_of as supplementary groups (none for stack)
   install -d -m 0700 -o "$u" -g "$u" "$h"
   GID_=$(id -g "$u")
 

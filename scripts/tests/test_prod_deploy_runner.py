@@ -43,11 +43,14 @@ HOOK = DR / "job-started.sh"
 SUDOERS = (DR / "sudoers").read_text(encoding="utf-8")
 UNIT = (DR / "qontinui-prod-deploy-runner@.service").read_text(encoding="utf-8")
 DEPLOY = PROD / "scripts" / "deploy.sh"
+APPLY = PROD / "scripts" / "apply.sh"
+WORKFLOW = REPO / ".github" / "workflows" / "deploy-stack.yml"
 BASH = shutil.which("bash")
 
 REF = {
     "coord": "qontinui/qontinui-coord/.github/workflows/deploy-coord.yml@refs/heads/main",
     "web": "qontinui/qontinui-web/.github/workflows/deploy-web.yml@refs/heads/main",
+    "stack": "qontinui/qontinui-stack/.github/workflows/deploy-stack.yml@refs/heads/main",
 }
 SHA = "0123456789abcdef0123456789abcdef01234567"
 
@@ -64,7 +67,7 @@ class Hook(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.tmp = Path(tempfile.mkdtemp())
-        for svc in ("coord", "web"):
+        for svc in ("coord", "web", "stack"):
             r = bash([INSTALLER.as_posix(), "--render-hook", svc])
             assert r.returncode == 0, r.stderr
             p = cls.tmp / f"job-started-{svc}.sh"
@@ -115,6 +118,13 @@ class Hook(unittest.TestCase):
                 ("coord's ref", coord),
                 ("branch", web.replace("@refs/heads/main", "@refs/heads/x")),
                 ("migrate.yml", web.replace("deploy-web.yml", "migrate.yml")),
+            ],
+            "stack": [
+                ("coord's ref", coord),
+                ("ci", REF["stack"].replace("deploy-stack.yml", "qontinui-ci.yml")),
+                ("branch", REF["stack"].replace("@refs/heads/main", "@refs/heads/deploy")),
+                ("pull request", REF["stack"].replace("@refs/heads/main", "@refs/pull/9/merge")),
+                ("fork", REF["stack"].replace("qontinui/qontinui-stack", "evil/qontinui-stack")),
             ],
         }
         for svc, rows in cases.items():
@@ -169,12 +179,13 @@ def sudo_admits(rule: tuple[str, str], command: str, args: list[str]) -> bool:
 
 class Sudoers(unittest.TestCase):
     D = "/opt/qontinui-prod/local/prod/scripts/deploy.sh"
+    A = "/opt/qontinui-prod/local/prod/scripts/apply.sh"
 
     def test_one_rule_per_user_for_deploy_sh_only(self) -> None:
         rules = sudoers_rules()
-        self.assertEqual(set(rules), {"qontinui-deploy-coord", "qontinui-deploy-web"})
-        for path, rx in rules.values():
-            self.assertEqual(path, self.D)
+        self.assertEqual(set(rules), {"qontinui-deploy-coord", "qontinui-deploy-web", "qontinui-deploy-stack"})
+        for user, (path, rx) in rules.items():
+            self.assertEqual(path, self.A if user == "qontinui-deploy-stack" else self.D)
             self.assertTrue(rx.startswith("^") and rx.endswith("$"), rx)
         for line in SUDOERS.splitlines():
             if not line.startswith("#"):
@@ -198,6 +209,17 @@ class Sudoers(unittest.TestCase):
         # it (sudo 1.9.16p2 in the container run named in the module docstring);
         # deploy.sh then refuses it with exit 2 (test_preconditions_exit_2...).
         self.assertTrue(sudo_admits(c, self.D, [f"coord {SHA}"]))
+
+    def test_stack_may_run_apply_sh_with_one_sha_only(self) -> None:
+        rules = sudoers_rules()
+        s, c = rules["qontinui-deploy-stack"], rules["qontinui-deploy-coord"]
+        self.assertTrue(sudo_admits(s, self.A, [SHA]))
+        for rule, cmd, args in [
+            (s, self.D, ["coord", SHA]), (s, self.A, ["coord", SHA]), (s, self.A, [SHA, SHA]),
+            (s, self.A, [SHA + "0"]), (s, self.A, [SHA.upper()]), (s, self.A, []),
+            (s, self.A, [f"{SHA} --x"]), (s, "/bin/sh", ["-c", "id"]), (c, self.A, [SHA]),
+        ]:
+            self.assertFalse(sudo_admits(rule, cmd, args), (cmd, args))
 
     @staticmethod
     def regex_capable_visudo() -> tuple[str | None, list[str]]:
@@ -279,7 +301,8 @@ class Unit(unittest.TestCase):
     def test_installer_paths_agree_with_the_unit(self) -> None:
         text = INSTALLER.read_text(encoding="utf-8")
         for line in ("LIB=/usr/local/lib/qontinui-prod-deploy", "ROOT=/opt/qontinui-prod-deploy",
-                     "DEPLOY_SH=/opt/qontinui-prod/local/prod/scripts/deploy.sh"):
+                     "DEPLOY_SH=/opt/qontinui-prod/local/prod/scripts/deploy.sh",
+                     "APPLY_SH=/opt/qontinui-prod/local/prod/scripts/apply.sh"):
             self.assertIn(line, text)
         path = re.search(r"(?m)^RUNNER_PATH=(\S+)$", text).group(1)
         self.assertIn(f"Environment=PATH={path}", UNIT)
@@ -335,9 +358,9 @@ class RunnerUser(unittest.TestCase):
         self.assertIn('ensure_user "$svc"', self.TEXT)
 
     def test_fixed_uids_avoid_the_system_and_subordinate_ranges(self) -> None:
-        uids = [int(u) for u in re.findall(r"(?:coord|web)\) echo (\d+) ;;", installer_functions("uid_of"))]
-        self.assertEqual(len(uids), 2)
-        self.assertEqual(len(set(uids)), 2)
+        uids = [int(u) for u in re.findall(r"(?:coord|web|stack)\) echo (\d+) ;;", installer_functions("uid_of"))]
+        self.assertEqual(len(uids), 3)
+        self.assertEqual(len(set(uids)), 3)
         for u in uids:
             self.assertGreater(u, 60000, "above login.defs UID_MAX, out of useradd's reach")
             self.assertLess(u, 100000, "below every /etc/subuid range (100000..)")
@@ -725,3 +748,57 @@ class DeployBehaviour(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StackLane(unittest.TestCase):
+    """deploy-stack.yml -> sudo apply.sh: the three files that must agree.
+
+    Plan 2026-12-21-a-landed-qontinui-stack-local-prod-change-reaches-production-
+    without-anyone-running-it, Phase 1. The hook admits the workflow, the
+    workflow calls exactly the sudoers path with one sha, and apply.sh's exit
+    codes are the ones the workflow branches on.
+    """
+
+    WF = WORKFLOW.read_text(encoding="utf-8")
+    AP = APPLY.read_text(encoding="utf-8")
+
+    def test_workflow_calls_exactly_the_sudoers_command(self) -> None:
+        path, _ = sudoers_rules()["qontinui-deploy-stack"]
+        self.assertIn(f'sudo -n {path} "$SHA"', self.WF)
+        self.assertEqual(REF["stack"].split("@")[0], "qontinui/qontinui-stack/.github/workflows/" + WORKFLOW.name)
+
+    def test_apply_job_runs_on_the_deploy_pool_with_no_token(self) -> None:
+        apply_job = self.WF.split("\n  apply:\n", 1)[1]
+        self.assertIn("runs-on: [self-hosted, qontinui-prod-deploy]", apply_job)
+        self.assertIn("permissions: {}", apply_job)
+        self.assertNotIn("actions/checkout", self.WF, "the apply clones for itself, as root")
+
+    def test_gate_trusts_only_main_push_ci(self) -> None:
+        for frag in ("github.event.workflow_run.event == 'push'",
+                     "github.event.workflow_run.head_branch == 'main'",
+                     "github.event.workflow_run.head_repository.full_name == 'qontinui/qontinui-stack'",
+                     "github.event.workflow_run.conclusion == 'success'"):
+            self.assertIn(frag, self.WF)
+
+    def test_exit_codes_agree(self) -> None:
+        documented = set(re.findall(r"(?m)^#   (\d) ", self.AP))
+        self.assertEqual(documented, {"0", "1", "2", "3", "7", "8", "9"})
+        for code in ("0", "8", "9"):
+            self.assertRegex(self.WF, rf"(?m)^\s+{code}\)")
+        self.assertIn("3|7)", self.WF)
+
+    def test_apply_refuses_a_sha_that_is_not_main_head(self) -> None:
+        self.assertIn('if [ "$head" != "$SHA" ]; then', self.AP)
+        self.assertIn("return 9", self.AP)
+
+    def test_apply_needs_one_full_sha(self) -> None:
+        r = bash([APPLY.as_posix(), "abc"])
+        self.assertEqual(r.returncode, 2)
+        r = bash([APPLY.as_posix(), SHA, "x"])
+        self.assertEqual(r.returncode, 2)
+
+    def test_stack_runner_user_gets_no_docker(self) -> None:
+        f = installer_functions("groups_of")
+        self.assertIn("coord|web) echo docker ;;", f)
+        self.assertIn('stack) echo "" ;;', f)
+        self.assertIn('-G "$(groups_of "$svc")"', INSTALLER.read_text(encoding="utf-8"))

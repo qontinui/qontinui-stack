@@ -1,0 +1,293 @@
+#!/usr/bin/env bash
+# NILAN (root): apply a LANDED qontinui-stack commit's local/prod config to this
+# host -- install it into /opt/qontinui-prod, recreate every service whose
+# config it changed, verify, and put the previous commit back on failure.
+#
+#   apply.sh <40-hex sha>
+#   APPLY_DRY_RUN=1 apply.sh <sha>   steps 1-4 only: print what would change,
+#                                    change nothing (sudo's env_reset keeps the
+#                                    deploy runner from setting it)
+#
+# Plan: qontinui-dev-notes plans/2026-12-21-a-landed-qontinui-stack-local-prod-change-reaches-production-without-anyone-running-it.md
+# (Phase 1). The caller is .github/workflows/deploy-stack.yml on the stack's
+# production-deploy runner, through sudo (deploy-runner/sudoers admits exactly
+# `apply.sh <40 hex>` for qontinui-deploy-stack). That workflow runs only on
+# main (the runner's job-started hook admits nothing else) and only once every
+# check run on <sha> passed. The installed copy of THIS script (the previous
+# commit's, root-owned) is what sudo runs; it then runs <sha>'s own install.sh
+# from a fresh root-owned clone, which is main's code ("main is trusted", as on
+# every other path to production). By hand it is the same command:
+#   sudo /opt/qontinui-prod/local/prod/scripts/apply.sh <sha>
+#
+# Steps, each refusing before the next:
+#   1. Root, /data/prod/SERVING present, one run at a time (this script's lock,
+#      and qontinui-claude-config's stack-prod-apply.sh hand path is refused
+#      while it holds /tmp/stack-prod-apply.lock).
+#   2. A fresh clone; <sha> must be origin/main's HEAD now. An older sha is
+#      SUPERSEDED (exit 9, nothing changed): the run for the newer head applies
+#      it, and a re-run of an old workflow run can never roll /opt backwards.
+#   3. The rollback target: /opt's stamp (INSTALLED_FROM) is a clean commit on
+#      the remote, and /opt's tree equals it (install.sh --check
+#      --expect-commit). /opt already at <sha> is exit 0 with nothing to do.
+#   4. Which services <old>..<sha> changes: a service's compose block, a file it
+#      reads (env_file, bind mount) or its build context. coord, web (with its
+#      migrator) and edge are recreated here; anything else -- another service,
+#      a removed one, a host file install.sh lays down that nothing here
+#      restarts (systemd/, deploy-runner/, backup/) -- is NAMED (exit 8).
+#   5. install.sh from the clone, then both --expect-commit rows must be OK.
+#   6. Each changed service in turn, under the deploy lock: coord and web via
+#      deploy.sh on their CURRENT tag (web also runs `alembic upgrade head`, as
+#      every web deploy does), rolling forward if a peer deploy moved the tag
+#      meanwhile; edge recreated from /opt's compose and proved by the sha256 of
+#      the Caddyfile it mounts and by coord's and web's routes answering
+#      through it.
+#   7. On any failure the previous commit is re-installed and every service
+#      this run touched is recreated on it again.
+#
+# OUTPUT goes to /data/prod/logs/stack-apply/<time>-<sha12>.log and is printed
+# at the end. SIGPIPE is ignored: a cancelled job kills sudo and its reader but
+# not this root process (deploy.sh's header has the measurement), so it runs to
+# its end -- applied, or put back -- instead of stopping half-way.
+#
+# Exit codes -- the workflow relies on each:
+#   0 applied and verified (or /opt was already at <sha>)
+#   1 failed after the host changed and was NOT fully put back; the FAIL line
+#     says which part. Read the log and /data/prod/logs/deploys.log
+#   2 usage, or refused before anything on the host changed
+#   3 the new config did not come up healthy; the previous commit is
+#     re-installed and the touched services are healthy on it (NOT live)
+#   7 install.sh or its check failed before any service was recreated; the
+#     previous commit is re-installed (NOT live)
+#   8 installed and every recreatable changed service verified, but the PENDING
+#     line names what this script cannot restart: carrying those live is a
+#     change to this script (or a host step), never a hand-off
+#   9 superseded: <sha> is no longer origin/main's head; nothing changed
+set -uo pipefail
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+SHA="${1:-}"
+[ $# = 1 ] && [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "usage: apply.sh <40-hex sha>" >&2; exit 2; }
+[ "$(id -u)" = 0 ] || { echo "apply.sh: run as root (sudo)" >&2; exit 2; }
+
+OPT=/opt/qontinui-prod
+DEPLOY_LOCK=/run/qontinui-prod-deploy.lock
+LOCK=/run/qontinui-stack-apply.lock
+HAND_LOCK=/tmp/stack-prod-apply.lock
+LOGDIR=/data/prod/logs/stack-apply
+REMOTE=https://github.com/qontinui/qontinui-stack.git
+
+main() {
+  exec </dev/null
+  test -e /data/prod/SERVING || { echo "FAIL /data/prod/SERVING is absent: this host is not serving production"; return 2; }
+  # 0644 so the non-root hand path can open it read-only and see it held.
+  ( umask 022; : >>"$LOCK" ) || { echo "FAIL cannot create $LOCK"; return 2; }
+  exec 8<"$LOCK"; flock -n 8 || { echo "FAIL another apply.sh is running on this host"; return 2; }
+  # Read-only: fs.protected_regular forbids root an O_CREAT open of another
+  # user's file in /tmp, and a read fd is enough for flock.
+  if [ -e "$HAND_LOCK" ]; then
+    exec 7<"$HAND_LOCK" && flock -n 7 || { echo "FAIL a stack-prod-apply.sh (hand path) is running on this host"; return 2; }
+  fi
+
+  tmp="$(mktemp -d /tmp/stack-apply.XXXXXX)"; trap 'rm -rf "${tmp:-}"' EXIT
+  git clone --quiet "$REMOTE" "$tmp/s" || { echo "FAIL clone of $REMOTE"; return 2; }
+  local head; head="$(git -C "$tmp/s" rev-parse refs/remotes/origin/main)" || { echo "FAIL origin/main unreadable"; return 2; }
+  if [ "$head" != "$SHA" ]; then
+    git -C "$tmp/s" merge-base --is-ancestor "$SHA" "$head" 2>/dev/null ||
+      { echo "FAIL $SHA is not on origin/main: refusing"; return 2; }
+    echo "SUPERSEDED $SHA is behind origin/main ($head): the run for the newer head applies it"; return 9
+  fi
+  git -C "$tmp/s" checkout --quiet --detach "$SHA" || { echo "FAIL checkout $SHA"; return 2; }
+
+  # The rollback target, proved before anything changes.
+  local old; old="$(head -1 "$OPT/INSTALLED_FROM" 2>/dev/null || true)"
+  [[ "$old" =~ ^[0-9a-f]{40}$ ]] && git -C "$tmp/s" cat-file -e "$old^{commit}" 2>/dev/null ||
+    { echo "FAIL $OPT was installed from '${old:-UNKNOWN}', not a clean commit on the remote: no rollback target, refusing"; return 2; }
+  is_installed() {
+    printf '%s\n' "$1" | grep -qxF "OK   $OPT was installed from $2" &&
+      printf '%s\n' "$1" | grep -qxF "OK   $OPT/local/prod and $OPT/object-store equal $2"
+  }
+  check() { bash "$tmp/s/local/prod/install.sh" --check --expect-commit "$1" 2>&1; }
+  local pre; pre="$(check "$old")"
+  if [ "$old" = "$SHA" ]; then
+    is_installed "$pre" "$SHA" || { echo "FAIL $OPT is stamped $SHA but its tree differs (hand-edited?)"; return 2; }
+    echo "OK   $OPT is already installed from $SHA: nothing to apply"; return 0
+  fi
+  is_installed "$pre" "$old" ||
+    { echo "FAIL $OPT does not equal its stamp $old (hand-edited since its install?): no clean rollback target, refusing"; return 2; }
+  echo "INFO $OPT is installed from $old (the rollback target)"
+
+  # Which services does old..SHA change?
+  git -C "$tmp/s" worktree add --quiet --detach "$tmp/o" "$old" 2>/dev/null || { echo "FAIL could not check out $old to compare"; return 2; }
+  local x
+  for x in o s; do
+    docker compose -f "$tmp/$x/local/prod/docker-compose.yml" --profile '*' config --no-interpolate --format json >"$tmp/$x.json" 2>/dev/null ||
+      { echo "FAIL docker compose config failed at the $x side: the changed services are UNKNOWN"; return 2; }
+  done
+  git -C "$tmp/s" diff --name-only "$old" "$SHA" >"$tmp/changed.txt"
+  local changed
+  changed="$(python3 - "$tmp" <<'PY'
+import json, os, sys
+tmp = sys.argv[1]
+def load(side):
+    raw = open(os.path.join(tmp, side + ".json")).read().replace(os.path.join(tmp, side), "REPO")
+    return json.loads(raw).get("services", {})
+old, new = load("o"), load("s")
+changed = {l.strip() for l in open(os.path.join(tmp, "changed.txt")) if l.strip()}
+def reads(block):
+    out = []
+    for e in block.get("env_file") or []:
+        out.append(e if isinstance(e, str) else e.get("path", ""))
+    for v in block.get("volumes") or []:
+        if isinstance(v, dict) and v.get("type") == "bind":
+            out.append(v.get("source", ""))
+    b = block.get("build")
+    ctx = b.get("context", "") if isinstance(b, dict) else ""
+    files = [p[len("REPO/"):] for p in out if p.startswith("REPO/")]
+    return files, (ctx[len("REPO/"):] + "/") if ctx.startswith("REPO/") else None
+def touched(block):
+    files, ctx = reads(block)
+    return any(p in changed for p in files) or (ctx is not None and any(c.startswith(ctx) for c in changed))
+hit = sorted(k for k in new if old.get(k) != new[k] or touched(new[k]))
+gone = ["removed:" + k for k in sorted(old) if k not in new]
+host = ["host:" + c for c in sorted(changed)
+        if c.startswith(("local/prod/systemd/", "local/prod/deploy-runner/", "local/prod/backup/"))]
+print(" ".join(hit + gone + host))
+PY
+)" || { echo "FAIL the changed-service comparison failed: UNKNOWN"; return 2; }
+  # Recreated here, in this order; migrator rides with web; the rest is PENDING.
+  local svcs=() pending=() c
+  for c in coord web edge; do
+    case " $changed " in *" $c "*) svcs+=("$c") ;; esac
+  done
+  case " $changed " in *" migrator "*) case " ${svcs[*]} " in *" web "*) ;; *) svcs+=(web) ;; esac ;; esac
+  local ids
+  for c in $changed; do
+    case "$c" in
+      coord|web|edge|migrator) ;;
+      # A removed service is pending only while a container of it exists (a
+      # removed one-shot profile service, e.g. envcheck-*, has none to stop).
+      removed:*)
+        ids="$(docker ps -aq --filter "label=com.docker.compose.service=${c#removed:}" 2>/dev/null)" || ids=UNKNOWN
+        if [ -n "$ids" ]; then pending+=("$c"); else echo "INFO $c: no container of it exists, nothing to stop"; fi ;;
+      *) pending+=("$c") ;;
+    esac
+  done
+  echo "INFO changed by $old..$SHA: ${changed:-nothing}; recreating: ${svcs[*]:-none}; pending: ${pending[*]:-none}"
+  if [ "${APPLY_DRY_RUN:-}" = 1 ]; then echo "OK   dry run: nothing changed"; return 0; fi
+
+  install_from() {   # install_from <ref>: check out <ref> in the clone and install it
+    git -C "$tmp/s" checkout --quiet --detach "$1" || return 1
+    bash "$tmp/s/local/prod/install.sh" >>"$tmp/install.log" 2>&1; local r=$?
+    tail -3 "$tmp/install.log" | sed 's/^/INFO install.sh: /'
+    [ "$r" = 0 ] && is_installed "$(check "$1")" "$1"
+  }
+  local done_=()
+  revert() {   # the previous commit back in /opt, and every touched service on it
+    echo "INFO reverting: re-installing $old"
+    install_from "$old" || { echo "FAIL could not re-install $old"; return 1; }
+    local s
+    for s in "${done_[@]+"${done_[@]}"}"; do
+      recreate "$s" || { echo "FAIL $s did not come back healthy on $old"; return 1; }
+    done
+    echo "INFO $OPT is back on $old; touched services healthy on it: ${done_[*]:-none}"
+  }
+
+  install_from "$SHA" || { echo "FAIL install of $SHA"; revert || return 1; return 7; }
+  echo "OK   $OPT installed from $SHA"
+
+  local s
+  for s in "${svcs[@]+"${svcs[@]}"}"; do
+    done_+=("$s")
+    if ! recreate "$s"; then
+      echo "FAIL $s is not healthy on $SHA's config"
+      revert || return 1
+      return 3
+    fi
+  done
+  is_installed "$(check "$SHA")" "$SHA" || { echo "FAIL $OPT moved off $SHA during this run"; return 1; }
+  if [ "${#pending[@]}" -gt 0 ]; then
+    echo "PENDING ${pending[*]}"
+    echo "INFO installed $SHA and recreated ${svcs[*]:-nothing}; NOT recreated by this script: ${pending[*]}"
+    return 8
+  fi
+  echo "OK   applied $SHA; recreated ${svcs[*]:-nothing}"
+  return 0
+}
+
+# recreate <svc>: put <svc> on /opt's current compose and prove it healthy.
+recreate() {
+  case "$1" in
+    edge) recreate_edge ;;
+    coord|web) recreate_tagged "$1" ;;
+    *) echo "FAIL no recreate arm for $1"; return 1 ;;
+  esac
+}
+
+recreate_edge() {
+  # Under the deploy lock, so no deploy.sh is probing through the edge meanwhile.
+  [ -e "$DEPLOY_LOCK" ] || : >>"$DEPLOY_LOCK"
+  exec 9<"$DEPLOY_LOCK" && flock -w 900 9 || { echo "FAIL the deploy lock stayed held for 15 min"; return 1; }
+  local r=0 want got h i
+  docker compose -f "$OPT/local/prod/docker-compose.yml" --env-file /data/prod/secrets/compose.env \
+    up -d --no-deps --force-recreate edge >>"$tmp/edge.log" 2>&1 || { echo "FAIL docker compose up edge"; tail -3 "$tmp/edge.log"; r=1; }
+  if [ "$r" = 0 ]; then
+    want="$(sha256sum "$OPT/local/prod/Caddyfile" | cut -d' ' -f1)"
+    got="$(docker exec qontinui-prod-edge sha256sum /etc/caddy/Caddyfile 2>/dev/null | cut -d' ' -f1)"
+    if [ -z "$want" ] || [ "$got" != "$want" ]; then echo "FAIL qontinui-prod-edge does not mount $OPT/local/prod/Caddyfile's bytes"; r=1; fi
+  fi
+  if [ "$r" = 0 ]; then
+    for h in "coord.qontinui.io /livez" "api.qontinui.io /api/v1/health/live"; do
+      for i in $(seq 1 36); do
+        curl -fsS -o /dev/null --max-time 5 -H "Host: ${h% *}" "http://127.0.0.1:8080${h#* }" && break
+        [ "$i" = 36 ] && { echo "FAIL ${h% *}${h#* } did not answer through the edge"; r=1; break 2; }
+        sleep 5
+      done
+    done
+  fi
+  exec 9<&-
+  [ "$r" = 0 ] && echo "OK   qontinui-prod-edge mounts $OPT's Caddyfile ($want) and both routes answer"
+  return "$r"
+}
+
+tag_of() { sed -n "s/^$1=//p" | tr -d '"' | head -1; }
+
+recreate_tagged() {
+  local svc=$1 var tags tag mtag dout rc was
+  var="$(printf '%s' "$svc" | tr a-z A-Z)_TAG"
+  # Read under the deploy lock, so never mid-roll; a deploy queued on it can
+  # still slip in before deploy.sh takes it, and is rolled forward to below.
+  tags="$(flock -w 900 "$DEPLOY_LOCK" grep -E "^(${var}|MIGRATOR_TAG)=" /data/prod/secrets/compose.env)" ||
+    { echo "FAIL the deploy lock stayed held for 15 min, or the tags are unreadable"; return 1; }
+  tag="$(printf '%s\n' "$tags" | tag_of "$var")"
+  [[ "$tag" =~ ^[0-9a-f]{40}$ ]] || { echo "FAIL current $var unreadable"; return 1; }
+  local args=("$svc" "$tag")
+  if [ "$svc" = web ]; then
+    mtag="$(printf '%s\n' "$tags" | tag_of MIGRATOR_TAG)"
+    [[ "$mtag" =~ ^[0-9a-f]{40}$ ]] || { echo "FAIL current MIGRATOR_TAG unreadable"; return 1; }
+    args+=(--migrator-tag "$mtag")
+  fi
+  echo "INFO recreating $svc on its current tag $tag"
+  dout="$("$OPT/local/prod/scripts/deploy.sh" "${args[@]}" 2>&1)"; rc=$?
+  printf '%s\n' "$dout"
+  [ "$rc" = 0 ] || { echo "FAIL deploy.sh $svc exit $rc"; return 1; }
+  was="$(printf '%s\n' "$dout" | sed -n "s/^deploy: $svc now $tag (was \(.*\))\$/\1/p" | tail -1)"
+  if [ -n "$was" ] && [ "$was" != "$tag" ] && [[ "$was" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "INFO a deploy of $was landed while this waited; rolling $svc forward to it again"
+    "$OPT/local/prod/scripts/deploy.sh" "$svc" "$was" >/dev/null 2>&1 ||
+      { echo "FAIL $svc is on $tag, not the $was a peer deployed"; return 1; }
+  fi
+  echo "OK   $svc recreated on $OPT's compose and healthy"
+}
+
+trap '' PIPE
+# 022, as `sudo` gives install.sh by hand: /opt must stay world-readable (the
+# hand path reads INSTALLED_FROM without root). The log is private by its dir.
+umask 022
+mkdir -p -m 0700 "$LOGDIR" 2>/dev/null || LOGDIR="$(mktemp -d /tmp/stack-apply-log.XXXXXX)"
+LOG="$LOGDIR/$(date -u +%Y%m%dT%H%M%SZ)-${SHA:0:12}.log"
+main >"$LOG" 2>&1
+rc=$?
+cat "$LOG" 2>/dev/null || true
+echo "RESULT apply.sh $SHA exit $rc (log $LOG)" 2>/dev/null || true
+exit "$rc"
