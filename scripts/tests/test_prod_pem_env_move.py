@@ -497,16 +497,49 @@ class Move(unittest.TestCase):
             self.assertEqual(pem.boot_check(str(self.env), str(self.keys), live), [], "written, not yet stripped")
             self.assertEqual(self.run_move()[0], "moved")
             self.assertEqual(pem.boot_check(str(self.env), str(self.keys), live), [])
-            self.assertEqual(pem.boot_check(str(self.env), str(self.keys), None), [])
+            # Stripped: a compose file that does not mount the keys would mint. Refuse it,
+            # and refuse an unchecked one.
+            probs = pem.boot_check(str(self.env), str(self.keys), live_compose(self.keys, drop="COORD_JWT_KEY_PATH:"))
+            self.assertEqual(len(probs), 1, probs)
+            self.assertIn("COORD_JWT_KEY_PATH", probs[0])
+            self.assertTrue(pem.boot_check(str(self.env), str(self.keys), PROD_COMPOSE), "sources elsewhere")
+            probs = pem.boot_check(str(self.env), str(self.keys), None)
+            self.assertEqual(probs, ["coord.env no longer carries coord's PEM keys and no compose file was given to check"])
             f = self.keys / "github-dev-app.pem"
             os.chmod(f, 0o600)
             f.unlink()
             f.mkdir()   # what compose leaves on the host for a missing source
-            for text in (live, None):
-                probs = pem.boot_check(str(self.env), str(self.keys), text)
-                self.assertEqual(len(probs), 1, probs)
-                self.assertIn("not a regular file", probs[0])
-                self.assertIn("rmdir", probs[0])
+            probs = pem.boot_check(str(self.env), str(self.keys), live)
+            self.assertEqual(len(probs), 1, probs)
+            self.assertIn("not a regular file", probs[0])
+            self.assertIn("rmdir", probs[0])
+
+    def test_strip_writes_the_tripwire(self) -> None:
+        self.assertEqual(self.run_move()[0], "moved")
+        text = self.env.read_text(encoding="utf-8")
+        got = [e for e in pem.parse(text) if e.key == "COORD_JWT_KEY_PATH"]
+        self.assertEqual([(e.value, e.quote) for e in got], [(pem.TRIPWIRE_VALUE, "")])
+        self.assertTrue(pem.TRIPWIRE_VALUE.startswith("/proc/"), "a directory nothing can create")
+        self.assertIn("COORD_JWT_KEY_PATH", pem.coord_environment_keys(PROD_COMPOSE),
+                      "the mounting compose file overrides it")
+        self.assertEqual(pem.check(str(self.env), str(self.keys)), [])
+        # Without it, a stripped coord.env is not moved.
+        os.chmod(self.env, 0o600)
+        self.env.write_text(text.replace(pem.TRIPWIRE_VAR + "=", "X_REMOVED="), encoding="utf-8", newline="\n")
+        self.assertTrue(any("tripwire" in p for p in pem.check(str(self.env), str(self.keys))))
+        self.assertTrue(any("tripwire" in p for p in pem.boot_check(str(self.env), str(self.keys),
+                                                                      live_compose(self.keys))))
+
+    def test_strip_refuses_an_existing_jwt_key_path(self) -> None:
+        self.env.write_bytes(self.before + b"COORD_JWT_KEY_PATH=/somewhere\n")
+        before = self.env.read_bytes()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            pem.write_files(str(self.env), str(self.keys), [])
+            with self.assertRaises(pem.MoveError) as cm:
+                pem.strip_env(str(self.env), str(self.keys), live_compose(self.keys))
+        self.assertIn("already sets COORD_JWT_KEY_PATH", str(cm.exception))
+        self.assertEqual(self.env.read_bytes(), before)
 
     def test_strip_refuses_unless_the_serving_compose_mounts_the_files_too(self) -> None:
         # A clone newer than /opt: its own compose file mounts the keys, /opt's does
@@ -567,7 +600,7 @@ class Cli(unittest.TestCase):
         r = self.cli("--strip-env", "--compose-file", self.live())
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.cli("--check").returncode, 0)
-        self.assertEqual(self.cli("--boot-check").returncode, 0)
+        self.assertEqual(self.cli("--boot-check").returncode, 1, "stripped: an unchecked compose file refuses")
         self.assertEqual(self.cli("--boot-check", "--compose-file", self.live()).returncode, 0)
         r = self.cli("--strip-env", "--compose-file", self.live())
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -593,6 +626,41 @@ class Cli(unittest.TestCase):
         self.assertEqual(r.returncode, 1, "a tree that mounts the keys and no key files: boot refuses\n" + r.stderr)
         self.assertEqual(self.cli("--boot-check").returncode, 0)
 
+    @unittest.skipIf(os.name == "nt", "a stub docker needs a POSIX shell script")
+    def test_a_restarting_coord_is_not_an_oracle(self) -> None:
+        docker = self.d / "docker"
+        for state, want in (("true true", None), ("false false", None), ("true false", "oracle")):
+            docker.write_text(f"#!/bin/sh\necho '{state}'\n")
+            docker.chmod(0o755)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                got = pem.container_oracle(str(docker), "c")
+            self.assertEqual(None if got is None else "oracle", want, state)
+            if state == "true true":
+                self.assertIn("restarting", err.getvalue())
+
+    @unittest.skipIf(os.name == "nt", "the recipe is for Nilan: os.open is text-mode (CRLF) on Windows")
+    def test_readme_restore_recipe_puts_the_keys_back(self) -> None:
+        # README's "run an older tree" recipe, run against a moved fixture: the keys
+        # come back byte-identical, the tripwire goes, and a later move is clean.
+        readme = (SCRIPTS.parent / "README.md").read_text(encoding="utf-8")
+        recipe = readme.split("python3 - <<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+        self.move()
+        (self.d / "coord-keys").mkdir()
+        for _, _, name, _ in pem.KEYS:
+            (self.d / "coord-keys" / name).write_bytes((self.d / "keys" / name).read_bytes())
+        r = subprocess.run([sys.executable, "-c", recipe], cwd=self.d, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        text = (self.d / "coord.env").read_text(encoding="utf-8")
+        values, _ = pem.pem_values(text)
+        self.assertEqual(values, VALUES)
+        self.assertNotIn("COORD_JWT_KEY_PATH", text)
+        self.assertNotIn("tripwire", text)
+        self.assertEqual(self.cli("--check").returncode, 1)
+        r = self.cli("--strip-env", "--compose-file", self.live())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.cli("--check").returncode, 0)
+
     def test_compose_flags_go_together(self) -> None:
         self.assertEqual(self.cli("--compose-file", "x").returncode, 2)
 
@@ -614,7 +682,7 @@ class Cli(unittest.TestCase):
         r = self.cli("--check")
         self.assertEqual(r.returncode, 0, "a stray temp file is a WARN, never a failed check\n" + r.stderr)
         self.assertIn("WARN stray temp file", r.stderr)
-        self.assertEqual(self.cli("--boot-check").returncode, 0, "nor a refused boot")
+        self.assertEqual(self.cli("--boot-check", "--compose-file", self.live()).returncode, 0, "nor a refused boot")
 
 
 class Portability(unittest.TestCase):

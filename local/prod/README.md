@@ -113,13 +113,38 @@ device JWT is signed by it. Reversal: copy the newest
 and redeploy coord.
 
 After the move, **never run an `install.sh` (or start a compose file) from a
-commit older than the move** without first restoring that backup: its compose
-file sets no `COORD_JWT_KEY_PATH`, so coord would find no key and MINT a new one,
-and every device JWT would stop verifying. This `install.sh`'s re-mint guard
-guards future trees; older trees are protected only by restoring the backup. Once coord has run healthy on the files (same `kid`
-in its log as before the move), delete the `coord.env.pre-pem-move.*` backups:
-each holds all three keys. `move-pem-env-to-files.sh --check` also names any
-`.pem-move.*` / `.coord.env.*` temp file an interrupted run left behind.
+commit older than the move** without first putting the keys back into coord.env:
+its compose file sets no `COORD_JWT_KEY_PATH` of its own. This `install.sh`'s
+re-mint guard guards future trees only. What stops an older tree from MINTING a
+new JWT key (which would make every device JWT stop verifying) is the tripwire
+the move writes into coord.env, `COORD_JWT_KEY_PATH=/proc/qontinui-pem-moved/…`:
+the current compose file's `environment:` overrides it, but under an older one it
+is coord's key path, nothing can create it, and coord refuses to start instead.
+So the risk is downtime and a disabled GitHub App identity, not a new key.
+
+Once coord has run healthy on the files (same `kid` in its log as before the
+move), delete the `coord.env.pre-pem-move.*` backups: each holds all three keys.
+After that, the way to run an older tree is to rebuild the three variables from
+the files, under the deploy lock, as root (nothing is printed):
+
+```sh
+cd /data/prod/secrets && cp -p coord.env coord.env.pre-restore && python3 - <<'PY'
+import os
+keys = {"GITHUB_APP_PRIVATE_KEY": "github-app.pem", "GITHUB_DEV_APP_PRIVATE_KEY": "github-dev-app.pem",
+        "COORD_JWT_SIGNING_KEY": "coord-jwt-signing.pem"}
+tripwire = ("COORD_JWT_KEY_PATH=", "# move-pem-env-to-files.sh tripwire")
+lines = [l for l in open("coord.env").read().splitlines(True) if not l.startswith(tripwire)]
+for var, name in keys.items():   # a PEM holds no quote, `$` or backslash: literal multi-line quoting
+    lines.append(var + '="' + open("coord-keys/" + name).read() + '"' + chr(10))   # bytes kept verbatim
+fd = os.open("coord.env.new", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+os.write(fd, "".join(lines).encode()); os.close(fd); os.replace("coord.env.new", "coord.env")
+PY
+```
+
+Then `move-pem-env-to-files.sh --check` reports the keys as set again (NOT
+MOVED), which is the state an older tree needs. `move-pem-env-to-files.sh
+--check` also names any `.pem-move.*` / `.coord.env.*` temp file an interrupted
+run left behind.
 
 All three keys are REQUIRED, the creation App's (`GITHUB_DEV_APP_PRIVATE_KEY`)
 included, although coord itself treats that App as optional: a compose file

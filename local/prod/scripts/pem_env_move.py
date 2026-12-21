@@ -28,8 +28,11 @@ move is complete only once coord.env no longer carries them. This does the move:
    coord the key files (*_PATH = /run/secrets/<secret>, the secret attached, its
    source the file) and every file holds its variable's bytes: save coord.env
    byte-for-byte as coord.env.pre-pem-move.<UTC ts> (0600), then rewrite it
-   without the three statements (atomic, 0600). Every other byte is kept, and the
-   rewrite is re-parsed to prove every other variable decodes as before.
+   without the three statements (atomic, 0600), adding one tripwire line,
+   COORD_JWT_KEY_PATH=/proc/... (see TRIPWIRE): inert under the compose file that
+   mounts the keys, it makes coord refuse to start under an older one instead of
+   minting. Every other byte is kept, and the rewrite is re-parsed to prove every
+   other variable decodes as before.
 
 That order is the safety argument: no state on the way -- a refusal, a signal,
 SIGKILL, a power cut -- has a coord.env without its keys next to a compose file
@@ -288,8 +291,13 @@ _IN_CONTAINER = 'n=$1; eval "[ \\"\\${$n+x}\\" = x ]" || exit 3; eval "printf %s
 
 
 def container_oracle(docker: str, container: str) -> Oracle | None:
-    r = subprocess.run([docker, "inspect", "-f", "{{.State.Running}}", container], capture_output=True, text=True)
-    if r.returncode != 0 or r.stdout.strip() != "true":
+    r = subprocess.run([docker, "inspect", "-f", "{{.State.Running}} {{.State.Restarting}}", container],
+                       capture_output=True, text=True)
+    if r.returncode != 0 or not r.stdout.strip().startswith("true"):
+        return None
+    if r.stdout.split()[1:2] == ["true"]:
+        # Running AND restarting: crash-looping, and `docker exec` into it fails.
+        say(f"{container} is restarting (crash-looping): it holds no key to compare")
         return None
 
     def run() -> dict[str, str | None]:
@@ -329,7 +337,34 @@ def ensure_dir(d: str) -> None:
             raise MoveError(f"{d} exists and is not a directory")
     else:
         os.makedirs(d, mode=0o700)
+        _fsync_dir(os.path.dirname(os.path.abspath(d)))
     os.chmod(d, 0o700)
+
+
+# Written into coord.env by the strip. The compose file that mounts the keys sets
+# COORD_JWT_KEY_PATH in coord's `environment:`, which wins over env_file, so there
+# it is inert. Under a compose file from before the move (one that sets no
+# COORD_JWT_KEY_PATH) it is coord's key path: the file is absent, jwt.rs tries to
+# mint and persist there, create_dir_all under /proc fails, and coord refuses to
+# start instead of minting a new JWT key.
+TRIPWIRE_VAR = "COORD_JWT_KEY_PATH"
+TRIPWIRE_VALUE = "/proc/qontinui-pem-moved/coord-jwt-signing.pem"
+TRIPWIRE = (
+    "# move-pem-env-to-files.sh tripwire (local/prod/README.md): under a compose file that does not "
+    "mount coord's key files, coord refuses to start instead of minting a new JWT key\n"
+    f"{TRIPWIRE_VAR}={TRIPWIRE_VALUE}\n"
+)
+
+
+def tripwire_problem(text: str) -> str | None:
+    """None if text (a stripped coord.env) carries the tripwire, else why not."""
+    try:
+        got = [e for e in parse(text) if e.key == TRIPWIRE_VAR]
+    except MoveError as e:
+        return str(e)
+    if len(got) != 1 or got[0].value != TRIPWIRE_VALUE:
+        return f"{TRIPWIRE_VAR} is not the single tripwire value {TRIPWIRE_VALUE}"
+    return None
 
 
 def key_file_ok(path: str) -> str | None:
@@ -405,6 +440,10 @@ def check(env_file: str, keys_dir: str, temps: bool = False) -> list[str]:
     except MoveError as e:
         return [f"{env_file}: {e}"]
     probs += [f"{k} is still set in {env_file}" for k in present]
+    if not present:
+        why = tripwire_problem(text)
+        if why:
+            probs.append(f"{env_file}: {why}")
     for _, _, name, _ in KEYS:
         why = key_file_ok(os.path.join(keys_dir, name))
         if why:
@@ -601,8 +640,14 @@ def strip_env(env_file: str, keys_dir: str, live_compose: str | None,
         if why:
             raise MoveError(f"{os.path.join(keys_dir, name)} is {why}: coord.env not stripped")
 
+    if any(e.key == TRIPWIRE_VAR for e in parse(text)):
+        raise MoveError(f"{env_file} already sets {TRIPWIRE_VAR}: not overwriting it; coord.env not stripped")
     new_text = without(text, spans)
-    if others(new_text) != others(text):
+    if new_text and not new_text.endswith("\n"):
+        new_text += "\n"
+    new_text += TRIPWIRE
+    tripwire = (TRIPWIRE_VAR, TRIPWIRE_VALUE, "")
+    if [o for o in others(new_text) if o != tripwire] != others(text) or tripwire_problem(new_text):
         raise MoveError("removing the PEM statements would change another variable")
     left, _ = pem_values(new_text)
     if left:
@@ -683,7 +728,13 @@ def boot_check(env_file: str, keys_dir: str, compose_text: str | None) -> list[s
             return probs
     except MoveError as e:
         return probs + [str(e)]
-    return probs + [p for p in check(env_file, keys_dir) if p not in probs]
+    probs += [p for p in check(env_file, keys_dir) if p not in probs]
+    if compose_text is None:
+        probs.append("coord.env no longer carries coord's PEM keys and no compose file was given to check")
+    else:
+        probs += [f"the compose file would not give coord the key files: {p}"
+                  for p in compose_mounts_keys(compose_text, keys_dir)]
+    return probs
 
 
 def main(argv: list[str]) -> int:

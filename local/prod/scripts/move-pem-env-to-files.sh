@@ -19,7 +19,9 @@
 #                  bytes, AND /opt/qontinui-prod's compose file (the one the
 #                  boot unit and CI deploys start coord from) mounts them too:
 #                  back coord.env up (coord.env.pre-pem-move.<UTC ts>, 0600) and
-#                  rewrite it without the three variables. So a run from a clone
+#                  rewrite it without the three variables, plus a tripwire
+#                  COORD_JWT_KEY_PATH that makes coord refuse to start (not
+#                  mint) under a compose file that does not mount the keys. So a run from a clone
 #                  newer than /opt writes the files and refuses the strip.
 #
 # No mode flag runs both: deploy.sh does that before it recreates coord, from the
