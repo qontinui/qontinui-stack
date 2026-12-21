@@ -20,24 +20,36 @@ move is complete only once coord.env no longer carries them. This does the move:
    value: `docker compose config --format json` (what the next `up` gives coord)
    and, when the coord container runs, a sha256 computed INSIDE it (the key coord
    holds now: a different JWT key would invalidate every device JWT);
-3. write each value byte-verbatim to KEYS_DIR/<file> (0400, under a 0700 dir,
-   atomic, never over an existing file) and read it back by sha256;
-4. save coord.env byte-for-byte as coord.env.pre-pem-move.<UTC ts> (0600), then
-   rewrite coord.env without the three statements (atomic, 0600). Every other
-   byte of the file is kept, and the rewrite is re-parsed to prove every other
-   variable decodes as before.
+3. STEP 1 (--write-files): write each value byte-verbatim to KEYS_DIR/<file>
+   (0400, under a 0700 dir, atomic, never over an existing file) and read it
+   back by sha256. coord.env is NOT touched, so this is safe under any compose
+   file: the content variable still wins in coord, and the file has its bytes;
+4. STEP 2 (--strip-env): only if the LIVE compose file (--compose-file) gives
+   coord the key files (*_PATH = /run/secrets/<secret>, the secret attached, its
+   source the file) and every file holds its variable's bytes: save coord.env
+   byte-for-byte as coord.env.pre-pem-move.<UTC ts> (0600), then rewrite it
+   without the three statements (atomic, 0600). Every other byte is kept, and the
+   rewrite is re-parsed to prove every other variable decodes as before.
 
-Any refusal exits 1 and leaves coord.env as it was (key files this run wrote are
-removed). A failure AFTER coord.env was replaced (a directory fsync, a signal)
-exits 3 and undoes nothing: the keys are moved and the backup is the way back.
-A second run, files present and variables gone, is a no-op exit 0.
+That order is the safety argument: no state on the way -- a refusal, a signal,
+SIGKILL, a power cut -- has a coord.env without its keys next to a compose file
+that does not mount them (jwt.rs would MINT a new JWT key). With no mode flag
+both steps run in order (deploy.sh, from the live tree).
+
+A refusal exits 1 and leaves coord.env as it was (key files a step-1 run wrote
+are removed). A failure AFTER coord.env was replaced (a directory fsync, a
+signal) exits 3 and undoes nothing: the keys are moved and the backup is the way
+back. Once done, every run is a no-op exit 0.
 Only names and 12-hex digest prefixes are printed, never a value.
 
     pem_env_move.py --env-file F --keys-dir D [--compose-file C --compose-env E]
-                    [--container NAME] [--allow-container-drift] [--check]
+                    [--container NAME] [--allow-container-drift]
+                    [--write-files | --strip-env | --check | --boot-check]
 
---check only verifies the end state (exit 0 moved, 1 not), stray temp files
-included. Standard library only.
+--check verifies the end state (exit 0 moved, 1 not; stray temp files of an
+interrupted run are WARN lines). --boot-check is the boot unit's precondition:
+exit 0 while coord.env still carries the variables, else --check's verdict.
+Standard library only.
 """
 
 from __future__ import annotations
@@ -412,20 +424,47 @@ def stray_temps(env_file: str, keys_dir: str) -> list[str]:
     return sorted(set(out))
 
 
-def move(env_file: str, keys_dir: str, oracles: list[tuple[str, Oracle]],
-         allow_container_drift: bool = False, now: datetime.datetime | None = None) -> str:
-    """Do the move. Returns 'moved' or 'already'. Raises MoveError with nothing changed."""
+def compose_mounts_keys(compose_text: str, keys_dir: str) -> list[str]:
+    """Why compose_text would NOT give coord the key files (empty = it would).
+
+    The strip step's precondition: once coord.env stops carrying the content
+    variables, coord finds its keys only through these *_PATH variables and
+    secrets. A compose file without them makes jwt.rs MINT a new JWT key.
+    """
+    probs = []
+    m = re.search(r"(?ms)^  coord:\n(.*?)(?=^  [a-z][a-z0-9_-]*:\n|^[a-z]|\Z)", compose_text)
+    if not m:
+        return ["the compose file has no coord service"]
+    block = m.group(1)
+    sec = re.search(r"(?m)^    secrets:\n((?:      - \S+\n)+)", block)
+    attached = re.findall(r"- (\S+)", sec.group(1)) if sec else []
+    top = re.search(r"(?ms)^secrets:\n(.*?)(?=^[a-z]|\Z)", compose_text)
+    top_text = top.group(1) if top else ""
+    for _, path_var, filename, secret in KEYS:
+        if not re.search(rf"(?m)^      {path_var}: /run/secrets/{secret}\s*$", block):
+            probs.append(f"coord's environment does not set {path_var}=/run/secrets/{secret}")
+        if secret not in attached:
+            probs.append(f"coord does not attach the secret {secret}")
+        src = re.search(rf"(?m)^  {secret}:\n    file: (\S+)\s*$", top_text)
+        want = os.path.join(keys_dir, filename).replace(os.sep, "/")
+        if not src or src.group(1).replace(os.sep, "/") != want:
+            probs.append(f"the secret {secret} is not the file {want}")
+    return probs
+
+
+def _read_env(env_file: str) -> tuple[bytes, str]:
     if not os.path.isfile(env_file):
         raise MoveError(f"{env_file} is absent")
     with open(env_file, "rb") as f:
         raw = f.read()
     try:
-        text = raw.decode("utf-8")
+        return raw, raw.decode("utf-8")
     except UnicodeDecodeError as e:
         raise MoveError(f"{env_file} is not UTF-8") from e
-    values, spans = pem_values(text)
 
-    # Each key must be in exactly one place, or in both with the same bytes.
+
+def _consistent(env_file: str, keys_dir: str, values: dict[str, str]) -> None:
+    """Each key in exactly one place, or in both with the same bytes; else MoveError."""
     for var, _, name, _ in KEYS:
         path = os.path.join(keys_dir, name)
         if var not in values:
@@ -439,13 +478,29 @@ def move(env_file: str, keys_dir: str, oracles: list[tuple[str, Oracle]],
             with open(path, "rb") as f:
                 if sha(f.read()) != sha(values[var].encode("utf-8")):
                     raise MoveError(f"{path} exists with different bytes from {var} in {env_file}")
-    if not values:
-        probs = check(env_file, keys_dir)
-        if probs:
-            raise MoveError("; ".join(probs))
-        say("already moved: no PEM content variable in coord.env, all three key files present")
-        return "already"
 
+
+def _why(e: BaseException) -> str:
+    """An exception named without its arguments: no input bytes reach a message."""
+    if isinstance(e, OSError) and e.strerror:
+        return f"{type(e).__name__}: {e.strerror}"
+    return type(e).__name__
+
+
+def write_files(env_file: str, keys_dir: str, oracles: list[tuple[str, Oracle]],
+                allow_container_drift: bool = False) -> str:
+    """Step 1: write every key still in coord.env to its file. coord.env is NOT touched.
+
+    Safe under any compose file: while coord.env carries a content variable, it
+    wins in coord over the file, and the file holds the same bytes. Returns
+    'written' or 'present'. Raises MoveError with nothing changed.
+    """
+    _, text = _read_env(env_file)
+    values, _ = pem_values(text)
+    _consistent(env_file, keys_dir, values)
+    if not values:
+        say("no PEM content variable in coord.env; all three key files present")
+        return "present"
     for var, value in values.items():
         say(f"{var}: parsed from {os.path.basename(env_file)}, sha256 {sha(value.encode('utf-8'))[:12]}")
     for label, oracle in oracles:
@@ -475,7 +530,6 @@ def move(env_file: str, keys_dir: str, oracles: list[tuple[str, Oracle]],
 
     ensure_dir(keys_dir)
     created: list[str] = []
-    backup = ""
     try:
         for var, _, name, _ in KEYS:
             path = os.path.join(keys_dir, name)
@@ -489,15 +543,59 @@ def move(env_file: str, keys_dir: str, oracles: list[tuple[str, Oracle]],
             if back != sha(data):
                 raise MoveError(f"{path} reads back as {back[:12]}, not {sha(data)[:12]}")
             say(f"{var}: written to {path} (0400), reads back {back[:12]}")
+    except BaseException as e:
+        for p in created:
+            try:
+                os.chmod(p, 0o600)
+                os.unlink(p)
+            except OSError:
+                pass
+        if isinstance(e, MoveError):
+            raise
+        if isinstance(e, OSError):
+            raise MoveError(f"{_why(e)}; nothing changed") from e
+        raise
+    return "written"
 
-        new_text = without(text, spans)
-        if others(new_text) != others(text):
-            raise MoveError("removing the PEM statements would change another variable")
-        left, _ = pem_values(new_text)
-        if left:
-            raise MoveError("the rewrite still carries " + ", ".join(sorted(left)))
-        ts = (now or datetime.datetime.now(datetime.timezone.utc)).strftime("%Y%m%dT%H%M%SZ")
-        backup = f"{env_file}.pre-pem-move.{ts}"
+
+def strip_env(env_file: str, keys_dir: str, live_compose: str | None,
+              now: datetime.datetime | None = None) -> str:
+    """Step 2: rewrite coord.env without the content variables -- only when that is safe.
+
+    Refuses (MoveError, nothing changed) unless the LIVE compose file gives coord
+    the key files (compose_mounts_keys) and every key file is a valid, owner-only
+    file holding the same bytes as its variable. Returns 'stripped' or 'already'.
+    A failure after os.replace is a PostReplaceError: the state is moved.
+    """
+    raw, text = _read_env(env_file)
+    values, spans = pem_values(text)
+    if not values:
+        probs = check(env_file, keys_dir)
+        if probs:
+            raise MoveError("; ".join(probs))
+        say("already moved: no PEM content variable in coord.env, all three key files present")
+        return "already"
+    if live_compose is None:
+        raise MoveError("no live compose file to check: coord.env not stripped")
+    probs = compose_mounts_keys(live_compose, keys_dir)
+    if probs:
+        raise MoveError("the live compose file would not give coord the key files ("
+                        + "; ".join(probs) + "): coord.env not stripped")
+    _consistent(env_file, keys_dir, values)
+    for var, _, name, _ in KEYS:
+        why = key_file_ok(os.path.join(keys_dir, name))
+        if why:
+            raise MoveError(f"{os.path.join(keys_dir, name)} is {why}: coord.env not stripped")
+
+    new_text = without(text, spans)
+    if others(new_text) != others(text):
+        raise MoveError("removing the PEM statements would change another variable")
+    left, _ = pem_values(new_text)
+    if left:
+        raise MoveError("the rewrite still carries " + ", ".join(sorted(left)))
+    ts = (now or datetime.datetime.now(datetime.timezone.utc)).strftime("%Y%m%dT%H%M%SZ")
+    backup = f"{env_file}.pre-pem-move.{ts}"
+    try:
         write_new(backup, raw, 0o600)
         with open(backup, "rb") as f:
             if f.read() != raw:
@@ -510,23 +608,14 @@ def move(env_file: str, keys_dir: str, oracles: list[tuple[str, Oracle]],
         if rewritten:
             # os.replace ran: coord.env no longer carries the keys, so the key files
             # are now their only copy (and the backup the way back). Undo nothing.
-            raise PostReplaceError(f"coord.env rewritten; post-replace step failed: {e!r}; "
+            raise PostReplaceError(f"coord.env rewritten; post-replace step failed: {_why(e)}; "
                                    f"state is moved, run --check (backup {backup})") from e
-        for p in created:
-            try:
-                os.chmod(p, 0o600)
-                os.unlink(p)
-            except OSError:
-                pass
-        if backup and os.path.exists(backup):
-            with open(env_file, "rb") as f:
-                unchanged = f.read() == raw
-            if unchanged:
-                os.unlink(backup)
+        if os.path.exists(backup):
+            os.unlink(backup)
         if isinstance(e, MoveError):
             raise
         if isinstance(e, OSError):
-            raise MoveError(f"{type(e).__name__}: {e.strerror or e}; nothing changed") from e
+            raise MoveError(f"{_why(e)}; nothing changed") from e
         raise
     # From here on coord.env IS rewritten: whatever fails is a PostReplaceError
     # (exit 3, "state is moved"), never a refusal that claims nothing changed.
@@ -540,34 +629,74 @@ def move(env_file: str, keys_dir: str, oracles: list[tuple[str, Oracle]],
     except PostReplaceError:
         raise
     except BaseException as e:
-        raise PostReplaceError(f"coord.env rewritten; post-replace step failed: {e!r}; "
+        raise PostReplaceError(f"coord.env rewritten; post-replace step failed: {_why(e)}; "
                                f"state is moved, run --check (backup {backup})") from e
-    return "moved"
+    return "stripped"
+
+
+def move(env_file: str, keys_dir: str, oracles: list[tuple[str, Oracle]],
+         allow_container_drift: bool = False, live_compose: str | None = None,
+         now: datetime.datetime | None = None) -> str:
+    """write_files then strip_env (deploy.sh's path, run from the live tree).
+
+    Returns 'moved' or 'already'.
+    """
+    wrote = write_files(env_file, keys_dir, oracles, allow_container_drift)
+    stripped = strip_env(env_file, keys_dir, live_compose, now)
+    return "already" if (wrote, stripped) == ("present", "already") else "moved"
+
+
+def boot_check(env_file: str, keys_dir: str) -> list[str]:
+    """qontinui-prod.service's ExecStartPre: once coord.env no longer carries a
+    content variable, the key files are coord's only copy and must be usable
+    (a missing source mounts an empty directory, see docker-compose.yml)."""
+    try:
+        _, text = _read_env(env_file)
+        if any(e.key in CONTENT_VARS for e in parse(text)):
+            say("coord.env still carries the PEM content variables (they serve coord): nothing to check")
+            return []
+    except MoveError as e:
+        return [str(e)]
+    return check(env_file, keys_dir)
 
 
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
     ap.add_argument("--env-file", required=True)
     ap.add_argument("--keys-dir", required=True)
-    ap.add_argument("--compose-file")
+    ap.add_argument("--compose-file", help="the compose file: oracle source, and for the strip step the LIVE one")
     ap.add_argument("--compose-env")
     ap.add_argument("--container")
     ap.add_argument("--docker", default="docker")
     ap.add_argument("--allow-container-drift", action="store_true",
                     help="move even if the running coord holds a different key than coord.env")
-    ap.add_argument("--check", action="store_true", help="only verify the end state")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="only verify the end state")
+    mode.add_argument("--boot-check", action="store_true", help="the boot unit's precondition")
+    mode.add_argument("--write-files", action="store_true", help="step 1 only: write the key files")
+    mode.add_argument("--strip-env", action="store_true", help="step 2 only: strip coord.env")
     a = ap.parse_args(argv)
-    if a.check:
-        probs = check(a.env_file, a.keys_dir, temps=True)
+    if a.check or a.boot_check:
+        probs = check(a.env_file, a.keys_dir) if a.check else boot_check(a.env_file, a.keys_dir)
         for p in probs:
             say(f"NOT MOVED: {p}")
-        if not probs:
+        if a.check:
+            for p in stray_temps(a.env_file, a.keys_dir):
+                say(f"WARN stray temp file {p} (an interrupted run; inspect, then delete it)")
+        if not probs and a.check:
             say("moved: coord.env carries no PEM content variable; all three key files present")
         return 1 if probs else 0
-    if bool(a.compose_file) != bool(a.compose_env):
+    if bool(a.compose_file) != bool(a.compose_env) and not a.strip_env:
         ap.error("--compose-file and --compose-env go together")
     oracles: list[tuple[str, Oracle]] = []
     try:
+        live = None
+        if a.compose_file:
+            with open(a.compose_file, encoding="utf-8") as f:
+                live = f.read()
+        if a.strip_env:
+            strip_env(a.env_file, a.keys_dir, live)
+            return 0
         if a.compose_file:
             oracles.append(("docker compose config", compose_oracle(a.docker, a.compose_file, a.compose_env)))
         if a.container:
@@ -576,7 +705,10 @@ def main(argv: list[str]) -> int:
                 say(f"{a.container} is not running: only the compose oracle is checked")
             else:
                 oracles.append(("running coord", c))
-        move(a.env_file, a.keys_dir, oracles, a.allow_container_drift)
+        if a.write_files:
+            write_files(a.env_file, a.keys_dir, oracles, a.allow_container_drift)
+        else:
+            move(a.env_file, a.keys_dir, oracles, a.allow_container_drift, live)
     except PostReplaceError as e:
         try:
             say(f"MOVED, THEN FAILED: {e}")
@@ -586,8 +718,8 @@ def main(argv: list[str]) -> int:
     except MoveError as e:
         say(f"REFUSED: {e}")
         return 1
-    except (OSError, ValueError) as e:   # an oracle that could not run, or answered nonsense
-        say(f"REFUSED: {type(e).__name__} while consulting an oracle; nothing changed")
+    except (OSError, ValueError) as e:   # e.g. docker not runnable, or unparseable compose output
+        say(f"REFUSED: {_why(e)}; nothing changed")
         return 1
     return 0
 

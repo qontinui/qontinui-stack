@@ -99,7 +99,13 @@ over the file in coord, and an env print shows it. To rotate a key, replace its
 file (same mode) under the lock and recreate coord. `deploy.sh coord` runs
 `scripts/move-pem-env-to-files.sh` first, which moved them on its first run and
 is a no-op since; it refuses (and `deploy.sh` exits 2, nothing changed) if a key
-file is missing. Never let the JWT key file go missing or be regenerated: every
+file is missing. The move is two steps in a fixed order: write the key files
+(coord.env untouched, so the keys still win in coord), and only from a live tree
+whose compose file mounts them, strip coord.env. `install.sh` writes before its
+`/opt` swap and strips after it, so no interruption leaves coord.env without its
+keys next to a compose file that does not mount them. `qontinui-prod.service`
+refuses to start the stack once they are stripped if a key file is unusable
+(`--boot-check`). Never let the JWT key file go missing or be regenerated: every
 device JWT is signed by it. Reversal: copy the newest
 `coord.env.pre-pem-move.<ts>` back over `coord.env`, revert the compose change
 and redeploy coord.

@@ -12,6 +12,11 @@ Type=oneshot
 RemainAfterExit=yes
 Slice=prod.slice
 WorkingDirectory=/opt/qontinui-prod/local/prod
+# Once coord.env no longer carries coord's PEM keys, the key files are their only
+# copy: refuse to start the stack if one is missing or not a regular file (a
+# missing secret source would be mounted as an empty directory; see
+# docker-compose.yml). A no-op while coord.env still carries them.
+ExecStartPre=/opt/qontinui-prod/local/prod/scripts/move-pem-env-to-files.sh --boot-check
 # COMPOSE_PROFILES in compose.env adds `tunnel` once a tunnel token is set.
 ExecStart=/usr/bin/docker compose --env-file /data/prod/secrets/compose.env up -d --remove-orphans
 ExecStop=/usr/bin/docker compose --env-file /data/prod/secrets/compose.env stop --timeout 60

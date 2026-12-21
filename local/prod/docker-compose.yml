@@ -106,10 +106,14 @@ services:
       COORD_JWT_KEY_PATH: /run/secrets/coord_jwt_signing_key
     # Compose file secrets: read-only bind mounts at /run/secrets/<name>, host
     # mode kept (0400 root). coord's image has no USER, so it runs as root and
-    # reads them. A missing source is NOT left to compose, which may not fail
-    # on one (qontinui-stack#159 records where it did not):
-    # move-pem-env-to-files.sh, which deploy.sh and install.sh run first,
-    # refuses unless all three are regular files.
+    # reads them. A MISSING source does not fail compose: it mounts an empty
+    # DIRECTORY at the target (measured with compose v5.6.1, qontinui-stack#159).
+    # coord then fails to start on the JWT path (the "file" exists, reading it
+    # fails) rather than minting, but the GitHub App identity reading the same
+    # kind of mount would only be disabled, with a warning. Hence the checks:
+    # move-pem-env-to-files.sh refuses unless all three are regular files
+    # (deploy.sh and install.sh run it first), and qontinui-prod.service runs its
+    # --boot-check before `up`.
     secrets:
       - coord_github_app_key
       - coord_github_dev_app_key

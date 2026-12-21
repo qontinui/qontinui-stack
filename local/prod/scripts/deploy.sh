@@ -66,7 +66,8 @@
 #
 # COORD'S KEYS. Before coord is recreated, move-pem-env-to-files.sh moves its
 # three PEM private keys from coord.env into the files docker-compose.yml mounts
-# as secrets (a no-op once done). The compose file sets the *_PATH variables, but
+# as secrets (a no-op once done): it writes the files first and strips coord.env
+# only once they verify and this (live) tree's compose file mounts them. The compose file sets the *_PATH variables, but
 # a content variable left in coord.env would win over them, and a key file that
 # is missing must stop the deploy here rather than reach coord. A rollback after
 # the move needs nothing more: every coord image since 2026-08 reads the *_PATH

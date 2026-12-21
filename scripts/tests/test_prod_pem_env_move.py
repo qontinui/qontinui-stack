@@ -216,6 +216,17 @@ class InContainerHash(unittest.TestCase):
         self.assertEqual((r.returncode, r.stdout[:64]), (0, hashlib.sha256(b"").hexdigest()), "set but empty")
 
 
+PROD_COMPOSE = (SCRIPTS.parent / "docker-compose.yml").read_text(encoding="utf-8")
+
+
+def live_compose(keys: Path, drop: str | None = None) -> str:
+    """The prod compose file with its key sources moved to `keys` (and one line dropped)."""
+    text = PROD_COMPOSE.replace("/data/prod/secrets/coord-keys", keys.as_posix())
+    if drop:
+        text = "".join(line for line in text.splitlines(True) if drop not in line)
+    return text
+
+
 def _rm_tree(d: Path) -> None:
     for root, dirs, files in os.walk(d):
         for n in dirs + files:
@@ -238,7 +249,7 @@ class Move(unittest.TestCase):
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             try:
-                res = pem.move(str(self.env), str(self.keys), list(oracles), drift)
+                res = pem.move(str(self.env), str(self.keys), list(oracles), drift, live_compose(self.keys))
             except pem.MoveError as e:
                 res = None
                 print(f"REFUSED {e}", file=err)
@@ -403,7 +414,8 @@ class Move(unittest.TestCase):
                 err = io.StringIO()
                 try:
                     with contextlib.redirect_stderr(err), self.assertRaises(pem.PostReplaceError) as cm:
-                        pem.move(str(self.env), str(self.keys), [("compose", agreeing)])
+                        pem.move(str(self.env), str(self.keys), [("compose", agreeing)], False,
+                                 live_compose(self.keys))
                 finally:
                     pem.replace, pem._fsync_dir, pem.check = real_replace, real_fsync, real_check
                 self.assertIn("coord.env rewritten; post-replace step failed", str(cm.exception))
@@ -425,7 +437,64 @@ class Move(unittest.TestCase):
             pem.replace = real
         self.assertIsNone(res)
         self.assertIn("No space left", out)
-        self.assert_unchanged()
+        # Step 1 finished (the files are written and verified); step 2 changed nothing.
+        self.assertEqual(self.env.read_bytes(), self.before)
+        self.assertEqual(self.backups(), [])
+        for var, _, fname, _ in pem.KEYS:
+            self.assertEqual((self.keys / fname).read_bytes(), VALUES[var].encode())
+
+    def test_write_files_never_touches_coord_env(self) -> None:
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(pem.write_files(str(self.env), str(self.keys), [("compose", agreeing)]), "written")
+            self.assertEqual(pem.write_files(str(self.env), str(self.keys), [("compose", agreeing)]), "written")
+        self.assertEqual(self.env.read_bytes(), self.before)
+        self.assertEqual(self.backups(), [])
+        for var, _, fname, _ in pem.KEYS:
+            self.assertEqual((self.keys / fname).read_bytes(), VALUES[var].encode())
+
+    def test_strip_refuses_unless_the_live_compose_mounts_the_files(self) -> None:
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            pem.write_files(str(self.env), str(self.keys), [])
+            for live, why in (
+                (None, "no live compose file"),
+                (PROD_COMPOSE, "is not the file"),                       # sources elsewhere
+                (live_compose(self.keys, drop="COORD_JWT_KEY_PATH:"), "COORD_JWT_KEY_PATH"),
+                (live_compose(self.keys, drop="- coord_github_app_key"), "attach the secret coord_github_app_key"),
+                ("services:\n  web:\n    image: x\n", "no coord service"),
+            ):
+                with self.assertRaises(pem.MoveError, msg=why) as cm:
+                    pem.strip_env(str(self.env), str(self.keys), live)
+                self.assertIn(why, str(cm.exception))
+                self.assertEqual(self.env.read_bytes(), self.before, why)
+            self.assertEqual(self.backups(), [])
+            self.assertEqual(pem.strip_env(str(self.env), str(self.keys), live_compose(self.keys)), "stripped")
+
+    def test_strip_refuses_a_key_file_with_other_bytes(self) -> None:
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            pem.write_files(str(self.env), str(self.keys), [])
+            f = self.keys / "coord-jwt-signing.pem"
+            os.chmod(f, 0o600)
+            f.write_text(fake_pem(PKCS8, 42, lines=2))
+            os.chmod(f, 0o400)
+            with self.assertRaises(pem.MoveError) as cm:
+                pem.strip_env(str(self.env), str(self.keys), live_compose(self.keys))
+        self.assertIn("different bytes", str(cm.exception))
+        self.assertEqual(self.env.read_bytes(), self.before)
+
+    def test_boot_check(self) -> None:
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(pem.boot_check(str(self.env), str(self.keys)), [], "not moved yet: the variables serve")
+            self.assertEqual(self.run_move()[0], "moved")
+            self.assertEqual(pem.boot_check(str(self.env), str(self.keys)), [])
+            f = self.keys / "github-dev-app.pem"
+            os.chmod(f, 0o600)
+            f.unlink()
+            f.mkdir()   # what a mount of the missing source leaves behind
+            self.assertTrue(any("not a regular file" in p for p in pem.boot_check(str(self.env), str(self.keys))))
 
 
 class Cli(unittest.TestCase):
@@ -441,14 +510,31 @@ class Cli(unittest.TestCase):
                                str(self.d / "coord.env"), "--keys-dir", str(self.d / "keys"), *args],
                               capture_output=True, text=True)
 
-    def test_check_move_check(self) -> None:
+    def live(self) -> str:
+        p = self.d / "live.yml"
+        p.write_text(live_compose(self.d / "keys"), encoding="utf-8", newline="\n")
+        return str(p)
+
+    def move(self) -> None:
+        self.assertEqual(self.cli("--write-files").returncode, 0)
+        r = self.cli("--strip-env", "--compose-file", self.live())
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_write_strip_check(self) -> None:
         r = self.cli("--check")
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("COORD_JWT_SIGNING_KEY is still set", r.stderr)
-        r = self.cli()
+        before = (self.d / "coord.env").read_bytes()
+        self.assertEqual(self.cli("--write-files").returncode, 0)
+        self.assertEqual((self.d / "coord.env").read_bytes(), before, "step 1 leaves coord.env alone")
+        r = self.cli("--strip-env")
+        self.assertEqual(r.returncode, 1, "no live compose file: no strip")
+        self.assertEqual((self.d / "coord.env").read_bytes(), before)
+        r = self.cli("--strip-env", "--compose-file", self.live())
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.cli("--check").returncode, 0)
-        r = self.cli()
+        self.assertEqual(self.cli("--boot-check").returncode, 0)
+        r = self.cli("--strip-env", "--compose-file", self.live())
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("already moved", r.stderr)
         for v in VALUES.values():
@@ -464,17 +550,18 @@ class Cli(unittest.TestCase):
         r = self.cli("--compose-file", str(compose), "--compose-env", str(compose),
                      "--docker", str(self.d / "no-such-docker"))
         self.assertEqual(r.returncode, 1, r.stderr)
-        self.assertIn("REFUSED", r.stderr)
+        self.assertIn("REFUSED: FileNotFoundError", r.stderr)
         self.assertNotIn("Traceback", r.stderr)
+        self.assertNotIn("no-such-docker", r.stderr, "messages name the error type, not its arguments")
         self.assertEqual((self.d / "coord.env").read_bytes(), before)
 
     def test_check_names_stray_temp_files(self) -> None:
-        self.assertEqual(self.cli().returncode, 0)
+        self.move()
         (self.d / "keys" / ".pem-move.abc123").write_text("x")
         r = self.cli("--check")
-        self.assertEqual(r.returncode, 1, r.stderr)
-        self.assertIn("stray temp file", r.stderr)
-        self.assertEqual(self.cli().returncode, 0, "a stray temp file does not wedge a deploy")
+        self.assertEqual(r.returncode, 0, "a stray temp file is a WARN, never a failed check\n" + r.stderr)
+        self.assertIn("WARN stray temp file", r.stderr)
+        self.assertEqual(self.cli("--boot-check").returncode, 0, "nor a refused boot")
 
 
 class Portability(unittest.TestCase):
