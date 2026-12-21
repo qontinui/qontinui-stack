@@ -654,6 +654,10 @@ def strip_env(env_file: str, keys_dir: str, live_compose: str | None,
         raise MoveError("the rewrite still carries " + ", ".join(sorted(left)))
     ts = (now or datetime.datetime.now(datetime.timezone.utc)).strftime("%Y%m%dT%H%M%SZ")
     backup = f"{env_file}.pre-pem-move.{ts}"
+    n = 1
+    while os.path.lexists(backup):   # a second strip in the same second (e.g. after a restore)
+        backup = f"{env_file}.pre-pem-move.{ts}.{n}"
+        n += 1
     try:
         write_new(backup, raw, 0o600)
         with open(backup, "rb") as f:
