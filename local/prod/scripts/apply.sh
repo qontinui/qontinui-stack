@@ -9,6 +9,10 @@
 #   APPLY_ACK_PENDING=1 apply.sh <sha>  by hand, once the PENDING items of an
 #                                    exit 8 are live: the same run, but exit 8
 #                                    records <sha> as applied and exits 0
+#   APPLY_BASE=<sha> apply.sh <sha>  by hand, only on a host with no
+#                                    /data/prod/stack-applied: the commit
+#                                    production last ran, when /opt's stamp
+#                                    cannot say (it already holds <sha>)
 # (sudo's env_reset keeps the deploy runner from setting either variable)
 #
 # Plan: qontinui-dev-notes plans/2026-12-21-a-landed-qontinui-stack-local-prod-change-reaches-production-without-anyone-running-it.md
@@ -34,8 +38,12 @@
 #      /data/prod/stack-applied (this script writes it, on exit 0 only) says the
 #      last commit whose every changed service was proved live. <old>, the
 #      rollback target and the base of the comparison, is the applied stamp,
-#      or INSTALLED_FROM on a host this script has never applied to. It must be
-#      a clean commit on main at or behind <sha>. <sha> already applied is exit
+#      or INSTALLED_FROM on a host this script has never applied to (refused
+#      when that already equals <sha>: what ran before is then UNKNOWN; see
+#      APPLY_BASE). It must be a clean commit on main at or behind <sha>. After
+#      an exit 8, /data/prod/stack-pending names that run's sha and PENDING
+#      items: a later run compares from that sha (its recreatable services were
+#      proved live there) and carries the items, so nothing is restarted twice. <sha> already applied is exit
 #      0 with nothing to do; /opt at <sha> but not applied (a run that stopped
 #      part-way, an exit 8, a hand install) is applied again from <old>.
 #   4. Which services <old>..<sha> changes: a service's compose block, a file it
@@ -85,6 +93,7 @@ OPT=/opt/qontinui-prod
 DEPLOY_LOCK=/run/qontinui-prod-deploy.lock
 LOCK=/run/qontinui-stack-apply.lock
 APPLIED=/data/prod/stack-applied
+PENDING=/data/prod/stack-pending
 LOGDIR=/data/prod/logs/stack-apply
 REMOTE=https://github.com/qontinui/qontinui-stack.git
 
@@ -97,7 +106,7 @@ main() {
   exec 8<"$LOCK"; flock -n 8 || { echo "FAIL another apply.sh, or a stack-prod-apply.sh (hand path), is running on this host"; return 2; }
 
   tmp="$(mktemp -d /tmp/stack-apply.XXXXXX)"; trap 'rm -rf "${tmp:-}"' EXIT
-  git clone --quiet "$REMOTE" "$tmp/s" || { echo "FAIL clone of $REMOTE"; return 2; }
+  timeout -k 10 600 git clone --quiet "$REMOTE" "$tmp/s" || { echo "FAIL clone of $REMOTE"; return 2; }
   local head; head="$(git -C "$tmp/s" rev-parse refs/remotes/origin/main)" || { echo "FAIL origin/main unreadable"; return 2; }
   if [ "$head" != "$SHA" ]; then
     git -C "$tmp/s" merge-base --is-ancestor "$SHA" "$head" 2>/dev/null ||
@@ -119,29 +128,49 @@ main() {
   is_installed "$(check "$inst")" "$inst" ||
     { echo "FAIL $OPT does not equal its stamp $inst (hand-edited since its install?): refusing"; return 2; }
   if [ -e "$APPLIED" ]; then
-    old="$(head -1 "$APPLIED" 2>/dev/null || true)"
-    [[ "$old" =~ ^[0-9a-f]{40}$ ]] && git -C "$tmp/s" cat-file -e "$old^{commit}" 2>/dev/null ||
-      { echo "FAIL $APPLIED reads '${old:-UNKNOWN}', not a commit on the remote: refusing"; return 2; }
+    old="$(head -1 "$APPLIED" 2>/dev/null || true)"; local from="$APPLIED"
+  elif [ -n "${APPLY_BASE:-}" ]; then
+    old="$APPLY_BASE"; local from="APPLY_BASE"
+  elif [ "$inst" != "$SHA" ]; then
+    old="$inst"; local from="$OPT/INSTALLED_FROM"
+    echo "INFO no $APPLIED yet: taking $OPT's stamp $inst as the last applied commit"
   else
-    old="$inst"; echo "INFO no $APPLIED yet: taking $OPT's stamp $inst as the last applied commit"
+    echo "FAIL no $APPLIED yet and $OPT already holds $SHA (a hand install.sh?): which commit production last ran is UNKNOWN; re-run as root with APPLY_BASE=<that commit>"
+    return 2
   fi
+  [[ "$old" =~ ^[0-9a-f]{40}$ ]] && git -C "$tmp/s" cat-file -e "$old^{commit}" 2>/dev/null ||
+    { echo "FAIL $from reads '${old:-UNKNOWN}', not a commit on the remote: refusing"; return 2; }
   git -C "$tmp/s" merge-base --is-ancestor "$old" "$SHA" 2>/dev/null ||
     { echo "FAIL the last applied commit $old is not behind $SHA: refusing to move production sideways"; return 2; }
   if [ "$old" = "$SHA" ]; then
     [ "$inst" = "$SHA" ] || { echo "FAIL $APPLIED says $SHA but $OPT holds $inst"; return 2; }
+    rm -f "$PENDING"
     echo "OK   $SHA is already applied: nothing to apply"; return 0
   fi
-  [ "$inst" = "$old" ] || echo "INFO $OPT holds $inst, but the last commit applied live is $old: applying $old..$SHA"
-  echo "INFO the rollback target is $old"
+  # An exit 8 left /opt at its sha with every recreatable service proved live
+  # there and $PENDING naming the rest: compare from that sha (so the services
+  # it proved are not restarted again on every push) and carry the items.
+  local base="$old" carried="" psha="" pitems=""
+  if [ -f "$PENDING" ]; then
+    read -r psha pitems <"$PENDING" || true
+    if [ "$psha" = "$inst" ] && [ "$inst" != "$old" ] &&
+       git -C "$tmp/s" merge-base --is-ancestor "$old" "$inst" 2>/dev/null &&
+       git -C "$tmp/s" merge-base --is-ancestor "$inst" "$SHA" 2>/dev/null; then
+      base="$inst"; carried="$pitems"
+      echo "INFO $inst was applied by a run that ended PENDING (${pitems:-?}): comparing from it, carrying those"
+    fi
+  fi
+  [ "$inst" = "$base" ] || echo "INFO $OPT holds $inst, but the last commit applied live is $base: applying $base..$SHA"
+  echo "INFO the rollback target is $base"
 
-  # Which services does old..SHA change?
-  git -C "$tmp/s" worktree add --quiet --detach "$tmp/o" "$old" 2>/dev/null || { echo "FAIL could not check out $old to compare"; return 2; }
+  # Which services does base..SHA change?
+  git -C "$tmp/s" worktree add --quiet --detach "$tmp/o" "$base" 2>/dev/null || { echo "FAIL could not check out $base to compare"; return 2; }
   local x
   for x in o s; do
-    docker compose -f "$tmp/$x/local/prod/docker-compose.yml" --profile '*' config --no-interpolate --format json >"$tmp/$x.json" 2>/dev/null ||
+    timeout -k 10 120 docker compose -f "$tmp/$x/local/prod/docker-compose.yml" --profile '*' config --no-interpolate --format json >"$tmp/$x.json" 2>/dev/null ||
       { echo "FAIL docker compose config failed at the $x side: the changed services are UNKNOWN"; return 2; }
   done
-  git -C "$tmp/s" diff --name-only "$old" "$SHA" >"$tmp/changed.txt"
+  git -C "$tmp/s" diff --name-only "$base" "$SHA" >"$tmp/changed.txt"
   local changed
   changed="$(python3 - "$tmp" <<'PY'
 import json, os, sys
@@ -190,7 +219,10 @@ PY
       *) pending+=("$c") ;;
     esac
   done
-  echo "INFO changed by $old..$SHA: ${changed:-nothing}; recreating: ${svcs[*]:-none}; pending: ${pending[*]:-none}"
+  for c in $carried; do
+    case " ${pending[*]+"${pending[*]}"} " in *" $c "*) ;; *) pending+=("$c") ;; esac
+  done
+  echo "INFO changed by $base..$SHA: ${changed:-nothing}; recreating: ${svcs[*]:-none}; pending: ${pending[*]:-none}"
   if [ "${APPLY_DRY_RUN:-}" = 1 ]; then echo "OK   dry run: nothing changed"; return 0; fi
 
   install_from() {   # install_from <ref>: check out <ref> in the clone and install it
@@ -203,13 +235,13 @@ PY
   }
   local done_=()
   revert() {   # the previous commit back in /opt, and every touched service on it
-    echo "INFO reverting: re-installing $old"
-    install_from "$old" || { echo "FAIL could not re-install $old"; return 1; }
+    echo "INFO reverting: re-installing $base"
+    install_from "$base" || { echo "FAIL could not re-install $base"; return 1; }
     local s
     for s in "${done_[@]+"${done_[@]}"}"; do
-      recreate "$s" || { echo "FAIL $s did not come back healthy on $old"; return 1; }
+      recreate "$s" || { echo "FAIL $s did not come back healthy on $base"; return 1; }
     done
-    echo "INFO $OPT is back on $old; touched services healthy on it: ${done_[*]:-none}"
+    echo "INFO $OPT is back on $base; touched services healthy on it: ${done_[*]:-none}"
   }
 
   # Seed the applied stamp with the base this run compared from, before /opt
@@ -236,11 +268,14 @@ PY
     echo "PENDING ${pending[*]}"
     echo "INFO installed $SHA and recreated ${svcs[*]:-nothing}; NOT recreated by this script: ${pending[*]}"
     echo "INFO $SHA is not recorded as applied: once those are live, run as root: APPLY_ACK_PENDING=1 $0 $SHA"
+    ( umask 022; printf '%s %s\n' "$SHA" "${pending[*]}" >"$PENDING.tmp" && mv -f "$PENDING.tmp" "$PENDING" ) ||
+      echo "INFO $PENDING could not be written: the next run compares from $base again"
     return 8
   fi
   [ "${#pending[@]}" -gt 0 ] && echo "INFO APPLY_ACK_PENDING=1: recording $SHA as applied; acknowledged as live by hand: ${pending[*]}"
   ( umask 022; printf '%s\n' "$SHA" >"$APPLIED.tmp" && mv -f "$APPLIED.tmp" "$APPLIED" ) ||
     { echo "FAIL $SHA is live but $APPLIED could not be written: the next run re-applies it"; return 1; }
+  rm -f "$PENDING"
   echo "OK   applied $SHA; recreated ${svcs[*]:-nothing}; recorded in $APPLIED"
   return 0
 }
@@ -259,7 +294,7 @@ recreate_edge() {
   [ -e "$DEPLOY_LOCK" ] || : >>"$DEPLOY_LOCK"
   exec 9<"$DEPLOY_LOCK" && flock -w 900 9 || { echo "FAIL the deploy lock stayed held for 15 min"; return 1; }
   local r=0 want got h i
-  docker compose -f "$OPT/local/prod/docker-compose.yml" --env-file /data/prod/secrets/compose.env \
+  timeout -k 10 600 docker compose -f "$OPT/local/prod/docker-compose.yml" --env-file /data/prod/secrets/compose.env \
     up -d --no-deps --force-recreate edge >>"$tmp/edge.log" 2>&1 || { echo "FAIL docker compose up edge"; tail -3 "$tmp/edge.log"; r=1; }
   if [ "$r" = 0 ]; then
     want="$(sha256sum "$OPT/local/prod/Caddyfile" | cut -d' ' -f1)"
@@ -312,6 +347,15 @@ recreate_tagged() {
   dout="$("$d" "${args[@]}" 2>&1)"; rc=$?
   printf '%s\n' "$dout"
   [ "$rc" = 0 ] || { echo "FAIL deploy.sh $svc exit $rc"; return 1; }
+  # A peer deploy that landed between the read and deploy.sh's own lock was
+  # just rolled back: roll forward to it (no --migrator-tag: deploy.sh then
+  # defaults it to the tag, as the CI deploy's own call does).
+  local was
+  was="$(printf '%s\n' "$dout" | sed -n "s/^deploy: $svc now $tag (was \(.*\))\$/\1/p" | tail -1)"
+  if [ -n "$was" ] && [ "$was" != "$tag" ] && [[ "$was" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "INFO a deploy of $was landed while this waited; rolling $svc forward to it again"
+    dout="$("$d" "$svc" "$was" 2>&1)" || { printf '%s\n' "$dout"; echo "FAIL $svc is on $tag, not the $was a peer deployed"; return 1; }
+  fi
   echo "OK   $svc recreated on $OPT's compose and healthy"
 }
 
