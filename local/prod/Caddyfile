@@ -11,30 +11,46 @@
 {
 	auto_https off
 	admin off
-	# coord's and web's WebSocket routes take their bearer as ?token=, and Caddy's
-	# http.log.error lines (every failed upstream dial) carry the request's uri
-	# and headers. Without this filter a prod log read surfaced 44 distinct
-	# device JWTs and Cognito ID tokens in this container's log (finding
-	# d1971170). Authorization and Cookie are already redacted by Caddy itself;
-	# Sec-WebSocket-Protocol is filtered for the subprotocol carriage a client
-	# may move its token to.
+	# Caddy's http.log.error lines (every failed upstream dial) carry the
+	# request's uri and headers. coord's /ws and web's WebSocket routes take
+	# their bearer as ?token=, so without this filter the prod edge log held
+	# live device JWTs and Cognito ID tokens (finding d1971170). Caddy redacts
+	# Authorization and Cookie itself; the query names mirror qontinui-web's
+	# log_sanitizer list (Caddy matches them case-sensitively, hence Token /
+	# TOKEN), and the headers are every credential header coord and web take,
+	# plus Sec-WebSocket-Protocol (a subprotocol bearer) and Referer (a page
+	# URL may carry a token).
 	log default {
 		format filter {
 			wrap json
 			request>uri query {
 				replace token REDACTED
+				replace Token REDACTED
+				replace TOKEN REDACTED
 				replace access_token REDACTED
 				replace id_token REDACTED
+				replace refresh_token REDACTED
+				replace code REDACTED
+				replace client_secret REDACTED
+				replace signature REDACTED
+				replace sig REDACTED
+				replace X-Amz-Signature REDACTED
+				replace X-Amz-Credential REDACTED
+				replace X-Amz-Security-Token REDACTED
+				replace AWSAccessKeyId REDACTED
+				replace api_key REDACTED
+				replace password REDACTED
 			}
-			request>headers>Sec-Websocket-Protocol replace REDACTED
+			request>headers>Sec-Websocket-Protocol delete
+			request>headers>X-Metrics-Token delete
+			request>headers>X-Coord-Admin-Secret delete
+			request>headers>X-Api-Key delete
+			request>headers>X-Access-Token delete
+			request>headers>X-Machine-Key delete
+			request>headers>X-Device-Machine-Key delete
+			request>headers>X-Csrf-Token delete
+			request>headers>Referer delete
 		}
-	}
-	servers {
-		# cloudflared and loopback probes are the only clients; trust their
-		# X-Forwarded-For so coord and web see the real client address, as the
-		# ALB's X-Forwarded-For gave it.
-		trusted_proxies static private_ranges
-		client_ip_headers CF-Connecting-IP X-Forwarded-For
 	}
 }
 
