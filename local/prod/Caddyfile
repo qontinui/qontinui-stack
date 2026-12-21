@@ -15,11 +15,12 @@
 	# request's uri and headers. coord's /ws and web's WebSocket routes take
 	# their bearer as ?token=, so without this filter the prod edge log held
 	# live device JWTs and Cognito ID tokens (finding d1971170). Caddy redacts
-	# Authorization and Cookie itself; the query names mirror qontinui-web's
-	# log_sanitizer list (Caddy matches them case-sensitively, hence Token /
-	# TOKEN), and the headers are every credential header coord and web take,
-	# plus Sec-WebSocket-Protocol (a subprotocol bearer) and Referer (a page
-	# URL may carry a token).
+	# Authorization and Cookie itself. The query names are exact (Caddy has no
+	# wildcard and matches case-sensitively, hence Token / TOKEN): the one query
+	# bearer coord and web accept today (token) plus the usual OAuth / signed-URL
+	# names. A new query bearer must be added here. The headers are the
+	# credential headers coord and web read, plus Sec-WebSocket-Protocol (a
+	# subprotocol bearer) and Referer (a page URL may carry a token).
 	log default {
 		format filter {
 			wrap json
@@ -44,6 +45,7 @@
 			request>headers>Sec-Websocket-Protocol delete
 			request>headers>X-Metrics-Token delete
 			request>headers>X-Coord-Admin-Secret delete
+			request>headers>X-Coord-Service-Secret delete
 			request>headers>X-Api-Key delete
 			request>headers>X-Access-Token delete
 			request>headers>X-Machine-Key delete
