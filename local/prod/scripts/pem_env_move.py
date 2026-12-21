@@ -65,7 +65,7 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
-from typing import Callable, Dict, Optional
+from typing import Callable, Dict, Optional, Sequence
 
 # (content variable, path variable, file name under the keys dir, compose secret name)
 KEYS: tuple[tuple[str, str, str, str], ...] = (
@@ -158,7 +158,7 @@ def parse(text: str) -> list[Entry]:
                 sep = c
                 break
             if not (_is_space(c) or c.isalnum() or c in "_.-[]"):
-                raise MoveError(f"unexpected character {c!r} in a variable name at offset {pos}")
+                raise MoveError(f"unexpected character in a variable name at offset {pos}")
             pos += 1
         key = text[kstart:pos].rstrip()
         if not key:
@@ -338,7 +338,8 @@ def key_file_ok(path: str) -> str | None:
         return "absent"
     st = os.lstat(path)
     if not stat.S_ISREG(st.st_mode):
-        return "not a regular file (a directory left by a mount of a missing file?)"
+        return ("not a regular file (compose creates a missing secret source as a directory: "
+                "if it is an empty one, rmdir it and re-run)")
     if st.st_size == 0:
         return "empty"
     if os.name != "nt" and st.st_mode & 0o077:
@@ -559,12 +560,17 @@ def write_files(env_file: str, keys_dir: str, oracles: list[tuple[str, Oracle]],
 
 
 def strip_env(env_file: str, keys_dir: str, live_compose: str | None,
-              now: datetime.datetime | None = None) -> str:
+              now: datetime.datetime | None = None,
+              serving: Sequence[tuple[str, str | None]] = ()) -> str:
     """Step 2: rewrite coord.env without the content variables -- only when that is safe.
 
     Refuses (MoveError, nothing changed) unless the LIVE compose file gives coord
     the key files (compose_mounts_keys) and every key file is a valid, owner-only
     file holding the same bytes as its variable. Returns 'stripped' or 'already'.
+    `serving` names the OTHER compose files that start coord -- (path, text or
+    None when absent): /opt's, which the boot unit and the CI deploy use. Each
+    must mount the keys too, so a strip run from a clone newer than /opt cannot
+    leave /opt's pre-move compose file to recreate coord with no key source.
     A failure after os.replace is a PostReplaceError: the state is moved.
     """
     raw, text = _read_env(env_file)
@@ -581,6 +587,14 @@ def strip_env(env_file: str, keys_dir: str, live_compose: str | None,
     if probs:
         raise MoveError("the live compose file would not give coord the key files ("
                         + "; ".join(probs) + "): coord.env not stripped")
+    for path, serving_text in serving:
+        if serving_text is None:
+            raise MoveError(f"{path} is absent: the compose file that starts coord cannot be checked; "
+                            "coord.env not stripped")
+        probs = compose_mounts_keys(serving_text, keys_dir)
+        if probs:
+            raise MoveError(f"{path}, which starts coord at boot and in CI deploys, would not give coord "
+                            "the key files (" + "; ".join(probs) + "): coord.env not stripped")
     _consistent(env_file, keys_dir, values)
     for var, _, name, _ in KEYS:
         why = key_file_ok(os.path.join(keys_dir, name))
@@ -636,28 +650,40 @@ def strip_env(env_file: str, keys_dir: str, live_compose: str | None,
 
 def move(env_file: str, keys_dir: str, oracles: list[tuple[str, Oracle]],
          allow_container_drift: bool = False, live_compose: str | None = None,
-         now: datetime.datetime | None = None) -> str:
+         now: datetime.datetime | None = None,
+         serving: Sequence[tuple[str, str | None]] = ()) -> str:
     """write_files then strip_env (deploy.sh's path, run from the live tree).
 
     Returns 'moved' or 'already'.
     """
     wrote = write_files(env_file, keys_dir, oracles, allow_container_drift)
-    stripped = strip_env(env_file, keys_dir, live_compose, now)
+    stripped = strip_env(env_file, keys_dir, live_compose, now, serving)
     return "already" if (wrote, stripped) == ("present", "already") else "moved"
 
 
-def boot_check(env_file: str, keys_dir: str) -> list[str]:
-    """qontinui-prod.service's ExecStartPre: once coord.env no longer carries a
-    content variable, the key files are coord's only copy and must be usable
-    (a missing source mounts an empty directory, see docker-compose.yml)."""
+def boot_check(env_file: str, keys_dir: str, compose_text: str | None) -> list[str]:
+    """qontinui-prod.service's ExecStartPre.
+
+    Whenever compose_text (the tree being started) mounts the key files, all
+    three must be usable key files, whatever coord.env holds: compose would
+    otherwise mount (and create on the host) an empty DIRECTORY. Once coord.env
+    no longer carries a content variable, the full --check verdict applies too.
+    """
+    probs: list[str] = []
+    if compose_text is not None and not compose_mounts_keys(compose_text, keys_dir):
+        for _, _, name, _ in KEYS:
+            why = key_file_ok(os.path.join(keys_dir, name))
+            if why:
+                probs.append(f"{os.path.join(keys_dir, name)}: {why}")
     try:
         _, text = _read_env(env_file)
         if any(e.key in CONTENT_VARS for e in parse(text)):
-            say("coord.env still carries the PEM content variables (they serve coord): nothing to check")
-            return []
+            if not probs:
+                say("coord.env still carries the PEM content variables (they serve coord); key files usable")
+            return probs
     except MoveError as e:
-        return [str(e)]
-    return check(env_file, keys_dir)
+        return probs + [str(e)]
+    return probs + [p for p in check(env_file, keys_dir) if p not in probs]
 
 
 def main(argv: list[str]) -> int:
@@ -666,6 +692,8 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--keys-dir", required=True)
     ap.add_argument("--compose-file", help="the compose file: oracle source, and for the strip step the LIVE one")
     ap.add_argument("--compose-env")
+    ap.add_argument("--serving-compose", action="append", default=[],
+                    help="another compose file that starts coord (/opt's); the strip requires it to mount the keys")
     ap.add_argument("--container")
     ap.add_argument("--docker", default="docker")
     ap.add_argument("--allow-container-drift", action="store_true",
@@ -677,7 +705,18 @@ def main(argv: list[str]) -> int:
     mode.add_argument("--strip-env", action="store_true", help="step 2 only: strip coord.env")
     a = ap.parse_args(argv)
     if a.check or a.boot_check:
-        probs = check(a.env_file, a.keys_dir) if a.check else boot_check(a.env_file, a.keys_dir)
+        if a.check:
+            probs = check(a.env_file, a.keys_dir)
+        else:
+            text = None
+            if a.compose_file:
+                try:
+                    with open(a.compose_file, encoding="utf-8") as f:
+                        text = f.read()
+                except OSError as e:
+                    say(f"NOT MOVED: {a.compose_file}: {_why(e)}")
+                    return 1
+            probs = boot_check(a.env_file, a.keys_dir, text)
         for p in probs:
             say(f"NOT MOVED: {p}")
         if a.check:
@@ -694,8 +733,17 @@ def main(argv: list[str]) -> int:
         if a.compose_file:
             with open(a.compose_file, encoding="utf-8") as f:
                 live = f.read()
+        serving: list[tuple[str, str | None]] = []
+        for path in a.serving_compose:
+            if not os.path.exists(path):
+                serving.append((path, None))
+                continue
+            if a.compose_file and os.path.samefile(path, a.compose_file):
+                continue   # the live tree IS the serving one (install.sh --strip-env, /opt's deploy.sh)
+            with open(path, encoding="utf-8") as f:
+                serving.append((path, f.read()))
         if a.strip_env:
-            strip_env(a.env_file, a.keys_dir, live)
+            strip_env(a.env_file, a.keys_dir, live, serving=serving)
             return 0
         if a.compose_file:
             oracles.append(("docker compose config", compose_oracle(a.docker, a.compose_file, a.compose_env)))
@@ -708,7 +756,7 @@ def main(argv: list[str]) -> int:
         if a.write_files:
             write_files(a.env_file, a.keys_dir, oracles, a.allow_container_drift)
         else:
-            move(a.env_file, a.keys_dir, oracles, a.allow_container_drift, live)
+            move(a.env_file, a.keys_dir, oracles, a.allow_container_drift, live, serving=serving)
     except PostReplaceError as e:
         try:
             say(f"MOVED, THEN FAILED: {e}")

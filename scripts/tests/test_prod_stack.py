@@ -180,6 +180,11 @@ class Compose(unittest.TestCase):
         self.assertLess(write, guard)
         self.assertLess(guard, swap)
         self.assertLess(swap, strip)
+        # A strip run from any tree also requires /opt's compose file (boot unit, CI
+        # deploys) to mount the keys.
+        wrapper = (PROD / "scripts" / "move-pem-env-to-files.sh").read_text(encoding="utf-8")
+        self.assertIn('OPT_ROOT="${QONTINUI_PROD_OPT_ROOT:-/opt/qontinui-prod}"', wrapper)
+        self.assertIn('--serving-compose "$OPT_ROOT/local/prod/docker-compose.yml"', wrapper)
         for gone in ("DANGER", "trap ", "on_swap_abort", "old_tree_live"):
             self.assertNotIn(gone, install, "the order makes the dangerous state unreachable: no trap machinery")
 

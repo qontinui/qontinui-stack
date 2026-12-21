@@ -486,15 +486,49 @@ class Move(unittest.TestCase):
 
     def test_boot_check(self) -> None:
         err = io.StringIO()
+        live = live_compose(self.keys)
         with contextlib.redirect_stderr(err):
-            self.assertEqual(pem.boot_check(str(self.env), str(self.keys)), [], "not moved yet: the variables serve")
+            self.assertEqual(pem.boot_check(str(self.env), str(self.keys), None), [],
+                             "not moved, a tree that does not mount the keys: the variables serve")
+            probs = pem.boot_check(str(self.env), str(self.keys), live)
+            self.assertEqual(len(probs), 3, "a tree that mounts the keys needs all three files, whatever coord.env holds")
+            self.assertTrue(all("absent" in p for p in probs), probs)
+            pem.write_files(str(self.env), str(self.keys), [])
+            self.assertEqual(pem.boot_check(str(self.env), str(self.keys), live), [], "written, not yet stripped")
             self.assertEqual(self.run_move()[0], "moved")
-            self.assertEqual(pem.boot_check(str(self.env), str(self.keys)), [])
+            self.assertEqual(pem.boot_check(str(self.env), str(self.keys), live), [])
+            self.assertEqual(pem.boot_check(str(self.env), str(self.keys), None), [])
             f = self.keys / "github-dev-app.pem"
             os.chmod(f, 0o600)
             f.unlink()
-            f.mkdir()   # what a mount of the missing source leaves behind
-            self.assertTrue(any("not a regular file" in p for p in pem.boot_check(str(self.env), str(self.keys))))
+            f.mkdir()   # what compose leaves on the host for a missing source
+            for text in (live, None):
+                probs = pem.boot_check(str(self.env), str(self.keys), text)
+                self.assertEqual(len(probs), 1, probs)
+                self.assertIn("not a regular file", probs[0])
+                self.assertIn("rmdir", probs[0])
+
+    def test_strip_refuses_unless_the_serving_compose_mounts_the_files_too(self) -> None:
+        # A clone newer than /opt: its own compose file mounts the keys, /opt's does
+        # not. Stripping would leave /opt (boot unit, CI deploys) to recreate coord
+        # with no key source, and jwt.rs would MINT.
+        old = live_compose(self.keys, drop="COORD_JWT_KEY_PATH:")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            pem.write_files(str(self.env), str(self.keys), [])
+            for serving, why in (([("/opt/x.yml", old)], "starts coord at boot and in CI deploys"),
+                                 ([("/opt/x.yml", None)], "/opt/x.yml is absent")):
+                with self.assertRaises(pem.MoveError) as cm:
+                    pem.strip_env(str(self.env), str(self.keys), live_compose(self.keys), serving=serving)
+                self.assertIn(why, str(cm.exception))
+                self.assertEqual(self.env.read_bytes(), self.before)
+            with self.assertRaises(pem.MoveError):
+                pem.move(str(self.env), str(self.keys), [], False, live_compose(self.keys),
+                         serving=[("/opt/x.yml", old)])
+            self.assertEqual(self.env.read_bytes(), self.before)
+            self.assertEqual(self.backups(), [])
+            self.assertEqual(pem.strip_env(str(self.env), str(self.keys), live_compose(self.keys),
+                                           serving=[("/opt/x.yml", live_compose(self.keys))]), "stripped")
 
 
 class Cli(unittest.TestCase):
@@ -534,11 +568,30 @@ class Cli(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.cli("--check").returncode, 0)
         self.assertEqual(self.cli("--boot-check").returncode, 0)
+        self.assertEqual(self.cli("--boot-check", "--compose-file", self.live()).returncode, 0)
         r = self.cli("--strip-env", "--compose-file", self.live())
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("already moved", r.stderr)
         for v in VALUES.values():
             self.assertNotIn(v.splitlines()[1], r.stdout + r.stderr)
+
+    def test_strip_from_a_tree_newer_than_opt_refuses(self) -> None:
+        opt = self.d / "opt.yml"
+        opt.write_text(live_compose(self.d / "keys", drop="COORD_JWT_KEY_PATH:"), encoding="utf-8", newline="\n")
+        before = (self.d / "coord.env").read_bytes()
+        self.assertEqual(self.cli("--write-files").returncode, 0)
+        for serving in (str(opt), str(self.d / "absent.yml")):
+            r = self.cli("--strip-env", "--compose-file", self.live(), "--serving-compose", serving)
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertIn("coord.env not stripped", r.stderr)
+            self.assertEqual((self.d / "coord.env").read_bytes(), before)
+        r = self.cli("--strip-env", "--compose-file", self.live(), "--serving-compose", self.live())
+        self.assertEqual(r.returncode, 0, "the live tree IS /opt's (install.sh --strip-env)\n" + r.stderr)
+
+    def test_boot_check_reads_the_compose_file(self) -> None:
+        r = self.cli("--boot-check", "--compose-file", self.live())
+        self.assertEqual(r.returncode, 1, "a tree that mounts the keys and no key files: boot refuses\n" + r.stderr)
+        self.assertEqual(self.cli("--boot-check").returncode, 0)
 
     def test_compose_flags_go_together(self) -> None:
         self.assertEqual(self.cli("--compose-file", "x").returncode, 2)

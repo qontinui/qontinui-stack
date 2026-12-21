@@ -99,7 +99,9 @@ over the file in coord, and an env print shows it. To rotate a key, replace its
 file (same mode) under the lock and recreate coord. `deploy.sh coord` runs
 `scripts/move-pem-env-to-files.sh` first, which moved them on its first run and
 is a no-op since; it refuses (and `deploy.sh` exits 2, nothing changed) if a key
-file is missing. The move is two steps in a fixed order: write the key files
+file is missing. It strips coord.env only when `/opt/qontinui-prod`'s compose
+file (the one the boot unit and CI deploys use) mounts the keys too, so a run
+from a clone newer than `/opt` writes the files and refuses the strip. The move is two steps in a fixed order: write the key files
 (coord.env untouched, so the keys still win in coord), and only from a live tree
 whose compose file mounts them, strip coord.env. `install.sh` writes before its
 `/opt` swap and strips after it, so no interruption leaves coord.env without its
@@ -113,8 +115,8 @@ and redeploy coord.
 After the move, **never run an `install.sh` (or start a compose file) from a
 commit older than the move** without first restoring that backup: its compose
 file sets no `COORD_JWT_KEY_PATH`, so coord would find no key and MINT a new one,
-and every device JWT would stop verifying. This `install.sh` refuses such a tree
-itself; an older one cannot. Once coord has run healthy on the files (same `kid`
+and every device JWT would stop verifying. This `install.sh`'s re-mint guard
+guards future trees; older trees are protected only by restoring the backup. Once coord has run healthy on the files (same `kid`
 in its log as before the move), delete the `coord.env.pre-pem-move.*` backups:
 each holds all three keys. `move-pem-env-to-files.sh --check` also names any
 `.pem-move.*` / `.coord.env.*` temp file an interrupted run left behind.

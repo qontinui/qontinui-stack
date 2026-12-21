@@ -16,12 +16,19 @@
 #                  them back. coord.env is untouched: safe under any compose file.
 #   --strip-env    only if THIS tree's compose file (the live one, when run from
 #                  /opt/qontinui-prod) mounts the files and they hold the same
-#                  bytes: back coord.env up (coord.env.pre-pem-move.<UTC ts>,
-#                  0600) and rewrite it without the three variables.
+#                  bytes, AND /opt/qontinui-prod's compose file (the one the
+#                  boot unit and CI deploys start coord from) mounts them too:
+#                  back coord.env up (coord.env.pre-pem-move.<UTC ts>, 0600) and
+#                  rewrite it without the three variables. So a run from a clone
+#                  newer than /opt writes the files and refuses the strip.
 #
 # No mode flag runs both: deploy.sh does that before it recreates coord, from the
 # live tree. install.sh runs --write-files from the new tree before the /opt
-# swap and --strip-env from /opt after it. The boot unit runs --boot-check.
+# swap and --strip-env from /opt after it. The boot unit runs --boot-check: it
+# refuses whenever this tree's compose file mounts the key files and one of them
+# is not a usable key file, whatever coord.env holds.
+#
+# QONTINUI_PROD_OPT_ROOT overrides /opt/qontinui-prod for tests only.
 # Idempotent: once moved, every run is a no-op exit 0.
 #
 # EXIT: 0 done (or nothing to do); 1 refused -- coord.env is unchanged; 2 usage
@@ -42,6 +49,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 S=/data/prod/secrets
 KEYS_DIR="$S/coord-keys"
 LOCK=/run/qontinui-prod-deploy.lock
+OPT_ROOT="${QONTINUI_PROD_OPT_ROOT:-/opt/qontinui-prod}"
 [ "$(id -u)" = 0 ] || { echo "move-pem-env-to-files: run as root" >&2; exit 2; }
 check=0
 for a in "$@"; do
@@ -52,7 +60,8 @@ for a in "$@"; do
   esac
 done
 if [ "$check" = 1 ]; then
-  exec python3 "$here/pem_env_move.py" --env-file "$S/coord.env" --keys-dir "$KEYS_DIR" "$@"
+  exec python3 "$here/pem_env_move.py" --env-file "$S/coord.env" --keys-dir "$KEYS_DIR" \
+    --compose-file "$here/../docker-compose.yml" "$@"
 fi
 if [ "${QONTINUI_PROD_DEPLOY_LOCK_HELD:-}" != 1 ]; then
   exec 9>"$LOCK"
@@ -61,4 +70,5 @@ fi
 umask 077
 exec python3 "$here/pem_env_move.py" --env-file "$S/coord.env" --keys-dir "$KEYS_DIR" \
   --compose-file "$here/../docker-compose.yml" --compose-env "$S/compose.env" \
+  --serving-compose "$OPT_ROOT/local/prod/docker-compose.yml" \
   --container qontinui-prod-coord "$@"
