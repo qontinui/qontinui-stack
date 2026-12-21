@@ -694,6 +694,24 @@ class DeployBehaviour(unittest.TestCase):
         self.assertEqual((self.t / "secrets" / "compose.env").read_text(), before)
         self.assertFalse((self.t / "calls").exists() and "up -d" in (self.t / "calls").read_text())
 
+    def test_current_redeploys_the_recorded_tag(self) -> None:
+        r = self.deploy("coord", "current")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.tag(), self.OLD)
+        self.assertIn(f"deploy: coord now {self.OLD} (was {self.OLD})", r.stdout + r.stderr)
+
+    def test_current_web_uses_the_recorded_migrator_tag(self) -> None:
+        (self.t / "secrets" / "compose.env").write_text(f"COORD_TAG={self.OLD}\nWEB_TAG={self.NEW}\nMIGRATOR_TAG={self.OLD}\n")
+        r = self.deploy("web", "current")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.tag("WEB_TAG"), self.NEW)
+        self.assertEqual(self.tag("MIGRATOR_TAG"), self.OLD)
+
+    def test_current_refuses_a_migrator_tag(self) -> None:
+        r = self.deploy("web", "current", "--migrator-tag", self.NEW)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertEqual(self.tag("WEB_TAG"), self.OLD)
+
     def test_retention_keeps_running_previous_and_newest_five(self) -> None:
         extra = [f"qontinui-prod-coord {c * 40} 2026-12-05T0{i}:00:00Z" for i, c in enumerate("3456789a")]
         with (self.t / "images").open("a") as f:
@@ -708,9 +726,6 @@ class DeployBehaviour(unittest.TestCase):
         # other repos untouched
         self.assertIn(f"qontinui-prod-web {self.OLD}", (self.t / "images").read_text())
 
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class StackLane(unittest.TestCase):
@@ -765,3 +780,27 @@ class StackLane(unittest.TestCase):
         self.assertIn("coord|web) echo docker ;;", f)
         self.assertIn('stack) echo "" ;;', f)
         self.assertIn('-G "$(groups_of "$svc")"', INSTALLER.read_text(encoding="utf-8"))
+
+    def test_apply_uses_one_root_owned_lock_and_ignores_job_signals(self) -> None:
+        self.assertNotIn("/tmp/stack-prod-apply.lock", self.AP)
+        self.assertIn("LOCK=/run/qontinui-stack-apply.lock", self.AP)
+        self.assertIn("trap '' INT TERM HUP PIPE", self.AP)
+
+    def test_applied_stamp_is_written_only_past_the_pending_check(self) -> None:
+        body = self.AP.split("\nmain() {", 1)[1]
+        self.assertLess(body.index('echo "PENDING ${pending[*]}"'), body.rindex('mv -f "$APPLIED.tmp" "$APPLIED"'))
+        self.assertLess(body.index('$APPLIED.tmp'), body.index('install_from "$SHA" ||'), "seeded before /opt moves")
+        self.assertIn("merge-base --is-ancestor \"$old\" \"$SHA\"", body)
+
+    def test_apply_recreates_through_deploy_sh_current(self) -> None:
+        self.assertIn("deploy.sh coord|web TAG|current", DEPLOY.read_text(encoding="utf-8"))
+        self.assertIn('"$d" "$svc" current', self.AP)
+
+    def test_only_the_apply_job_queues(self) -> None:
+        head = self.WF.split("\njobs:\n", 1)[0]
+        self.assertNotRegex(head, r"(?m)^concurrency:")
+        self.assertIn("group: deploy-stack-apply", self.WF.split("\n  apply:\n", 1)[1])
+
+
+if __name__ == "__main__":
+    unittest.main()

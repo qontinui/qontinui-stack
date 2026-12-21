@@ -39,9 +39,9 @@ on: # workflow_run on main only; the gate re-checks every field it trusts
 permissions:
   contents: read
 
-concurrency:
-  group: deploy-stack
-  cancel-in-progress: false
+# No workflow-level concurrency: GitHub keeps one PENDING run per group, so
+# every workflow_run delivery (a failed CI run, a fork's `main`) would replace a
+# verified run waiting its turn, before its `if:` skips it. Only `apply` queues.
 
 jobs:
   gate:
@@ -92,27 +92,31 @@ jobs:
             echo "Superseded: \`$SHA\` is behind main (\`$head\`); nothing applied." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          # Every push-triggered workflow run on the sha (this workflow is
-          # workflow_run/dispatch-triggered, so never among them), complete.
+          # Wait until everything on the sha has finished: every push-triggered
+          # workflow run (this workflow is workflow_run/dispatch-triggered, so
+          # never among them), every check run from another app (coord's merge
+          # gate, ...) and the combined commit status. Then judge all three.
           deadline=$(( $(date +%s) + 2400 ))
           while :; do
             runs="$(gh api --paginate "repos/$R/actions/runs?head_sha=$SHA&event=push&per_page=100" \
               --jq '.workflow_runs[] | [.name, .status, (.conclusion // "")] | @tsv')"
-            pending="$(printf '%s\n' "$runs" | awk -F'\t' 'NF && $2 != "completed"' | wc -l)"
+            checks="$(gh api --paginate "repos/$R/commits/$SHA/check-runs?per_page=100" \
+              --jq '.check_runs[] | select(.app.slug != "github-actions") | [.name, .status, (.conclusion // "")] | @tsv')"
+            status="$(gh api "repos/$R/commits/$SHA/status" --jq 'if .total_count == 0 then "none" else .state end')"
+            pending="$(printf '%s\n%s\n' "$runs" "$checks" | awk -F'\t' 'NF && $2 != "completed"' | wc -l)"
+            [ "$status" = pending ] && pending=$((pending + 1))
             [ "$pending" = 0 ] && break
-            [ "$(date +%s)" -lt "$deadline" ] || { echo "::error::$pending workflow run(s) on $SHA still not complete after 40 min: not verified"; exit 1; }
+            [ "$(date +%s)" -lt "$deadline" ] || { echo "::error::$pending run(s), check run(s) or the commit status on $SHA still not complete after 40 min: not verified"; exit 1; }
             sleep 30
           done
           printf '%s\n' "$runs" | awk -F'\t' 'NF {print "  run: " $1 " -> " $3}'
+          printf '%s\n' "$checks" | awk -F'\t' 'NF {print "  check: " $1 " -> " $3}'
           good="$(printf '%s\n' "$runs" | awk -F'\t' 'NF && $3 == "success"' | wc -l)"
           bad="$(printf '%s\n' "$runs" | awk -F'\t' 'NF && $3 != "success" && $3 != "skipped" && $3 != "neutral"' | wc -l)"
           [ "$bad" = 0 ] || { echo "::error::$bad push workflow run(s) on $SHA did not pass: not verified"; exit 1; }
           [ "$good" -gt 0 ] || { echo "::error::no push workflow run on $SHA succeeded: not verified (UNKNOWN)"; exit 1; }
-          # Check runs from other apps (coord's merge gate, ...), complete and passing.
-          other="$(gh api --paginate "repos/$R/commits/$SHA/check-runs?per_page=100" \
-            --jq '.check_runs[] | select(.app.slug != "github-actions") | select(.status != "completed" or ((.conclusion // "") | IN("success","neutral","skipped") | not)) | .name')"
+          other="$(printf '%s\n' "$checks" | awk -F'\t' 'NF && $3 != "success" && $3 != "skipped" && $3 != "neutral" {print $1}')"
           [ -z "$other" ] || { echo "::error::non-Actions check runs on $SHA not passing: $other"; exit 1; }
-          status="$(gh api "repos/$R/commits/$SHA/status" --jq 'if .total_count == 0 then "none" else .state end')"
           case "$status" in success|none) ;; *) echo "::error::combined commit status on $SHA is $status: not verified"; exit 1 ;; esac
           echo "verified $SHA: $good push workflow run(s) succeeded, commit status $status"
           { echo "deploy=true"; echo "sha=$SHA"; } >> "$GITHUB_OUTPUT"
@@ -122,6 +126,9 @@ jobs:
     needs: gate
     if: ${{ needs.gate.outputs.deploy == 'true' }}
     runs-on: [self-hosted, qontinui-prod-deploy]
+    concurrency:
+      group: deploy-stack-apply
+      cancel-in-progress: false
     timeout-minutes: 75
     permissions: {}
     steps:

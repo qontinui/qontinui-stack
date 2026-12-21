@@ -5,8 +5,11 @@
 #
 #   apply.sh <40-hex sha>
 #   APPLY_DRY_RUN=1 apply.sh <sha>   steps 1-4 only: print what would change,
-#                                    change nothing (sudo's env_reset keeps the
-#                                    deploy runner from setting it)
+#                                    change nothing
+#   APPLY_ACK_PENDING=1 apply.sh <sha>  by hand, once the PENDING items of an
+#                                    exit 8 are live: the same run, but exit 8
+#                                    records <sha> as applied and exits 0
+# (sudo's env_reset keeps the deploy runner from setting either variable)
 #
 # Plan: qontinui-dev-notes plans/2026-12-21-a-landed-qontinui-stack-local-prod-change-reaches-production-without-anyone-running-it.md
 # (Phase 1). The caller is .github/workflows/deploy-stack.yml on the stack's
@@ -20,15 +23,21 @@
 #   sudo /opt/qontinui-prod/local/prod/scripts/apply.sh <sha>
 #
 # Steps, each refusing before the next:
-#   1. Root, /data/prod/SERVING present, one run at a time (this script's lock,
-#      and qontinui-claude-config's stack-prod-apply.sh hand path is refused
-#      while it holds /tmp/stack-prod-apply.lock).
+#   1. Root, /data/prod/SERVING present, one run at a time: /run/qontinui-stack-apply.lock,
+#      which qontinui-claude-config's stack-prod-apply.sh hand path also holds
+#      for its whole run.
 #   2. A fresh clone; <sha> must be origin/main's HEAD now. An older sha is
 #      SUPERSEDED (exit 9, nothing changed): the run for the newer head applies
 #      it, and a re-run of an old workflow run can never roll /opt backwards.
-#   3. The rollback target: /opt's stamp (INSTALLED_FROM) is a clean commit on
-#      the remote, and /opt's tree equals it (install.sh --check
-#      --expect-commit). /opt already at <sha> is exit 0 with nothing to do.
+#   3. Two stamps. INSTALLED_FROM (install.sh writes it) says what /opt holds;
+#      /opt's tree must equal it (install.sh --check --expect-commit).
+#      /data/prod/stack-applied (this script writes it, on exit 0 only) says the
+#      last commit whose every changed service was proved live. <old>, the
+#      rollback target and the base of the comparison, is the applied stamp,
+#      or INSTALLED_FROM on a host this script has never applied to. It must be
+#      a clean commit on main at or behind <sha>. <sha> already applied is exit
+#      0 with nothing to do; /opt at <sha> but not applied (a run that stopped
+#      part-way, an exit 8, a hand install) is applied again from <old>.
 #   4. Which services <old>..<sha> changes: a service's compose block, a file it
 #      reads (env_file, bind mount) or its build context. coord, web (with its
 #      migrator) and edge are recreated here; anything else -- another service,
@@ -45,12 +54,12 @@
 #      this run touched is recreated on it again.
 #
 # OUTPUT goes to /data/prod/logs/stack-apply/<time>-<sha12>.log and is printed
-# at the end. SIGPIPE is ignored: a cancelled job kills sudo and its reader but
-# not this root process (deploy.sh's header has the measurement), so it runs to
-# its end -- applied, or put back -- instead of stopping half-way.
+# at the end. INT, TERM, HUP and PIPE are ignored: a cancelled job (or a Ctrl-C
+# by hand) does not stop this root process half-way (deploy.sh's header has the
+# measurement); it runs to its end -- applied, or put back.
 #
 # Exit codes -- the workflow relies on each:
-#   0 applied and verified (or /opt was already at <sha>)
+#   0 applied and verified (or <sha> was already applied)
 #   1 failed after the host changed and was NOT fully put back; the FAIL line
 #     says which part. Read the log and /data/prod/logs/deploys.log
 #   2 usage, or refused before anything on the host changed
@@ -60,7 +69,9 @@
 #     previous commit is re-installed (NOT live)
 #   8 installed and every recreatable changed service verified, but the PENDING
 #     line names what this script cannot restart: carrying those live is a
-#     change to this script (or a host step), never a hand-off
+#     change to this script (or a host step), never a hand-off. <sha> is NOT
+#     recorded as applied, so every later run names them again until they are
+#     live and a root run with APPLY_ACK_PENDING=1 records it
 #   9 superseded: <sha> is no longer origin/main's head; nothing changed
 set -uo pipefail
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -73,21 +84,17 @@ SHA="${1:-}"
 OPT=/opt/qontinui-prod
 DEPLOY_LOCK=/run/qontinui-prod-deploy.lock
 LOCK=/run/qontinui-stack-apply.lock
-HAND_LOCK=/tmp/stack-prod-apply.lock
+APPLIED=/data/prod/stack-applied
 LOGDIR=/data/prod/logs/stack-apply
 REMOTE=https://github.com/qontinui/qontinui-stack.git
 
 main() {
   exec </dev/null
   test -e /data/prod/SERVING || { echo "FAIL /data/prod/SERVING is absent: this host is not serving production"; return 2; }
-  # 0644 so the non-root hand path can open it read-only and see it held.
-  ( umask 022; : >>"$LOCK" ) || { echo "FAIL cannot create $LOCK"; return 2; }
-  exec 8<"$LOCK"; flock -n 8 || { echo "FAIL another apply.sh is running on this host"; return 2; }
-  # Read-only: fs.protected_regular forbids root an O_CREAT open of another
-  # user's file in /tmp, and a read fd is enough for flock.
-  if [ -e "$HAND_LOCK" ]; then
-    exec 7<"$HAND_LOCK" && flock -n 7 || { echo "FAIL a stack-prod-apply.sh (hand path) is running on this host"; return 2; }
-  fi
+  # Root-owned in /run, 0644 so the non-root hand path can open it read-only
+  # and hold it too (a read fd is enough for flock).
+  [ -f "$LOCK" ] && [ ! -L "$LOCK" ] || { rm -f "$LOCK"; ( umask 022; : >>"$LOCK" ); } || { echo "FAIL cannot create $LOCK"; return 2; }
+  exec 8<"$LOCK"; flock -n 8 || { echo "FAIL another apply.sh, or a stack-prod-apply.sh (hand path), is running on this host"; return 2; }
 
   tmp="$(mktemp -d /tmp/stack-apply.XXXXXX)"; trap 'rm -rf "${tmp:-}"' EXIT
   git clone --quiet "$REMOTE" "$tmp/s" || { echo "FAIL clone of $REMOTE"; return 2; }
@@ -99,23 +106,33 @@ main() {
   fi
   git -C "$tmp/s" checkout --quiet --detach "$SHA" || { echo "FAIL checkout $SHA"; return 2; }
 
-  # The rollback target, proved before anything changes.
-  local old; old="$(head -1 "$OPT/INSTALLED_FROM" 2>/dev/null || true)"
-  [[ "$old" =~ ^[0-9a-f]{40}$ ]] && git -C "$tmp/s" cat-file -e "$old^{commit}" 2>/dev/null ||
-    { echo "FAIL $OPT was installed from '${old:-UNKNOWN}', not a clean commit on the remote: no rollback target, refusing"; return 2; }
+  # The two stamps, proved before anything changes.
+  local inst old
+  inst="$(head -1 "$OPT/INSTALLED_FROM" 2>/dev/null || true)"
+  [[ "$inst" =~ ^[0-9a-f]{40}$ ]] && git -C "$tmp/s" cat-file -e "$inst^{commit}" 2>/dev/null ||
+    { echo "FAIL $OPT was installed from '${inst:-UNKNOWN}', not a clean commit on the remote: refusing"; return 2; }
   is_installed() {
     printf '%s\n' "$1" | grep -qxF "OK   $OPT was installed from $2" &&
       printf '%s\n' "$1" | grep -qxF "OK   $OPT/local/prod and $OPT/object-store equal $2"
   }
   check() { bash "$tmp/s/local/prod/install.sh" --check --expect-commit "$1" 2>&1; }
-  local pre; pre="$(check "$old")"
-  if [ "$old" = "$SHA" ]; then
-    is_installed "$pre" "$SHA" || { echo "FAIL $OPT is stamped $SHA but its tree differs (hand-edited?)"; return 2; }
-    echo "OK   $OPT is already installed from $SHA: nothing to apply"; return 0
+  is_installed "$(check "$inst")" "$inst" ||
+    { echo "FAIL $OPT does not equal its stamp $inst (hand-edited since its install?): refusing"; return 2; }
+  if [ -e "$APPLIED" ]; then
+    old="$(head -1 "$APPLIED" 2>/dev/null || true)"
+    [[ "$old" =~ ^[0-9a-f]{40}$ ]] && git -C "$tmp/s" cat-file -e "$old^{commit}" 2>/dev/null ||
+      { echo "FAIL $APPLIED reads '${old:-UNKNOWN}', not a commit on the remote: refusing"; return 2; }
+  else
+    old="$inst"; echo "INFO no $APPLIED yet: taking $OPT's stamp $inst as the last applied commit"
   fi
-  is_installed "$pre" "$old" ||
-    { echo "FAIL $OPT does not equal its stamp $old (hand-edited since its install?): no clean rollback target, refusing"; return 2; }
-  echo "INFO $OPT is installed from $old (the rollback target)"
+  git -C "$tmp/s" merge-base --is-ancestor "$old" "$SHA" 2>/dev/null ||
+    { echo "FAIL the last applied commit $old is not behind $SHA: refusing to move production sideways"; return 2; }
+  if [ "$old" = "$SHA" ]; then
+    [ "$inst" = "$SHA" ] || { echo "FAIL $APPLIED says $SHA but $OPT holds $inst"; return 2; }
+    echo "OK   $SHA is already applied: nothing to apply"; return 0
+  fi
+  [ "$inst" = "$old" ] || echo "INFO $OPT holds $inst, but the last commit applied live is $old: applying $old..$SHA"
+  echo "INFO the rollback target is $old"
 
   # Which services does old..SHA change?
   git -C "$tmp/s" worktree add --quiet --detach "$tmp/o" "$old" 2>/dev/null || { echo "FAIL could not check out $old to compare"; return 2; }
@@ -178,8 +195,10 @@ PY
 
   install_from() {   # install_from <ref>: check out <ref> in the clone and install it
     git -C "$tmp/s" checkout --quiet --detach "$1" || return 1
+    : >"$tmp/install.log"
     bash "$tmp/s/local/prod/install.sh" >>"$tmp/install.log" 2>&1; local r=$?
-    tail -3 "$tmp/install.log" | sed 's/^/INFO install.sh: /'
+    if [ "$r" = 0 ]; then tail -3 "$tmp/install.log" | sed 's/^/INFO install.sh: /'
+    else echo "INFO install.sh of $1 exit $r:"; sed 's/^/INFO install.sh: /' "$tmp/install.log"; fi
     [ "$r" = 0 ] && is_installed "$(check "$1")" "$1"
   }
   local done_=()
@@ -193,6 +212,13 @@ PY
     echo "INFO $OPT is back on $old; touched services healthy on it: ${done_[*]:-none}"
   }
 
+  # Seed the applied stamp with the base this run compared from, before /opt
+  # moves: otherwise a run that stops short of exit 0 leaves the NEXT run
+  # reading /opt's new stamp as applied.
+  if [ ! -e "$APPLIED" ]; then
+    ( umask 022; printf '%s\n' "$old" >"$APPLIED.tmp" && mv -f "$APPLIED.tmp" "$APPLIED" ) ||
+      { echo "FAIL cannot write $APPLIED: nothing changed"; return 2; }
+  fi
   install_from "$SHA" || { echo "FAIL install of $SHA"; revert || return 1; return 7; }
   echo "OK   $OPT installed from $SHA"
 
@@ -206,12 +232,16 @@ PY
     fi
   done
   is_installed "$(check "$SHA")" "$SHA" || { echo "FAIL $OPT moved off $SHA during this run"; return 1; }
-  if [ "${#pending[@]}" -gt 0 ]; then
+  if [ "${#pending[@]}" -gt 0 ] && [ "${APPLY_ACK_PENDING:-}" != 1 ]; then
     echo "PENDING ${pending[*]}"
     echo "INFO installed $SHA and recreated ${svcs[*]:-nothing}; NOT recreated by this script: ${pending[*]}"
+    echo "INFO $SHA is not recorded as applied: once those are live, run as root: APPLY_ACK_PENDING=1 $0 $SHA"
     return 8
   fi
-  echo "OK   applied $SHA; recreated ${svcs[*]:-nothing}"
+  [ "${#pending[@]}" -gt 0 ] && echo "INFO APPLY_ACK_PENDING=1: recording $SHA as applied; acknowledged as live by hand: ${pending[*]}"
+  ( umask 022; printf '%s\n' "$SHA" >"$APPLIED.tmp" && mv -f "$APPLIED.tmp" "$APPLIED" ) ||
+    { echo "FAIL $SHA is live but $APPLIED could not be written: the next run re-applies it"; return 1; }
+  echo "OK   applied $SHA; recreated ${svcs[*]:-nothing}; recorded in $APPLIED"
   return 0
 }
 
@@ -253,10 +283,21 @@ recreate_edge() {
 tag_of() { sed -n "s/^$1=//p" | tr -d '"' | head -1; }
 
 recreate_tagged() {
-  local svc=$1 var tags tag mtag dout rc was
+  local svc=$1 var tags tag mtag dout rc
+  local d="$OPT/local/prod/scripts/deploy.sh"
+  # deploy.sh's `current` arm reads the tags under its own lock, so a deploy
+  # queued meanwhile can never be rolled back to a stale tag.
+  if grep -qF 'deploy.sh coord|web TAG|current' "$d"; then
+    echo "INFO recreating $svc on its current tag"
+    dout="$("$d" "$svc" current 2>&1)"; rc=$?
+    printf '%s\n' "$dout"
+    [ "$rc" = 0 ] || { echo "FAIL deploy.sh $svc current exit $rc"; return 1; }
+    echo "OK   $svc recreated on $OPT's compose and healthy"
+    return 0
+  fi
+  # A deploy.sh with no `current` arm (a revert to a commit before it): the
+  # tags are read under the deploy lock, then deploy.sh takes it again.
   var="$(printf '%s' "$svc" | tr a-z A-Z)_TAG"
-  # Read under the deploy lock, so never mid-roll; a deploy queued on it can
-  # still slip in before deploy.sh takes it, and is rolled forward to below.
   tags="$(flock -w 900 "$DEPLOY_LOCK" grep -E "^(${var}|MIGRATOR_TAG)=" /data/prod/secrets/compose.env)" ||
     { echo "FAIL the deploy lock stayed held for 15 min, or the tags are unreadable"; return 1; }
   tag="$(printf '%s\n' "$tags" | tag_of "$var")"
@@ -267,20 +308,14 @@ recreate_tagged() {
     [[ "$mtag" =~ ^[0-9a-f]{40}$ ]] || { echo "FAIL current MIGRATOR_TAG unreadable"; return 1; }
     args+=(--migrator-tag "$mtag")
   fi
-  echo "INFO recreating $svc on its current tag $tag"
-  dout="$("$OPT/local/prod/scripts/deploy.sh" "${args[@]}" 2>&1)"; rc=$?
+  echo "INFO recreating $svc on its current tag $tag (this deploy.sh has no current arm)"
+  dout="$("$d" "${args[@]}" 2>&1)"; rc=$?
   printf '%s\n' "$dout"
   [ "$rc" = 0 ] || { echo "FAIL deploy.sh $svc exit $rc"; return 1; }
-  was="$(printf '%s\n' "$dout" | sed -n "s/^deploy: $svc now $tag (was \(.*\))\$/\1/p" | tail -1)"
-  if [ -n "$was" ] && [ "$was" != "$tag" ] && [[ "$was" =~ ^[0-9a-f]{40}$ ]]; then
-    echo "INFO a deploy of $was landed while this waited; rolling $svc forward to it again"
-    "$OPT/local/prod/scripts/deploy.sh" "$svc" "$was" >/dev/null 2>&1 ||
-      { echo "FAIL $svc is on $tag, not the $was a peer deployed"; return 1; }
-  fi
   echo "OK   $svc recreated on $OPT's compose and healthy"
 }
 
-trap '' PIPE
+trap '' INT TERM HUP PIPE
 # 022, as `sudo` gives install.sh by hand: /opt must stay world-readable (the
 # hand path reads INSTALLED_FROM without root). The log is private by its dir.
 umask 022
