@@ -104,6 +104,15 @@ device JWT is signed by it. Reversal: copy the newest
 `coord.env.pre-pem-move.<ts>` back over `coord.env`, revert the compose change
 and redeploy coord.
 
+After the move, **never run an `install.sh` (or start a compose file) from a
+commit older than the move** without first restoring that backup: its compose
+file sets no `COORD_JWT_KEY_PATH`, so coord would find no key and MINT a new one,
+and every device JWT would stop verifying. This `install.sh` refuses such a tree
+itself; an older one cannot. Once coord has run healthy on the files (same `kid`
+in its log as before the move), delete the `coord.env.pre-pem-move.*` backups:
+each holds all three keys. `move-pem-env-to-files.sh --check` also names any
+`.pem-move.*` / `.coord.env.*` temp file an interrupted run left behind.
+
 Setting the tunnel token under the lock:
 
 ```bash

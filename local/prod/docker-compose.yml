@@ -106,10 +106,10 @@ services:
       COORD_JWT_KEY_PATH: /run/secrets/coord_jwt_signing_key
     # Compose file secrets: read-only bind mounts at /run/secrets/<name>, host
     # mode kept (0400 root). coord's image has no USER, so it runs as root and
-    # reads them. A missing source is NOT left to compose (on Docker Desktop
-    # 29.9 / compose v5.6 it mounts an empty directory there instead of
-    # failing): move-pem-env-to-files.sh, which deploy.sh and install.sh run
-    # first, refuses unless all three are regular files.
+    # reads them. A missing source is NOT left to compose, which may not fail
+    # on one (qontinui-stack#159 records where it did not):
+    # move-pem-env-to-files.sh, which deploy.sh and install.sh run first,
+    # refuses unless all three are regular files.
     secrets:
       - coord_github_app_key
       - coord_github_dev_app_key

@@ -23,10 +23,12 @@ later edit could quietly break:
 from __future__ import annotations
 
 import importlib.util
+import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -171,6 +173,37 @@ class Compose(unittest.TestCase):
         self.assertLess(install.index("flock -w 900 9"), call, "under the deploy lock")
         self.assertLess(call, install.index('run mv "$OPT.new" "$OPT"'), "before the new compose file goes live")
         self.assertIn("pem_env_move.py\" --check", install, "--check reports the end state")
+        # The re-mint guard: refuse a tree without COORD_JWT_KEY_PATH once the key left coord.env.
+        guard = install.index('jwt_key_moved && ! compose_names_jwt_path "$OPT.new/local/prod/docker-compose.yml"')
+        self.assertLess(call, guard)
+        self.assertLess(guard, install.index('run mv "$OPT.new" "$OPT"'))
+        self.assertIn('swap_failed "could not move $OPT.new into place', install)
+
+    @unittest.skipIf(os.name == "nt" or shutil.which("bash") is None, "bash with POSIX paths: Linux")
+    def test_install_remint_guard_helpers(self) -> None:
+        install = (PROD / "install.sh").read_text(encoding="utf-8")
+        funcs = "\n".join(re.search(rf"(?m)^{n}\(\) \{{.*?\n\}}$|^{n}\(\) \{{[^\n]*\}}$", install, re.S).group(0)
+                          for n in ("jwt_key_moved", "compose_names_jwt_path"))
+        d = Path(tempfile.mkdtemp())
+        try:
+            (d / "secrets").mkdir()
+            (d / "with.yml").write_text(COMPOSE, encoding="utf-8", newline="\n")
+            (d / "without.yml").write_text(re.sub(r"(?m)^      COORD_JWT_KEY_PATH:.*\n", "", COMPOSE),
+                                           encoding="utf-8", newline="\n")
+            script = funcs + '\nVOL_MNT="$1"\nif jwt_key_moved; then echo MOVED; else echo HERE; fi\n' \
+                + 'compose_names_jwt_path "$2" && echo NAMES || echo NONE\n'
+
+            def run(env: str, compose: str) -> list[str]:
+                (d / "secrets" / "coord.env").write_text(env, encoding="utf-8", newline="\n")
+                r = subprocess.run(["bash", "-c", script, "_", d.as_posix(), (d / compose).as_posix()],
+                                   capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                return r.stdout.split()
+            self.assertEqual(run("A=1\n", "with.yml"), ["MOVED", "NAMES"])
+            self.assertEqual(run("A=1\n", "without.yml"), ["MOVED", "NONE"], "the combination install.sh refuses")
+            self.assertEqual(run("export COORD_JWT_SIGNING_KEY='x'\n", "without.yml"), ["HERE", "NONE"])
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
 
     def test_the_network_is_the_external_one_postgres_listens_on(self) -> None:
         self.assertRegex(COMPOSE, r"qontinui-prod:\s*\n\s+external: true")

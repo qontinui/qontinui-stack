@@ -188,8 +188,9 @@ class AgreesWithCompose(unittest.TestCase):
             self.assertEqual(set(env), set(ours))
             for k, v in ours.items():
                 self.assertEqual(env[k], v, k)
-            oracle = pem.compose_oracle(DOCKER, str(d / "c.yml"), str(d / "compose.env"))
-            self.assertEqual(oracle(), agreeing())
+            got = pem.compose_oracle(DOCKER, str(d / "c.yml"), str(d / "compose.env"))()
+            want = {k: hashlib.sha256(v.encode()).hexdigest() for k, v in ours.items()}
+            self.assertEqual(got, want, "the oracle reports every variable, decoded as the parser decodes it")
         finally:
             shutil.rmtree(d, ignore_errors=True)
 
@@ -358,6 +359,55 @@ class Move(unittest.TestCase):
         self.assertIsNone(res)
         self.assertIn("absent", out)
 
+    def test_another_variable_decoded_differently_changes_nothing(self) -> None:
+        # The compose oracle also reports every other variable; a disagreement
+        # there means a statement boundary was misread somewhere in the file.
+        def oracle() -> dict:
+            return dict(agreeing(), LAST=hashlib.sha256(b"2").hexdigest(),
+                        QUOTED_ESCAPES="0" * 64)  # a backslash value: never compared
+        res, out = self.run_move(oracles=(("compose", oracle),))
+        self.assertIsNone(res)
+        self.assertIn("LAST: compose decodes it differently", out)
+        self.assertNotIn("QUOTED_ESCAPES", out)
+        self.assert_unchanged()
+        res, out = self.run_move(oracles=(("compose", lambda: dict(agreeing(), LAST=hashlib.sha256(b"1").hexdigest())),))
+        self.assertEqual(res, "moved", out)
+
+    def test_a_failure_after_the_rewrite_undoes_nothing(self) -> None:
+        # os.replace has run: coord.env no longer carries the keys, so the key
+        # files are their only copy. A signal or a failed directory fsync after
+        # it must neither delete them nor claim "nothing changed".
+        real_replace, real_fsync = pem.replace, pem._fsync_dir
+        for name in ("signal", "fsync"):
+            with self.subTest(name):
+                self.tearDown()
+                self.setUp()
+
+                def interrupted(*a, **k):
+                    real_replace(*a, **k)
+                    raise KeyboardInterrupt
+
+                def fsync(d: str) -> None:
+                    if self.env.read_bytes() != self.before:
+                        raise OSError(5, "Input/output error")
+                    real_fsync(d)
+                if name == "signal":
+                    pem.replace = interrupted
+                else:
+                    pem._fsync_dir = fsync
+                err = io.StringIO()
+                try:
+                    with contextlib.redirect_stderr(err), self.assertRaises(pem.PostReplaceError) as cm:
+                        pem.move(str(self.env), str(self.keys), [("compose", agreeing)])
+                finally:
+                    pem.replace, pem._fsync_dir = real_replace, real_fsync
+                self.assertIn("coord.env rewritten; post-replace step failed", str(cm.exception))
+                self.assertIn("state is moved, run --check", str(cm.exception))
+                for var, _, fname, _ in pem.KEYS:
+                    self.assertEqual((self.keys / fname).read_bytes(), VALUES[var].encode(), f"{name}: {fname} kept")
+                self.assertEqual(len(self.backups()), 1, "the backup is kept: it is the way back")
+                self.assertEqual(pem.check(str(self.env), str(self.keys)), [], "the state is moved")
+
     def test_a_failed_rewrite_removes_what_it_wrote(self) -> None:
         real = pem.replace
 
@@ -401,6 +451,36 @@ class Cli(unittest.TestCase):
 
     def test_compose_flags_go_together(self) -> None:
         self.assertEqual(self.cli("--compose-file", "x").returncode, 2)
+
+    def test_an_oracle_that_cannot_run_is_a_refusal_not_a_traceback(self) -> None:
+        compose = self.d / "c.yml"
+        compose.write_text("services:\n  coord:\n    image: x\n", encoding="utf-8")
+        before = (self.d / "coord.env").read_bytes()
+        r = self.cli("--compose-file", str(compose), "--compose-env", str(compose),
+                     "--docker", str(self.d / "no-such-docker"))
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("REFUSED", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertEqual((self.d / "coord.env").read_bytes(), before)
+
+    def test_check_names_stray_temp_files(self) -> None:
+        self.assertEqual(self.cli().returncode, 0)
+        (self.d / "keys" / ".pem-move.abc123").write_text("x")
+        r = self.cli("--check")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("stray temp file", r.stderr)
+        self.assertEqual(self.cli().returncode, 0, "a stray temp file does not wedge a deploy")
+
+
+class ComposeOverrides(unittest.TestCase):
+    def test_reads_coord_environment_names_from_the_prod_compose(self) -> None:
+        text = (SCRIPTS.parent / "docker-compose.yml").read_text(encoding="utf-8")
+        names = pem.coord_environment_keys(text)
+        for k in ("COORD_MIRRORS_ROOT", "COORD_JWT_KEY_PATH", "GITHUB_APP_PRIVATE_KEY_PATH",
+                  "COORD_AUTODISPATCH_MAX_INFLIGHT_PER_DEVICE"):
+            self.assertIn(k, names)
+        self.assertFalse(names & set(pem.CONTENT_VARS))
+        self.assertNotIn("REDIS_PASSWORD", names, "another service's environment")
 
 
 if __name__ == "__main__":

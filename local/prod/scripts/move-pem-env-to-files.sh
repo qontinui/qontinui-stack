@@ -18,7 +18,9 @@
 # moved, a run is a no-op exit 0.
 #
 # EXIT: 0 moved (or already moved); 1 refused -- coord.env is unchanged; 2 usage
-# or not root. --check only verifies the end state (0 moved, 1 not).
+# or not root; 3 coord.env WAS rewritten and a later step failed -- the keys are
+# moved, nothing was undone (run --check). --check only verifies the end state
+# (0 moved, 1 not), stray temp files of an interrupted run included.
 #
 # LOCK: the deploy lock, unless the caller already holds it
 # (QONTINUI_PROD_DEPLOY_LOCK_HELD=1, set by deploy.sh and install.sh): a second

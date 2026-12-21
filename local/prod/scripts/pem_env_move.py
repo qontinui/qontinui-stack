@@ -27,14 +27,17 @@ move is complete only once coord.env no longer carries them. This does the move:
    byte of the file is kept, and the rewrite is re-parsed to prove every other
    variable decodes as before.
 
-Any failure exits 1 and leaves coord.env as it was (key files this run wrote are
-removed). A second run, files present and variables gone, is a no-op exit 0.
+Any refusal exits 1 and leaves coord.env as it was (key files this run wrote are
+removed). A failure AFTER coord.env was replaced (a directory fsync, a signal)
+exits 3 and undoes nothing: the keys are moved and the backup is the way back.
+A second run, files present and variables gone, is a no-op exit 0.
 Only names and 12-hex digest prefixes are printed, never a value.
 
     pem_env_move.py --env-file F --keys-dir D [--compose-file C --compose-env E]
                     [--container NAME] [--allow-container-drift] [--check]
 
---check only verifies the end state (exit 0 moved, 1 not). Standard library only.
+--check only verifies the end state (exit 0 moved, 1 not), stray temp files
+included. Standard library only.
 """
 
 from __future__ import annotations
@@ -68,6 +71,10 @@ PEM_END_RE = re.compile(re.escape(_DASH + "END ") + r"[A-Z0-9 ]*PRIVATE KEY" + r
 
 class MoveError(Exception):
     """A refusal: nothing was changed (or what was changed has been undone)."""
+
+
+class PostReplaceError(Exception):
+    """coord.env WAS rewritten, then a later step failed: the state is moved, not unchanged."""
 
 
 # ---------------------------------------------------------------------------
@@ -234,19 +241,31 @@ def sha(b: bytes) -> str:
 Oracle = Callable[[], dict[str, str | None]]
 
 
+def coord_environment_keys(compose_text: str) -> set[str]:
+    """Names set in the coord service's `environment:` map (they override env_file:)."""
+    m = re.search(r"(?ms)^  coord:\n(.*?)(?=^  [a-z][a-z0-9_-]*:\n|^[a-z]|\Z)", compose_text)
+    if not m:
+        raise MoveError("no coord service in the compose file")
+    env = re.search(r"(?ms)^    environment:\n(.*?)(?=^    [a-z_]+:|\Z)", m.group(1))
+    return set(re.findall(r"(?m)^      ([A-Za-z_][A-Za-z0-9_]*):", env.group(1))) if env else set()
+
+
 def compose_oracle(docker: str, compose_file: str, compose_env: str) -> Oracle:
+    """sha256 of every variable compose gives coord, except those coord's environment: sets."""
     def run() -> dict[str, str | None]:
+        with open(compose_file, encoding="utf-8") as f:
+            overridden = coord_environment_keys(f.read())
         r = subprocess.run([docker, "compose", "-f", compose_file, "--env-file", compose_env,
                             "config", "--format", "json"], capture_output=True, text=True)
         if r.returncode != 0:
             # compose's stderr is not relayed: a parse error may quote the file.
             raise MoveError(f"`docker compose config` failed (exit {r.returncode}); run it by hand to see why")
         env = (json.loads(r.stdout).get("services", {}).get("coord", {}) or {}).get("environment") or {}
-        out: dict[str, str | None] = {}
+        # compose escapes '$' as '$$' in its output; values with '$' are not compared.
+        out: dict[str, str | None] = {k: None if v is None else sha(str(v).encode("utf-8"))
+                                      for k, v in env.items() if k not in overridden}
         for k in CONTENT_VARS:
-            v = env.get(k)
-            # compose escapes '$' as '$$' in its output; pem_values refuses '$'.
-            out[k] = None if v is None else sha(str(v).encode("utf-8"))
+            out.setdefault(k, None)
         return out
     return run
 
@@ -348,7 +367,8 @@ def replace(path: str, data: bytes, mode: int) -> None:
         if os.path.exists(tmp):
             os.unlink(tmp)
         raise
-    _fsync_dir(d)
+    # No directory fsync here: move() does it after leaving its cleanup region,
+    # because once os.replace has run, coord.env is moved and nothing may be undone.
 
 
 def say(msg: str) -> None:
@@ -359,8 +379,8 @@ def say(msg: str) -> None:
 # The move
 # ---------------------------------------------------------------------------
 
-def check(env_file: str, keys_dir: str) -> list[str]:
-    """Problems with the end state (empty = moved)."""
+def check(env_file: str, keys_dir: str, temps: bool = False) -> list[str]:
+    """Problems with the end state (empty = moved); with temps, stray temp files too (--check)."""
     probs = []
     if not os.path.isfile(env_file):
         return [f"{env_file} is absent"]
@@ -375,7 +395,20 @@ def check(env_file: str, keys_dir: str) -> list[str]:
         why = key_file_ok(os.path.join(keys_dir, name))
         if why:
             probs.append(f"{os.path.join(keys_dir, name)}: {why}")
+    if temps:
+        probs += [f"stray temp file {p} (an interrupted run; inspect, then delete it)"
+                  for p in stray_temps(env_file, keys_dir)]
     return probs
+
+
+def stray_temps(env_file: str, keys_dir: str) -> list[str]:
+    """Temp files a killed run of write_new / replace can leave behind."""
+    out = []
+    for d, prefix in ((keys_dir, ".pem-move."), (os.path.dirname(os.path.abspath(env_file)), ".pem-move."),
+                      (os.path.dirname(os.path.abspath(env_file)), ".coord.env.")):
+        if os.path.isdir(d):
+            out += [os.path.join(d, n) for n in sorted(os.listdir(d)) if n.startswith(prefix)]
+    return sorted(set(out))
 
 
 def move(env_file: str, keys_dir: str, oracles: list[tuple[str, Oracle]],
@@ -427,6 +460,17 @@ def move(env_file: str, keys_dir: str, oracles: list[tuple[str, Oracle]],
                 continue
             raise MoveError(f"{var}: {label} holds {seen}, but {os.path.basename(env_file)} decodes to "
                             f"{want[:12]}; nothing changed")
+        # Every other variable the oracle reports (the compose oracle reports all of
+        # them but the environment: overrides) must decode the same too: a statement
+        # boundary misread anywhere in the file shows up here. Values with '$' (compose
+        # interpolates them) or a backslash (compose releases decode escapes
+        # differently) are not compared.
+        last = {e.key: e for e in parse(text)}   # a repeated name: compose keeps the last
+        for e in last.values():
+            if e.key in CONTENT_VARS or e.key not in got or e.value is None or "$" in e.raw or "\\" in e.raw:
+                continue
+            if got[e.key] != sha(e.value.encode("utf-8")):
+                raise MoveError(f"{e.key}: {label} decodes it differently from this parser; nothing changed")
 
     ensure_dir(keys_dir)
     created: list[str] = []
@@ -460,6 +504,13 @@ def move(env_file: str, keys_dir: str, oracles: list[tuple[str, Oracle]],
         say(f"backup: {backup} (0600, sha256 {sha(raw)[:12]})")
         replace(env_file, new_text.encode("utf-8"), 0o600)
     except BaseException as e:
+        with open(env_file, "rb") as f:
+            rewritten = f.read() != raw
+        if rewritten:
+            # os.replace ran: coord.env no longer carries the keys, so the key files
+            # are now their only copy (and the backup the way back). Undo nothing.
+            raise PostReplaceError(f"coord.env rewritten; post-replace step failed: {e!r}; "
+                                   f"state is moved, run --check (backup {backup})") from e
         for p in created:
             try:
                 os.chmod(p, 0o600)
@@ -476,9 +527,14 @@ def move(env_file: str, keys_dir: str, oracles: list[tuple[str, Oracle]],
         if isinstance(e, OSError):
             raise MoveError(f"{type(e).__name__}: {e.strerror or e}; nothing changed") from e
         raise
+    try:
+        _fsync_dir(os.path.dirname(os.path.abspath(env_file)))
+    except OSError as e:
+        raise PostReplaceError(f"coord.env rewritten; post-replace step failed: {e!r}; "
+                               f"state is moved, run --check (backup {backup})") from e
     probs = check(env_file, keys_dir)
     if probs:   # cannot happen after the checks above; say so loudly if it does
-        raise MoveError("coord.env was rewritten but the end state is wrong: " + "; ".join(probs)
+        raise PostReplaceError("coord.env was rewritten but the end state is wrong: " + "; ".join(probs)
                         + f" (restore {backup})")
     say(f"coord.env rewritten without {', '.join(sorted(values))} (0600)")
     return "moved"
@@ -497,7 +553,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--check", action="store_true", help="only verify the end state")
     a = ap.parse_args(argv)
     if a.check:
-        probs = check(a.env_file, a.keys_dir)
+        probs = check(a.env_file, a.keys_dir, temps=True)
         for p in probs:
             say(f"NOT MOVED: {p}")
         if not probs:
@@ -516,8 +572,14 @@ def main(argv: list[str]) -> int:
             else:
                 oracles.append(("running coord", c))
         move(a.env_file, a.keys_dir, oracles, a.allow_container_drift)
+    except PostReplaceError as e:
+        say(f"MOVED, THEN FAILED: {e}")
+        return 3
     except MoveError as e:
         say(f"REFUSED: {e}")
+        return 1
+    except (OSError, ValueError) as e:   # an oracle that could not run, or answered nonsense
+        say(f"REFUSED: {type(e).__name__} while consulting an oracle; nothing changed")
         return 1
     return 0
 

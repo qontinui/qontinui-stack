@@ -27,9 +27,10 @@
 #      (web not moved, the schema possibly moved), or an unexpected error
 #      ended the script. Read /data/prod/logs/deploys.log.
 #   2  usage or precondition refused (not root, unknown service, image
-#      missing, or -- coord only -- move-pem-env-to-files.sh refused to move
-#      coord's PEM keys out of coord.env), or interrupted before anything
-#      changed. Nothing was changed.
+#      missing, or -- coord only -- move-pem-env-to-files.sh did not finish
+#      moving coord's PEM keys out of coord.env), or interrupted before the
+#      service was touched. The service was not changed (coord.env may have
+#      been moved: that script's exit 3, recorded as pem-move-refused).
 # Whenever the service was moved and has to be put back, the line
 # "rolling back to <previous tag>" is printed before the rollback starts
 # (deploy-coord.yml reads it), on exit 3 and on the exit-1 arms after a move.
@@ -203,7 +204,8 @@ prev="$(python3 "$here/envfile.py" get "$S/compose.env" "$key" || true)"
 
 if [ "$svc" = coord ]; then
   echo "deploy: moving coord's PEM keys out of coord.env (no-op once moved)" || reader_gone
-  # Refused = coord.env unchanged (the script's contract), so this is exit 2.
+  # Its exit 1 leaves coord.env unchanged, its exit 3 leaves it moved; either
+  # way coord itself is not touched, so this is exit 2.
   if ! QONTINUI_PROD_DEPLOY_LOCK_HELD=1 "$here/move-pem-env-to-files.sh" >>"$LOGDIR/deploy-$svc.out" 2>&1; then
     log pem-move-refused
     echo "deploy: move-pem-env-to-files.sh refused (reason in $LOGDIR/deploy-$svc.out); coord not changed" >&2 || true
