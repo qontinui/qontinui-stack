@@ -140,9 +140,12 @@ raw = open("coord.env", "rb").read()
 for var in keys:
     if re.search(r"(?m)^[ \t]*(export[ \t]+)?" + var + r"[ \t]*[=:]", raw.decode()):
         raise SystemExit(f"refused: coord.env already carries {var}; nothing changed")
-for path in ("coord.env.pre-restore", ".coord.env.restore"):
-    if os.path.lexists(path):
-        raise SystemExit(f"refused: {path} is in the way (inspect it, then delete it); nothing changed")
+if os.path.lexists("coord.env.pre-restore"):
+    raise SystemExit("refused: coord.env.pre-restore is in the way (inspect it, then delete it); nothing changed")
+if os.path.lexists(".coord.env.restore"):   # a leftover of an interrupted run: it may hold all three keys
+    raise SystemExit("refused: .coord.env.restore is in the way; it may hold key material, so delete it "
+                     "without printing it; nothing changed")
+pems = {var: open("coord-keys/" + name).read() for var, name in keys.items()}   # read before any write
 
 
 def write_new(path, data):   # 0600, never over an existing file, durable before it is used
@@ -156,8 +159,8 @@ def write_new(path, data):   # 0600, never over an existing file, durable before
 write_new("coord.env.pre-restore", raw)   # the stripped coord.env, kept: it holds no key
 tripwire = ("COORD_JWT_KEY_PATH=", "# move-pem-env-to-files.sh tripwire")
 lines = [l for l in raw.decode().splitlines(True) if not l.startswith(tripwire)]
-for var, name in keys.items():   # a PEM holds no quote, `$` or backslash: literal multi-line quoting
-    lines.append(var + '="' + open("coord-keys/" + name).read() + '"' + chr(10))   # bytes kept verbatim
+for var, pem in pems.items():   # a PEM holds no quote, `$` or backslash: literal multi-line quoting
+    lines.append(var + '="' + pem + '"' + chr(10))   # bytes kept verbatim
 write_new(".coord.env.restore", "".join(lines).encode())
 os.replace(".coord.env.restore", "coord.env")
 dfd = os.open(".", os.O_RDONLY)
