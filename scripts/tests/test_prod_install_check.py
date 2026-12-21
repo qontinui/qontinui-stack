@@ -155,7 +155,9 @@ class InstallerStamp(unittest.TestCase):
         stamp = body.index('> "$OPT.new/INSTALLED_FROM"')
         self.assertLess(body.index('cp -a --no-preserve=ownership "$REPO/object-store"'), stamp)
         self.assertLess(stamp, body.index('chown -R root:root "$OPT.new"'))
-        self.assertLess(stamp, body.index('mv "$OPT.new" "$OPT"'))
+        # The swap itself lives in move_keys_and_swap (it moves coord's PEM keys first).
+        self.assertLess(stamp, body.index("\n  move_keys_and_swap\n"))
+        self.assertIn('mv "$OPT.new" "$OPT"', self.TEXT.split("move_keys_and_swap() {", 1)[1].split("\n}\n", 1)[0])
 
     def test_dirty_covers_both_copied_trees_and_ignored_files(self) -> None:
         # cp -a copies ignored files too, so they make the stamp dirty (bytecode aside).

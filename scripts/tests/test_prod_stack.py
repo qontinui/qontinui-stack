@@ -190,8 +190,10 @@ class Compose(unittest.TestCase):
         install = (PROD / "install.sh").read_text(encoding="utf-8")
         names = ("die", "say", "run", "jwt_key_moved", "compose_names_jwt_path", "old_tree_live", "danger",
                  "swap_failed", "on_swap_abort", "move_keys_and_swap")
-        funcs = "\n".join(re.search(rf"(?ms)^{n}\(\) \{{.*?\n\}}$|^{n}\(\) \{{[^\n]*\}}$", install).group(0)
-                          for n in names)
+        # The one-line form first: a lazy multi-line match from a one-liner runs on
+        # to the NEXT function's closing brace.
+        funcs = "\n".join((re.search(rf"(?m)^{n}\(\) \{{[^\n]*\}}$", install)
+                           or re.search(rf"(?ms)^{n}\(\) \{{\n.*?\n\}}$", install)).group(0) for n in names)
         with_path = COMPOSE
         without_path = re.sub(r"(?m)^      COORD_JWT_KEY_PATH:.*\n", "", COMPOSE)
 
