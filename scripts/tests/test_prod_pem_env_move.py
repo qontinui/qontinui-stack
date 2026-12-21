@@ -526,7 +526,7 @@ class Move(unittest.TestCase):
         # Without it, a stripped coord.env is not moved.
         os.chmod(self.env, 0o600)
         self.env.write_text(text.replace(pem.TRIPWIRE_VAR + "=", "X_REMOVED="), encoding="utf-8", newline="\n")
-        self.assertTrue(any("tripwire" in p and "re-add the line" in p for p in pem.check(str(self.env), str(self.keys))))
+        self.assertTrue(any("tripwire" in p and "keep exactly one line" in p for p in pem.check(str(self.env), str(self.keys))))
         self.assertTrue(any("tripwire" in p for p in pem.boot_check(str(self.env), str(self.keys),
                                                                       live_compose(self.keys))))
 
@@ -639,6 +639,34 @@ class Cli(unittest.TestCase):
             self.assertEqual(None if got is None else "oracle", want, state)
             if state == "true true":
                 self.assertIn("restarting", err.getvalue())
+
+    def restore_setup(self) -> str:
+        readme = (SCRIPTS.parent / "README.md").read_text(encoding="utf-8")
+        recipe = readme.split("python3 - <<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+        self.move()
+        (self.d / "coord-keys").mkdir()
+        for _, _, name, _ in pem.KEYS:
+            (self.d / "coord-keys" / name).write_bytes((self.d / "keys" / name).read_bytes())
+        return recipe
+
+    @unittest.skipIf(os.name == "nt", "the recipe is for Nilan: os.open is text-mode (CRLF) on Windows")
+    def test_readme_restore_recipe_refuses_what_is_in_its_way(self) -> None:
+        recipe = self.restore_setup()
+        for name in ("coord.env.pre-restore", ".coord.env.restore"):
+            with self.subTest(name):
+                (self.d / name).write_bytes(b"x")
+                before = {p.name: p.read_bytes() for p in self.d.iterdir() if p.is_file()}
+                r = subprocess.run([sys.executable, "-c", recipe], cwd=self.d, capture_output=True, text=True)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn(f"refused: {name} is in the way", r.stderr)
+                self.assertIn("nothing changed", r.stderr)
+                self.assertNotIn("Traceback", r.stderr)
+                self.assertEqual({p.name: p.read_bytes() for p in self.d.iterdir() if p.is_file()}, before,
+                                 "nothing changed")
+                if name.startswith(".coord.env."):
+                    r = self.cli("--check")
+                    self.assertIn(f"WARN stray temp file {self.d / name}", r.stderr, "--check names a leftover")
+                (self.d / name).unlink()
 
     @unittest.skipIf(os.name == "nt", "the recipe is for Nilan: os.open is text-mode (CRLF) on Windows")
     def test_readme_restore_recipe_puts_the_keys_back(self) -> None:

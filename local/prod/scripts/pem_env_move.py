@@ -363,7 +363,7 @@ def tripwire_problem(text: str) -> str | None:
     except MoveError as e:
         return str(e)
     if len(got) != 1 or got[0].value != TRIPWIRE_VALUE:
-        return (f"{TRIPWIRE_VAR} is not the single tripwire value {TRIPWIRE_VALUE}: re-add the line "
+        return (f"{TRIPWIRE_VAR} is not the single tripwire value {TRIPWIRE_VALUE}: keep exactly one line "
                 f"{TRIPWIRE_VAR}={TRIPWIRE_VALUE} (see local/prod/README.md)")
     return None
 
