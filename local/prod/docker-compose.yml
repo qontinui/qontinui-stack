@@ -78,6 +78,13 @@ services:
     environment:
       COORD_MERGE_SCRATCH_ROOT: /var/lib/qontinui-coord/merge-scratch
       COORD_GIT_ROOT: /var/lib/qontinui-coord/coord-git
+      # The per-device autodispatch in-flight ceiling, raised 4 -> 6 by operator
+      # instruction 2026-12-21. coord.env still carries the "4" rendered from the
+      # retired ECS task definition at cutover, and nothing re-renders it
+      # automatically (coord finding 7da81efa), so the live value is set here
+      # (environment: overrides env_file:). Keep it equal to qontinui-coord's
+      # DEFAULT_MAX_INFLIGHT_PER_DEVICE (spawn_admission.rs).
+      COORD_AUTODISPATCH_MAX_INFLIGHT_PER_DEVICE: "6"
     volumes:
       # create_host_path false: if the LUKS volume is not mounted, refuse to start
       # rather than create /data/prod/coord on the unencrypted disk underneath it.
