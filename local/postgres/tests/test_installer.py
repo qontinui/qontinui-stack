@@ -127,6 +127,13 @@ class InstallerTest(unittest.TestCase):
         self.edit(self.pgconf, lambda t: t.replace("listen_addresses = '100.64.0.10'", "listen_addresses = '*'"))
         self.assert_check_fails("listen_addresses")
 
+    def test_07b_pg_stat_statements_unloaded_fails(self):
+        # coord's db-scope pre-flight reads pg_stat_statements; without the
+        # preload it probes nothing and answers UNKNOWN.
+        self.edit(self.pgconf, lambda t: t.replace(
+            "shared_preload_libraries = 'pg_stat_statements'", "shared_preload_libraries = ''"))
+        self.assert_check_fails("pg_stat_statements")
+
     def test_08_queue_max_removed_fails(self):
         path = os.path.join(self.root, "etc/pgbackrest/pgbackrest.conf")
         self.edit(path, lambda t: t.replace("archive-push-queue-max=20GiB\n", ""))

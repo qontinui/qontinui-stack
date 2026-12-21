@@ -619,6 +619,8 @@ def check_files(cfg: Config, root: str, allow_placeholders: bool = False) -> lis
                     "log_destination includes jsonlog (the follower reads apply errors there)"))
         out.append((conf_value(conf, "max_sync_workers_per_subscription") == "1",
                     "max_sync_workers_per_subscription = 1 (D3)"))
+        out.append(("pg_stat_statements" in (conf_value(conf, "shared_preload_libraries") or ""),
+                    "shared_preload_libraries includes pg_stat_statements (coord's db-scope pre-flight)"))
     except OSError as exc:
         out.append((False, f"cannot read the cluster config: {exc}"))
     if cfg.getbool("pgbackrest", "enabled", False):
