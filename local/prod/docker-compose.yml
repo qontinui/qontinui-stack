@@ -25,7 +25,9 @@
 #     on Nilan) and maintained there by hand since the AWS teardown of
 #     2026-12-18. Nothing secret is committed and no default here is a
 #     credential: a missing compose.env fails `docker compose config` loudly
-#     (${VAR:?}) rather than starting with a guessable value.
+#     (${VAR:?}) rather than starting with a guessable value. coord's three PEM
+#     private keys are not in coord.env but in /data/prod/secrets/coord-keys,
+#     mounted as compose file secrets (the top-level `secrets:` below).
 #
 # Exposure: nothing publishes on the tailnet or any public interface. The
 # public path is Cloudflare Tunnel -> edge (Caddy) -> coord / web; cloudflared
@@ -90,6 +92,28 @@ services:
       # (environment: overrides env_file:). Keep it equal to qontinui-coord's
       # DEFAULT_MAX_INFLIGHT_PER_DEVICE (spawn_admission.rs).
       COORD_AUTODISPATCH_MAX_INFLIGHT_PER_DEVICE: "6"
+      # coord's three private keys are FILES, never environment values: any env
+      # print of the container (docker inspect, /proc/<pid>/environ, a crash
+      # dump) used to print them (coord findings 0f7c4890, 6b4e87c6). coord
+      # reads each from the *_PATH below. Its content variable would WIN over
+      # the path, so coord.env must not carry it: scripts/move-pem-env-to-files.sh
+      # moves them out, run by deploy.sh before coord is recreated.
+      # COORD_JWT_KEY_PATH must never name a missing file -- jwt.rs MINTS a new
+      # key there and every device JWT fleet-wide stops verifying -- which the
+      # secret below rules out: its target always exists in the container.
+      GITHUB_APP_PRIVATE_KEY_PATH: /run/secrets/coord_github_app_key
+      GITHUB_DEV_APP_PRIVATE_KEY_PATH: /run/secrets/coord_github_dev_app_key
+      COORD_JWT_KEY_PATH: /run/secrets/coord_jwt_signing_key
+    # Compose file secrets: read-only bind mounts at /run/secrets/<name>, host
+    # mode kept (0400 root). coord's image has no USER, so it runs as root and
+    # reads them. A missing source is NOT left to compose (on Docker Desktop
+    # 29.9 / compose v5.6 it mounts an empty directory there instead of
+    # failing): move-pem-env-to-files.sh, which deploy.sh and install.sh run
+    # first, refuses unless all three are regular files.
+    secrets:
+      - coord_github_app_key
+      - coord_github_dev_app_key
+      - coord_jwt_signing_key
     volumes:
       # create_host_path false: if the LUKS volume is not mounted, refuse to start
       # rather than create /data/prod/coord on the unencrypted disk underneath it.
@@ -347,6 +371,17 @@ services:
       # stop `up` before a tunnel exists. The tunnel profile is switched on
       # only together with the token (set-compose-env.sh --tunnel-token).
       TUNNEL_TOKEN: ${TUNNEL_TOKEN:-}
+
+# The coord service's private keys (see its environment:). Written by
+# scripts/move-pem-env-to-files.sh: 0400 root under the 0700 root
+# /data/prod/secrets/coord-keys on the LUKS volume.
+secrets:
+  coord_github_app_key:
+    file: /data/prod/secrets/coord-keys/github-app.pem
+  coord_github_dev_app_key:
+    file: /data/prod/secrets/coord-keys/github-dev-app.pem
+  coord_jwt_signing_key:
+    file: /data/prod/secrets/coord-keys/coord-jwt-signing.pem
 
 networks:
   qontinui-prod:

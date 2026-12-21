@@ -53,6 +53,7 @@ one credential chain for both.
 | `install.sh` | Nilan | `--prepare-volume`, install / `--enable`, `--check [--expect-commit <sha>]`, `--uninstall` |
 | `scripts/iam-keys.sh` | driver | creates the IAM users' access keys straight into `/data/prod/secrets/iam-*.json`; after a `--rotate`, put the new keys into the env files by hand (below) |
 | `scripts/deploy.sh` | Nilan | rolls coord or web to an image on the host (web migrates first), with health check and rollback |
+| `scripts/move-pem-env-to-files.sh` | Nilan (deploy.sh, install.sh) | moves coord's three PEM private keys from `coord.env` into `secrets/coord-keys/` (compose file secrets); `--check` |
 | `scripts/set-compose-env.sh` | Nilan | upserts the image tags, or the tunnel token, in `compose.env` |
 | `scripts/set-pg-password.sh` | Nilan | sets the local `qontinui_user` password from `/data/prod/secrets/generated.json` |
 | `scripts/logical-dump.sh` | Nilan (timer) | nightly `pg_dump` of the non-coord schemas, 14 kept |
@@ -87,6 +88,21 @@ copied too: `compose.env` (`REDIS_PASSWORD`, `NATS_PASSWORD`), the `REDIS_URL` /
 `NATS_URL` in `coord.env` and the `REDIS_URL` in `web.env`, and
 `generated.json`; change them all together. For the Postgres password see
 `set-pg-password.sh`.
+
+**coord's private keys are files, not env values.** `GITHUB_APP_PRIVATE_KEY`,
+`GITHUB_DEV_APP_PRIVATE_KEY` and `COORD_JWT_SIGNING_KEY` live in
+`/data/prod/secrets/coord-keys/{github-app,github-dev-app,coord-jwt-signing}.pem`
+(0400 root, directory 0700), mounted into coord as compose file secrets at
+`/run/secrets/coord_*`, and coord reads them through the `*_PATH` variables the
+compose file sets. Never put a content variable back into `coord.env`: it wins
+over the file in coord, and an env print shows it. To rotate a key, replace its
+file (same mode) under the lock and recreate coord. `deploy.sh coord` runs
+`scripts/move-pem-env-to-files.sh` first, which moved them on its first run and
+is a no-op since; it refuses (and `deploy.sh` exits 2, nothing changed) if a key
+file is missing. Never let the JWT key file go missing or be regenerated: every
+device JWT is signed by it. Reversal: copy the newest
+`coord.env.pre-pem-move.<ts>` back over `coord.env`, revert the compose change
+and redeploy coord.
 
 Setting the tunnel token under the lock:
 

@@ -14,15 +14,19 @@ later edit could quietly break:
 * the edge keeps the ALB's /metrics gate: coord's /metrics only with the token;
 * the env overrides switch off every AWS-observer worker coord would otherwise
   run against an account it no longer lives in;
+* coord's three PEM private keys are compose file secrets, never env values,
+  and deploy.sh / install.sh move them out of coord.env before coord is recreated;
 * every shell script is strict, LF-only, and executable in git (the
   production-deploy runner's own rules are in test_prod_deploy_runner.py).
 """
 
 from __future__ import annotations
 
+import importlib.util
 import re
 import shutil
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 
@@ -43,6 +47,21 @@ def services(text: str) -> dict[str, str]:
 
 
 SERVICES = services(COMPOSE)
+
+
+def top_level(text: str, key: str) -> str:
+    """A top-level block's text (`secrets:`, `networks:`), up to the next top-level key."""
+    body = text.split(f"\n{key}:\n", 1)[1]
+    return re.split(r"\n(?=[a-z][a-z_-]*:\s*$)", body, maxsplit=1, flags=re.M)[0] + "\n"
+
+
+def pem_keys() -> tuple[tuple[str, str, str, str], ...]:
+    spec = importlib.util.spec_from_file_location("pem_env_move", PROD / "scripts" / "pem_env_move.py")
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    sys.modules["pem_env_move"] = mod
+    spec.loader.exec_module(mod)
+    return mod.KEYS
 
 
 class Compose(unittest.TestCase):
@@ -115,6 +134,43 @@ class Compose(unittest.TestCase):
             self.assertIsNotNone(m, f"{name} is not set for coord")
             self.assertTrue(m.group(1).startswith(target.rstrip("/") + "/"),
                             f"{name}={m.group(1)} is outside the one bind {target}")
+
+    def test_coord_private_keys_are_file_secrets_not_env(self) -> None:
+        # coord findings 0f7c4890 / 6b4e87c6: an env print of the container
+        # printed the three PEM keys. They are compose file secrets now, read
+        # through the *_PATH variables; pem_env_move.KEYS is the one table both
+        # this file and the migration script use.
+        keys = pem_keys()
+        block = SERVICES["coord"]
+        m = re.search(r"(?m)^    secrets:\n((?:      - \S+\n)+)", block)
+        self.assertIsNotNone(m, "coord attaches no secrets")
+        attached = re.findall(r"- (\S+)", m.group(1))
+        self.assertEqual(attached, [k[3] for k in keys])
+        top = top_level(COMPOSE, "secrets")
+        for content, path_var, filename, secret in keys:
+            src = re.search(rf"(?m)^  {secret}:\n    file: (\S+)\s*$", top)
+            self.assertIsNotNone(src, f"no top-level secret {secret}")
+            self.assertEqual(src.group(1), f"/data/prod/secrets/coord-keys/{filename}",
+                             "the source is the file move-pem-env-to-files.sh writes, on the LUKS volume")
+            env = re.search(rf"(?m)^      {path_var}: (\S+)\s*$", block)
+            self.assertIsNotNone(env, f"{path_var} is not set for coord")
+            self.assertEqual(env.group(1), f"/run/secrets/{secret}", path_var)
+            # Never as an environment value, in any service, in any spelling.
+            self.assertNotRegex(COMPOSE, rf"(?m)^\s+(- )?{content}\s*[:=]", f"{content} is set in compose")
+        mover = (PROD / "scripts" / "move-pem-env-to-files.sh").read_text(encoding="utf-8")
+        self.assertIn('KEYS_DIR="$S/coord-keys"', mover)
+        self.assertIn("S=/data/prod/secrets\n", mover)
+
+    def test_coord_keys_move_before_coord_is_recreated(self) -> None:
+        deploy = (PROD / "scripts" / "deploy.sh").read_text(encoding="utf-8")
+        call = deploy.index('QONTINUI_PROD_DEPLOY_LOCK_HELD=1 "$here/move-pem-env-to-files.sh"')
+        self.assertLess(deploy.index("exec 9>\"$LOCK\""), call, "under the deploy lock")
+        self.assertLess(call, deploy.index("phase=rolling\nset_tag"), "before the tag switch and `up`")
+        install = (PROD / "install.sh").read_text(encoding="utf-8")
+        call = install.index('QONTINUI_PROD_DEPLOY_LOCK_HELD=1 "$OPT.new/local/prod/scripts/move-pem-env-to-files.sh"')
+        self.assertLess(install.index("flock -w 900 9"), call, "under the deploy lock")
+        self.assertLess(call, install.index('run mv "$OPT.new" "$OPT"'), "before the new compose file goes live")
+        self.assertIn("pem_env_move.py\" --check", install, "--check reports the end state")
 
     def test_the_network_is_the_external_one_postgres_listens_on(self) -> None:
         self.assertRegex(COMPOSE, r"qontinui-prod:\s*\n\s+external: true")

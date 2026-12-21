@@ -171,6 +171,15 @@ install_all() {
     exec 9>/run/qontinui-prod-deploy.lock
     flock -w 900 9 || die "a deploy has held /run/qontinui-prod-deploy.lock for 15 min; $OPT not swapped"
   fi
+  # The new compose file mounts coord's PEM keys from /data/prod/secrets/coord-keys
+  # and qontinui-prod.service runs `up` from $OPT at boot: move the keys out of
+  # coord.env (a no-op once moved) before that file goes live, under the lock.
+  if [ -s "$VOL_MNT/secrets/coord.env" ]; then
+    if [ "$DRY" = 1 ]; then echo "+ (dry-run) $OPT.new/local/prod/scripts/move-pem-env-to-files.sh"
+    elif ! QONTINUI_PROD_DEPLOY_LOCK_HELD=1 "$OPT.new/local/prod/scripts/move-pem-env-to-files.sh"; then
+      die "coord's PEM keys were not moved out of coord.env (reason above); $OPT not swapped"
+    fi
+  fi
   if [ -d "$OPT" ]; then run mv "$OPT" "$OPT.old"; fi
   run mv "$OPT.new" "$OPT"
   if [ "$DRY" = 0 ]; then exec 9>&-; fi
@@ -247,6 +256,9 @@ check() {
     verdict "compose config resolves with compose.env" "compose config does not resolve" \
       docker compose -f "$OPT/local/prod/docker-compose.yml" --env-file "$VOL_MNT/secrets/compose.env" config -q
     for f in coord.env web.env migrator.env; do verdict "$f present" "$f missing" test -s "$VOL_MNT/secrets/$f"; done
+    verdict "coord's PEM keys are files in $VOL_MNT/secrets/coord-keys, not in coord.env" \
+      "coord's PEM keys are not moved out of coord.env (scripts/move-pem-env-to-files.sh)" \
+      python3 "$HERE/scripts/pem_env_move.py" --check --env-file "$VOL_MNT/secrets/coord.env" --keys-dir "$VOL_MNT/secrets/coord-keys"
   else
     echo "INFO no compose.env yet (provide it in $VOL_MNT/secrets with every key docker-compose.yml requires; deploy.sh updates the image tags)"
   fi

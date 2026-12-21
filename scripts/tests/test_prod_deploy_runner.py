@@ -18,7 +18,8 @@ Plan 2026-12-15-production-moves-off-aws-onto-nilan-by-dump-and-restore, Phase 4
 * the runner users get a FIXED uid outside useradd's system range, and no kill
   selects by uid (a container sharing the uid would be hit);
 * deploy.sh's exit codes (0 deployed, 3 moved and put back healthy, 1 unknown,
-  2 refused/nothing changed), its SIGTERM rollback and its image retention,
+  2 refused/nothing changed), its SIGTERM rollback, its image retention and
+  the coord-key move it runs before recreating coord,
   run against stub docker/curl so no daemon is needed (Linux only).
 """
 
@@ -457,6 +458,12 @@ grep -qx "$run" "$T/healthy" 2>/dev/null && exit 0
 exit 7
 """
 
+PEM_MOVE_STUB = r"""#!/usr/bin/env bash
+T=__T__
+echo "pem-move lock_held=${QONTINUI_PROD_DEPLOY_LOCK_HELD:-} $*" >> "$T/calls"
+exit "$(cat "$T/pem_rc" 2>/dev/null || echo 0)"
+"""
+
 SET_ENV_STUB = r"""#!/usr/bin/env bash
 T=__T__
 [ -e "$T/setfail" ] && exit 2
@@ -485,6 +492,7 @@ class DeployBehaviour(unittest.TestCase):
         self.write(t / "scripts" / "deploy.sh", src)
         shutil.copy(PROD / "scripts" / "envfile.py", t / "scripts" / "envfile.py")
         self.write(t / "scripts" / "set-compose-env.sh", SET_ENV_STUB.replace("__T__", str(t)))
+        self.write(t / "scripts" / "move-pem-env-to-files.sh", PEM_MOVE_STUB.replace("__T__", str(t)))
         self.write(t / "bin" / "docker", DOCKER_STUB.replace("__T__", str(t)))
         self.write(t / "bin" / "curl", CURL_STUB.replace("__T__", str(t)))
         self.write(t / "bin" / "sleep", "#!/bin/sh\nexit 0\n")
@@ -521,6 +529,35 @@ class DeployBehaviour(unittest.TestCase):
         self.assertEqual(self.tag(), self.NEW)
         self.assertIn(" ok ", (self.t / "logs" / "deploys.log").read_text())
         self.assertNotIn("rolling back to", r.stderr)
+
+    def calls(self) -> list[str]:
+        p = self.t / "calls"
+        return p.read_text().splitlines() if p.exists() else []
+
+    def test_coord_keys_move_under_the_lock_before_coord_is_recreated(self) -> None:
+        r = self.deploy("coord", self.NEW)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        calls = self.calls()
+        moves = [i for i, c in enumerate(calls) if c.startswith("pem-move ")]
+        ups = [i for i, c in enumerate(calls) if " up -d --no-deps coord" in c]
+        self.assertEqual(len(moves), 1, calls)
+        self.assertEqual(calls[moves[0]], "pem-move lock_held=1 ", "deploy.sh holds the lock it says it holds")
+        self.assertTrue(ups and moves[0] < ups[0], calls)
+
+    def test_refused_key_move_exits_2_and_changes_nothing(self) -> None:
+        (self.t / "pem_rc").write_text("1\n")
+        before = (self.t / "secrets" / "compose.env").read_text()
+        r = self.deploy("coord", self.NEW)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("move-pem-env-to-files.sh refused", r.stderr)
+        self.assertEqual((self.t / "secrets" / "compose.env").read_text(), before)
+        self.assertFalse([c for c in self.calls() if " up " in c], "coord was not recreated")
+        self.assertIn("pem-move-refused", (self.t / "logs" / "deploys.log").read_text())
+
+    def test_web_deploy_leaves_coord_keys_alone(self) -> None:
+        r = self.deploy("web", self.NEW)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse([c for c in self.calls() if c.startswith("pem-move")])
 
     def test_unhealthy_new_tag_rolls_back_and_exits_3(self) -> None:
         (self.t / "healthy").write_text(self.OLD + "\n")

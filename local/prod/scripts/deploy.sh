@@ -27,7 +27,9 @@
 #      (web not moved, the schema possibly moved), or an unexpected error
 #      ended the script. Read /data/prod/logs/deploys.log.
 #   2  usage or precondition refused (not root, unknown service, image
-#      missing), or interrupted before anything changed. Nothing was changed.
+#      missing, or -- coord only -- move-pem-env-to-files.sh refused to move
+#      coord's PEM keys out of coord.env), or interrupted before anything
+#      changed. Nothing was changed.
 # Whenever the service was moved and has to be put back, the line
 # "rolling back to <previous tag>" is printed before the rollback starts
 # (deploy-coord.yml reads it), on exit 3 and on the exit-1 arms after a move.
@@ -60,6 +62,14 @@
 # client meeting a dead reader first could fail a migration that is still
 # running. Only this script's own lines reach the caller, which keeps them the
 # cancel detector.
+#
+# COORD'S KEYS. Before coord is recreated, move-pem-env-to-files.sh moves its
+# three PEM private keys from coord.env into the files docker-compose.yml mounts
+# as secrets (a no-op once done). The compose file sets the *_PATH variables, but
+# a content variable left in coord.env would win over them, and a key file that
+# is missing must stop the deploy here rather than reach coord. A rollback after
+# the move needs nothing more: every coord image since 2026-08 reads the *_PATH
+# variables (github_app.rs, jwt.rs). Its output goes to deploy-coord.out.
 #
 # RETENTION. After a healthy deploy, qontinui-prod-<service> keeps the tag it
 # now runs, the previous tag and the 5 newest tags by image creation time;
@@ -190,6 +200,16 @@ if ! flock -w 900 9; then echo "deploy: another deploy has held $LOCK for 15 min
 echo "deploy: $svc $tag (lock held; compose output in $LOGDIR/deploy-$svc.out)" || reader_gone
 docker image inspect "qontinui-prod-$svc:$tag" >/dev/null 2>&1 || { echo "deploy: image qontinui-prod-$svc:$tag not on this host" >&2; exit 2; }
 prev="$(python3 "$here/envfile.py" get "$S/compose.env" "$key" || true)"
+
+if [ "$svc" = coord ]; then
+  echo "deploy: moving coord's PEM keys out of coord.env (no-op once moved)" || reader_gone
+  # Refused = coord.env unchanged (the script's contract), so this is exit 2.
+  if ! QONTINUI_PROD_DEPLOY_LOCK_HELD=1 "$here/move-pem-env-to-files.sh" >>"$LOGDIR/deploy-$svc.out" 2>&1; then
+    log pem-move-refused
+    echo "deploy: move-pem-env-to-files.sh refused (reason in $LOGDIR/deploy-$svc.out); coord not changed" >&2 || true
+    exit 2
+  fi
+fi
 
 if [ "$svc" = web ]; then
   docker image inspect "qontinui-prod-migrator:$mtag" >/dev/null 2>&1 || { echo "deploy: migrator image :$mtag missing" >&2; exit 2; }
