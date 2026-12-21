@@ -11,6 +11,24 @@
 {
 	auto_https off
 	admin off
+	# coord's and web's WebSocket routes take their bearer as ?token=, and Caddy's
+	# http.log.error lines (every failed upstream dial) carry the request's uri
+	# and headers. Without this filter a prod log read surfaced 44 distinct
+	# device JWTs and Cognito ID tokens in this container's log (finding
+	# d1971170). Authorization and Cookie are already redacted by Caddy itself;
+	# Sec-WebSocket-Protocol is filtered for the subprotocol carriage a client
+	# may move its token to.
+	log default {
+		format filter {
+			wrap json
+			request>uri query {
+				replace token REDACTED
+				replace access_token REDACTED
+				replace id_token REDACTED
+			}
+			request>headers>Sec-Websocket-Protocol replace REDACTED
+		}
+	}
 	servers {
 		# cloudflared and loopback probes are the only clients; trust their
 		# X-Forwarded-For so coord and web see the real client address, as the
