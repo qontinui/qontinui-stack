@@ -3,6 +3,13 @@
 #
 #   deploy.sh coord TAG
 #   deploy.sh web TAG [--migrator-tag MTAG]
+#   deploy.sh coord|web current
+#
+# `current` re-deploys the tag compose.env records now (for web with the
+# recorded MIGRATOR_TAG), read under the deploy lock, so a deploy queued
+# meanwhile is never rolled back to a stale tag. It recreates the service on
+# /opt's current compose; local/prod/scripts/apply.sh uses it. sudo admits it to
+# no deploy runner (their rules take 40 hex).
 #
 # The image qontinui-prod-<service>:TAG must exist (the deploy workflow builds it
 # on Nilan's production-deploy runner; nothing pulls images from a registry).
@@ -85,14 +92,14 @@ S=/data/prod/secrets
 LOGDIR=/data/prod/logs
 LOCK=/run/qontinui-prod-deploy.lock
 KEEP_NEWEST=5
-usage() { echo "usage: deploy.sh coord|web TAG [--migrator-tag MTAG]" >&2; exit 2; }
+usage() { echo "usage: deploy.sh coord|web TAG|current [--migrator-tag MTAG]" >&2; exit 2; }
 [ $# -ge 2 ] || usage
 svc="$1"; tag="$2"; shift 2
 { [ -n "$svc" ] && [ -n "$tag" ]; } || usage
-mtag="$tag"
+mtag="$tag"; mtag_given=0
 while [ $# -gt 0 ]; do
   case "$1" in
-    --migrator-tag) [ -n "${2:-}" ] || usage; mtag="$2"; shift 2 ;;
+    --migrator-tag) [ -n "${2:-}" ] || usage; mtag="$2"; mtag_given=1; shift 2 ;;
     *) echo "deploy: unknown argument $1" >&2; exit 2 ;;
   esac
 done
@@ -197,6 +204,16 @@ done
 
 exec 9>"$LOCK"
 if ! flock -w 900 9; then echo "deploy: another deploy has held $LOCK for 15 min; nothing changed" >&2; exit 2; fi
+if [ "$tag" = current ]; then
+  [ "$mtag_given" = 0 ] || { echo "deploy: current takes no --migrator-tag" >&2; exit 2; }
+  tag="$(python3 "$here/envfile.py" get "$S/compose.env" "$key" || true)"
+  [[ "$tag" =~ ^[0-9a-f]{40}$ ]] || { echo "deploy: the current $key is unreadable; nothing changed" >&2; exit 2; }
+  mtag="$tag"
+  if [ "$svc" = web ]; then
+    mtag="$(python3 "$here/envfile.py" get "$S/compose.env" MIGRATOR_TAG || true)"
+    [[ "$mtag" =~ ^[0-9a-f]{40}$ ]] || { echo "deploy: the current MIGRATOR_TAG is unreadable; nothing changed" >&2; exit 2; }
+  fi
+fi
 # A job cancelled while it waited for the lock has no reader now: this write
 # raises SIGPIPE while nothing has changed (exit 2).
 echo "deploy: $svc $tag (lock held; compose output in $LOGDIR/deploy-$svc.out)" || reader_gone

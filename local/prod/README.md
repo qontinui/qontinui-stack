@@ -226,8 +226,11 @@ and commit status on it passed, then the stack runner (`qontinui-deploy-stack`,
 no docker group) runs `sudo -n /opt/qontinui-prod/local/prod/scripts/apply.sh
 <40-hex sha>`, its one sudo rule. `apply.sh`'s header lists its exits; a commit
 main has moved past is a green no-op (exit 9), and one that changes a service
-it cannot restart is installed and named (exit 8, a red run). By hand it is
-the same command, and `APPLY_DRY_RUN=1` prints what it would change.
+it cannot restart is installed and named (exit 8, a red run, repeated by every
+later run until a root run with `APPLY_ACK_PENDING=1` records it once those are
+live). It diffs from `/data/prod/stack-applied`, the last commit it proved live,
+not from `INSTALLED_FROM`. By hand it is the same command, and `APPLY_DRY_RUN=1`
+prints what it would change.
 
 Install, after `install.sh` (which makes `/opt/qontinui-prod` root-owned, so
 nobody but root can change the `deploy.sh` that sudo runs):
