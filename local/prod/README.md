@@ -56,7 +56,8 @@ one credential chain for both.
 | `scripts/set-compose-env.sh` | Nilan | upserts the image tags, or the tunnel token, in `compose.env` |
 | `scripts/set-pg-password.sh` | Nilan | sets the local `qontinui_user` password from `/data/prod/secrets/generated.json` |
 | `scripts/logical-dump.sh` | Nilan (timer) | nightly `pg_dump` of the non-coord schemas, 14 kept |
-| `deploy-runner/install-deploy-runner.sh` | Nilan | the two production-deploy GitHub Actions runners; `--check`, `--uninstall` |
+| `scripts/apply.sh` | Nilan | applies a landed commit of this repo: install, recreate every changed coord / web / edge service, verify, put the previous commit back on failure (`deploy-stack.yml` runs it) |
+| `deploy-runner/install-deploy-runner.sh` | Nilan | the three production-deploy GitHub Actions runners (coord, web, stack); `--check`, `--uninstall` |
 
 **The env files are maintained by hand.** `/data/prod/secrets` holds
 `coord.env` and `web.env` (rendered once from the ECS task definitions before
@@ -119,6 +120,16 @@ They build `qontinui-prod-<svc>:<sha>` on the rootful daemon and run
   A cancelled job (INT/TERM, or its output pipe gone) still rolls back. After a
   healthy deploy it keeps the running, previous and 5 newest image tags.
 
+**This repo's own config deploys the same way.** `deploy-stack.yml` runs when
+`qontinui CI` succeeds on a push to `main`: a GitHub-hosted gate checks the
+commit is main's head and that every push workflow run, non-Actions check run
+and commit status on it passed, then the stack runner (`qontinui-deploy-stack`,
+no docker group) runs `sudo -n /opt/qontinui-prod/local/prod/scripts/apply.sh
+<40-hex sha>`, its one sudo rule. `apply.sh`'s header lists its exits; a commit
+main has moved past is a green no-op (exit 9), and one that changes a service
+it cannot restart is installed and named (exit 8, a red run). By hand it is
+the same command, and `APPLY_DRY_RUN=1` prints what it would change.
+
 Install, after `install.sh` (which makes `/opt/qontinui-prod` root-owned, so
 nobody but root can change the `deploy.sh` that sudo runs):
 
@@ -128,7 +139,7 @@ sudo /opt/qontinui-prod/local/prod/install.sh --check     # includes the runners
 ```
 
 Run it with sudo from your own account: it mints each registration token with
-your `gh` login (admin on both repos), and hands it to the runner's `config.sh`
+your `gh` login (admin on all three repos), and hands it to the runner's `config.sh`
 only through its environment.
 
 ## Order

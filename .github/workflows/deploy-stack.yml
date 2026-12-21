@@ -1,0 +1,146 @@
+name: deploy stack
+
+# A landed, CI-verified qontinui-stack commit reaches production without anyone
+# running it. Plan: qontinui-dev-notes
+# plans/2026-12-21-a-landed-qontinui-stack-local-prod-change-reaches-production-without-anyone-running-it.md
+# (Phase 1).
+#
+# On Nilan, /opt/qontinui-prod is refreshed only by local/prod/install.sh, and a
+# container reads a changed compose file or Caddyfile only when it is recreated.
+# This workflow does both, for the commit main is at once its CI is green:
+#
+#   gate   (GitHub-hosted, no privilege) -- the commit is main's head, and every
+#          push-triggered workflow run on it, every non-Actions check run and
+#          the combined commit status passed. Anything still running is
+#          waited for (40 min); anything else is "not verified" and stops here.
+#   apply  (Nilan's production-deploy runner for this repo) --
+#          `sudo -n local/prod/scripts/apply.sh <sha>`, the installed root-owned
+#          copy: a fresh clone, install.sh, every changed coord / web / edge
+#          service recreated and proved healthy, the previous commit put back on
+#          failure. The script's header is the contract and lists its exits.
+#
+# The runner's job-started hook (local/prod/deploy-runner/job-started.sh,
+# rendered for `stack`) admits exactly
+#   qontinui/qontinui-stack/.github/workflows/deploy-stack.yml@refs/heads/main
+# and its user may sudo exactly `apply.sh <40 hex>` (deploy-runner/sudoers).
+#
+# Notification: the run is the record (its summary names what was applied), and
+# a failed run on main is a red main the fleet's detectors already watch. A
+# superseded commit (main moved on) is a green no-op: the newer head's run
+# applies it.
+
+on: # workflow_run on main only; the gate re-checks every field it trusts
+  workflow_run:
+    workflows: [qontinui CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-stack
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    name: deploy-stack gate
+    if: >-
+      ${{ github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_branch == 'main' &&
+        github.event.workflow_run.head_repository.full_name == 'qontinui/qontinui-stack')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      actions: read
+      checks: read
+      statuses: read
+      contents: read
+    outputs:
+      deploy: ${{ steps.verify.outputs.deploy }}
+      sha: ${{ steps.verify.outputs.sha }}
+    steps:
+      - name: Main-only guard
+        env:
+          WR_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REPOSITORY" != qontinui/qontinui-stack ] || [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::$GITHUB_REPOSITORY at $GITHUB_REF may not run this job"; exit 1
+          fi
+          case "$GITHUB_EVENT_NAME" in workflow_run|workflow_dispatch) ;; *) echo "::error::event $GITHUB_EVENT_NAME"; exit 1 ;; esac
+          if [ "$GITHUB_EVENT_NAME" = workflow_run ]; then
+            [[ "$WR_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::workflow_run head_sha '$WR_SHA' is not a 40-hex sha"; exit 1; }
+          fi
+      - name: Verify the commit
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WR_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          R=qontinui/qontinui-stack
+          SHA="${WR_SHA:-$GITHUB_SHA}"
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::sha '$SHA' is not 40-hex"; exit 1; }
+          head="$(gh api "repos/$R/commits/main" --jq .sha)"
+          if [ "$head" != "$SHA" ]; then
+            echo "::notice::$SHA is superseded by main's head $head; that commit's run applies it"
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+            echo "Superseded: \`$SHA\` is behind main (\`$head\`); nothing applied." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          # Every push-triggered workflow run on the sha (this workflow is
+          # workflow_run/dispatch-triggered, so never among them), complete.
+          deadline=$(( $(date +%s) + 2400 ))
+          while :; do
+            runs="$(gh api --paginate "repos/$R/actions/runs?head_sha=$SHA&event=push&per_page=100" \
+              --jq '.workflow_runs[] | [.name, .status, (.conclusion // "")] | @tsv')"
+            pending="$(printf '%s\n' "$runs" | awk -F'\t' 'NF && $2 != "completed"' | wc -l)"
+            [ "$pending" = 0 ] && break
+            [ "$(date +%s)" -lt "$deadline" ] || { echo "::error::$pending workflow run(s) on $SHA still not complete after 40 min: not verified"; exit 1; }
+            sleep 30
+          done
+          printf '%s\n' "$runs" | awk -F'\t' 'NF {print "  run: " $1 " -> " $3}'
+          good="$(printf '%s\n' "$runs" | awk -F'\t' 'NF && $3 == "success"' | wc -l)"
+          bad="$(printf '%s\n' "$runs" | awk -F'\t' 'NF && $3 != "success" && $3 != "skipped" && $3 != "neutral"' | wc -l)"
+          [ "$bad" = 0 ] || { echo "::error::$bad push workflow run(s) on $SHA did not pass: not verified"; exit 1; }
+          [ "$good" -gt 0 ] || { echo "::error::no push workflow run on $SHA succeeded: not verified (UNKNOWN)"; exit 1; }
+          # Check runs from other apps (coord's merge gate, ...), complete and passing.
+          other="$(gh api --paginate "repos/$R/commits/$SHA/check-runs?per_page=100" \
+            --jq '.check_runs[] | select(.app.slug != "github-actions") | select(.status != "completed" or ((.conclusion // "") | IN("success","neutral","skipped") | not)) | .name')"
+          [ -z "$other" ] || { echo "::error::non-Actions check runs on $SHA not passing: $other"; exit 1; }
+          status="$(gh api "repos/$R/commits/$SHA/status" --jq 'if .total_count == 0 then "none" else .state end')"
+          case "$status" in success|none) ;; *) echo "::error::combined commit status on $SHA is $status: not verified"; exit 1 ;; esac
+          echo "verified $SHA: $good push workflow run(s) succeeded, commit status $status"
+          { echo "deploy=true"; echo "sha=$SHA"; } >> "$GITHUB_OUTPUT"
+
+  apply:
+    name: deploy-stack apply
+    needs: gate
+    if: ${{ needs.gate.outputs.deploy == 'true' }}
+    runs-on: [self-hosted, qontinui-prod-deploy]
+    timeout-minutes: 75
+    permissions: {}
+    steps:
+      - name: Apply on the production host
+        env:
+          SHA: ${{ needs.gate.outputs.sha }}
+        run: |
+          set -uo pipefail
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::sha '$SHA' is not 40-hex"; exit 1; }
+          sudo -n /opt/qontinui-prod/local/prod/scripts/apply.sh "$SHA"; rc=$?
+          case "$rc" in
+            0) echo "Applied \`$SHA\` on $(hostname -s): installed and every changed service verified." >> "$GITHUB_STEP_SUMMARY" ;;
+            9) echo "::notice::superseded while waiting: main moved past $SHA; the newer run applies it"
+               echo "Superseded: \`$SHA\`; nothing applied." >> "$GITHUB_STEP_SUMMARY"; rc=0 ;;
+            8) echo "::error::$SHA installed, but services this script cannot restart changed (PENDING line above): NOT fully live"
+               echo "Installed \`$SHA\` but NOT fully live: see the PENDING line." >> "$GITHUB_STEP_SUMMARY" ;;
+            3|7) echo "::error::$SHA did not come up healthy; the previous commit was put back (exit $rc): NOT live"
+               echo "NOT live: \`$SHA\` was reverted (exit $rc)." >> "$GITHUB_STEP_SUMMARY" ;;
+            *) echo "::error::apply.sh exit $rc: read the FAIL line above and /data/prod/logs/stack-apply on the host"
+               echo "FAILED: apply.sh exit $rc on \`$SHA\`." >> "$GITHUB_STEP_SUMMARY" ;;
+          esac
+          exit "$rc"
