@@ -19,7 +19,13 @@
 #   name      <hostname -s>-prod-deploy-<svc>
 #   labels    self-hosted, qontinui-prod-deploy, qontinui-host-<hostname -s>
 #             (--no-default-labels; the host label is the fleet's routing-dead
-#             host declaration)
+#             host declaration), and ram-<N>g for every fleet memory class N
+#             GiB the unit can really use: the smallest of its own and its
+#             slices' MemoryHigh/MemoryMax and the host's RAM. A limit that
+#             cannot be read gives an UNKNOWN line and no class, never a
+#             guess. A re-run adds and removes only ram-<N>g labels on an
+#             existing registration; --check reports the difference and never
+#             fails on it (labels route jobs, the hook admits them)
 #   user      qontinui-deploy-<svc>: system account with a FIXED uid and gid
 #             (coord 69801, web 69802, stack 69803; see uid_of), shell
 #             /usr/sbin/nologin, home /var/lib/qontinui-prod-deploy/<svc>
@@ -84,7 +90,8 @@
 # Exit: 0 ok; 1 failure (--check: a FAIL row; install: a step failed after
 # something was changed); 2 usage/precondition refused, nothing changed; 3 --check UNKNOWN (not root, so the state cannot be read);
 # 4 --check: not installed at all (no hook, unit, sudoers or user); 5 install
-# incomplete: a service was running a job and was left alone (re-run later).
+# incomplete: a service was running a job and was left alone, or its memory-class
+# labels could not all be brought up to date (re-run later).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -100,6 +107,10 @@ DEPLOY_SH=/opt/qontinui-prod/local/prod/scripts/deploy.sh
 APPLY_SH=/opt/qontinui-prod/local/prod/scripts/apply.sh
 RUNNER_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
 SUDO_MIN=1.9.10
+MEMINFO=/proc/meminfo
+# The fleet's memory classes, in GiB: `classes_gib` of qontinui-claude-config
+# scripts/ci-runner-size-classes.json is the authority; change them together.
+RAM_CLASSES_GIB=(2 4 16 40)
 # The runner release, PINNED (not "latest": this account is root-equivalent on
 # production). 2.339.0 (published 2026-12-10) is what Nilan's trusted pools
 # already run; the SHA-256 is the release's own linux-x64 value, and matched
@@ -357,7 +368,103 @@ guard_ok() {
 op_gh() {
   local -a e=(HOME="$OP_HOME" USER="$SUDO_USER" LOGNAME="$SUDO_USER" PATH=/usr/local/bin:/usr/bin:/bin)
   [ -n "${GH_CONFIG_DIR:-}" ] && e+=(GH_CONFIG_DIR="$GH_CONFIG_DIR")
-  setpriv --reuid="$OP_UID" --regid="$OP_GID" --init-groups --reset-env env "${e[@]}" gh "$@"
+  timeout -k 5 60 setpriv --reuid="$OP_UID" --regid="$OP_GID" --init-groups --reset-env env "${e[@]}" gh "$@"
+}
+
+# effective_ceiling_gib <unit>: the whole GiB a job in <unit> can use: the
+# smallest finite MemoryHigh/MemoryMax of the unit and of every slice above it,
+# and the host's RAM. Anything unreadable prints its reason and returns 1.
+# LoadState is read because `systemctl show` answers for a service that does not
+# exist too, with the default `infinity` (a slice with no file does read loaded:
+# it exists on demand, and really has no limit). `--`: the root slice is -.slice.
+effective_ceiling_gib() {
+  local u=$1 out p v low kb depth=0
+  kb=$(sed -n 's/^MemTotal: *\([0-9][0-9]*\) kB$/\1/p' "$MEMINFO" 2>/dev/null) || kb=""
+  [[ "$kb" =~ ^[0-9]{1,15}$ ]] || { echo "MemTotal of $MEMINFO is unreadable"; return 1; }
+  low=$((10#$kb * 1024))
+  while [ -n "$u" ]; do
+    depth=$((depth + 1)); [ "$depth" -le 16 ] || { echo "the slices above $1 do not end"; return 1; }
+    out=$(systemctl show -p LoadState,MemoryHigh,MemoryMax,Slice -- "$u" 2>/dev/null) || { echo "systemctl show $u failed"; return 1; }
+    grep -qx 'LoadState=loaded' <<<"$out" || { echo "$u is not loaded ($(grep '^LoadState=' <<<"$out" || echo 'no LoadState'))"; return 1; }
+    for p in MemoryHigh MemoryMax; do
+      grep -q "^$p=" <<<"$out" || { echo "$u: no $p in the answer"; return 1; }
+      v=$(sed -n "s/^$p=//p" <<<"$out")
+      case "$v" in ''|infinity|max|18446744073709551615) continue ;; esac
+      [[ "$v" =~ ^[0-9]{1,18}$ ]] || { echo "$u: $p reads '$v'"; return 1; }
+      if [ "$((10#$v))" -lt "$low" ]; then low=$((10#$v)); fi
+    done
+    v=$(sed -n 's/^Slice=//p' <<<"$out")
+    if [ -z "$v" ]; then case "$u" in *.slice) ;; *) echo "$u names no slice"; return 1 ;; esac; fi
+    u=$v
+  done
+  echo $((low / 1073741824))
+}
+
+# ram_classes <GiB>: the ram-<N>g labels a ceiling of that many GiB earns.
+ram_classes() {
+  local n
+  for n in "${RAM_CLASSES_GIB[@]}"; do if [ "$n" -le "$1" ]; then echo "ram-${n}g"; fi; done
+}
+
+# registration_labels <svc>: the --labels value of a new registration.
+registration_labels() {
+  local out gib l
+  out="self-hosted,$LABEL,qontinui-host-$(host_short)"
+  if gib=$(effective_ceiling_gib "$(unit_of "$1")"); then
+    for l in $(ram_classes "$gib"); do out+=",$l"; done
+  else echo "UNKNOWN: $1: no memory class registered: $gib" >&2; fi
+  echo "$out"
+}
+
+# registration_of <svc>: "<id> <label,label,...>" of this host's registration.
+# Prints the reason and returns 1 unless GitHub lists exactly one.
+registration_of() {
+  local out
+  out=$(op_gh api --paginate "repos/$(repo_of "$1")/actions/runners?per_page=100" \
+    --jq ".runners[] | select(.name==\"$(name_of "$1")\") | \"\(.id) \([.labels[].name] | join(\",\"))\"" </dev/null 2>/dev/null) ||
+    { echo "$(repo_of "$1")'s runners could not be listed as ${SUDO_USER:-no operator}"; return 1; }
+  [[ "$out" =~ ^[0-9]+\ [^[:space:]]+$ ]] || { echo "$(repo_of "$1") does not list exactly one $(name_of "$1")"; return 1; }
+  echo "$out"
+}
+
+# class_drift <label,label,...> <GiB>: what the labels lack ("+ram-Ng") and
+# what they overclaim ("-ram-Ng") at that ceiling. Every other label, and a
+# ram-<N>g that fits but is no class here, is left out: it is not ours.
+class_drift() {
+  local l n
+  for l in $(ram_classes "$2"); do case ",$1," in *",$l,"*) ;; *) echo "+$l" ;; esac; done
+  for l in ${1//,/ }; do
+    [[ "$l" =~ ^ram-([0-9]{1,6})g$ ]] || continue
+    n=$((10#${BASH_REMATCH[1]})); if [ "$n" -gt "$2" ]; then echo "-$l"; fi
+  done
+}
+
+# reconcile_classes <svc>: bring an existing registration's memory classes to
+# the measured ceiling. 1 when any of it could not be read or written; what was
+# not written is left as it was.
+reconcile_classes() {
+  local svc=$1 gib reg id d r=0 api
+  gib=$(effective_ceiling_gib "$(unit_of "$svc")") || { echo "UNKNOWN: $svc: memory classes left as they are: $gib"; return 1; }
+  reg=$(registration_of "$svc") || { echo "UNKNOWN: $svc: memory classes left as they are: $reg"; return 1; }
+  id=${reg%% *}; api="repos/$(repo_of "$svc")/actions/runners/$id/labels"
+  for d in $(class_drift "${reg#* }" "$gib"); do
+    case "$d" in
+      +*) if op_gh api -X POST "$api" -f "labels[]=${d#+}" </dev/null >/dev/null; then echo "$svc: added ${d#+}"; else echo "PENDING: $svc: GitHub refused adding ${d#+}"; r=1; fi ;;
+      -*) if op_gh api -X DELETE "$api/${d#-}" </dev/null >/dev/null; then echo "$svc: removed ${d#-} (above the $gib GiB ceiling)"; else echo "PENDING: $svc: GitHub refused removing ${d#-}"; r=1; fi ;;
+    esac
+  done
+  return "$r"
+}
+
+# class_row <svc>: --check's one line about the memory classes.
+class_row() {
+  local svc=$1 gib reg d
+  gib=$(effective_ceiling_gib "$(unit_of "$svc")") || { echo "UNKNOWN $svc: labels match measured classes: $gib"; return 0; }
+  if [ -z "${OP_HOME:-}" ]; then echo "UNKNOWN $svc: labels match measured classes: no operator to ask GitHub as (run with sudo from your own account)"; return 0; fi
+  reg=$(registration_of "$svc") || { echo "UNKNOWN $svc: labels match measured classes: $reg"; return 0; }
+  d=$(class_drift "${reg#* }" "$gib")
+  if [ -z "$d" ]; then echo "OK   $svc: labels match measured classes ($gib GiB)"
+  else echo "DRIFT $svc: labels differ from the measured classes ($gib GiB): ${d//$'\n'/ } (re-run the installer; does not fail this check)"; fi
 }
 
 # root_put <target> <mode> <source>: root-owned copy via a temp name in the
@@ -411,6 +518,13 @@ if [ "$MODE" = check ]; then
   for f in sudoers job-started.sh qontinui-prod-deploy-runner@.service; do
     [ -f "$HERE/$f" ] || { echo "UNKNOWN deploy runners: $HERE/$f is missing; run /opt/qontinui-prod/local/prod/deploy-runner/install-deploy-runner.sh --check"; exit 3; }
   done
+  # Whose gh reads the labels, for class_row. No operator is no failure here:
+  # apply.sh runs this as the stack runner, which has no gh login.
+  OP_UID="" OP_GID="" OP_HOME=""
+  if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] && id "$SUDO_USER" >/dev/null 2>&1; then
+    OP_UID=$(id -u "$SUDO_USER"); OP_GID=$(id -g "$SUDO_USER")
+    OP_HOME=$(getent passwd "$SUDO_USER" | cut -d: -f6) || OP_HOME=""
+  fi
   rc=0
   ok() { echo "OK   $*"; }
   bad() { echo "FAIL $*"; rc=1; }
@@ -458,6 +572,7 @@ if [ "$MODE" = check ]; then
     if [ -f "$(dir_of "$svc")/.runner" ]; then ok "$svc: local registration present ($(name_of "$svc"))"; else bad "$svc: not registered (no $(dir_of "$svc")/.runner)"; fi
     if systemctl is-enabled --quiet "$(unit_of "$svc")" 2>/dev/null && systemctl is-active --quiet "$(unit_of "$svc")"; then ok "$svc: $(unit_of "$svc") enabled and active"
     else bad "$svc: $(unit_of "$svc") not enabled and active"; fi
+    class_row "$svc"   # never changes rc: see the header's labels entry
   done
   exit "$rc"
 fi
@@ -519,7 +634,7 @@ fi
 for f in "$0" "$HERE/job-started.sh" "$HERE/sudoers" "$HERE/qontinui-prod-deploy-runner@.service"; do
   root_safe "$f" || die "$f is not root-owned and unwritable: run the installed copy, /opt/qontinui-prod/local/prod/deploy-runner/install-deploy-runner.sh (local/prod/install.sh puts it there)"
 done
-for t in gh curl setpriv sha256sum tar visudo docker systemctl useradd usermod userdel groupadd groupdel getent sort ps find; do
+for t in gh curl setpriv timeout sha256sum tar visudo docker systemctl useradd usermod userdel groupadd groupdel getent sort ps find; do
   command -v "$t" >/dev/null || die "missing $t"
 done
 getent group docker >/dev/null || die "no docker group (the rootful daemon's socket group)"
@@ -577,7 +692,7 @@ if ! cmp -s "$HERE/qontinui-prod-deploy-runner@.service" "$UNIT_FILE"; then
   root_put "$UNIT_FILE" 0644 "$HERE/qontinui-prod-deploy-runner@.service"; UNIT_CHANGED=1
 fi
 systemctl daemon-reload
-STARTED=() PENDING=()
+STARTED=() PENDING=() UNLABELLED=()
 for svc in "${SERVICES[@]}"; do
   u=$(user_of "$svc"); d=$(dir_of "$svc"); unit=$(unit_of "$svc"); h="$HOMES/$svc"
   restart=$UNIT_CHANGED
@@ -633,6 +748,8 @@ for svc in "${SERVICES[@]}"; do
     # config.sh reads the token from its environment: no other process of the
     # user may be running to read it from /proc.
     if ! why=$(stop_runner "$svc"); then echo "refusing to register $svc: $why" >&2; exit 1; fi
+    LABELS=$(registration_labels "$svc")
+    case "$LABELS" in *,ram-*) ;; *) UNLABELLED+=("$svc") ;; esac
     TOKEN=$(op_gh api -X POST "repos/$(repo_of "$svc")/actions/runners/registration-token" --jq .token) || TOKEN=""
     [ -n "$TOKEN" ] || { echo "could not mint a registration token with $SUDO_USER's gh" >&2; exit 1; }
     # config.sh's env.sh rewrites .path (and appends to .env only names it
@@ -646,13 +763,14 @@ for svc in "${SERVICES[@]}"; do
       export ACTIONS_RUNNER_INPUT_TOKEN="$TOKEN" HOME="$h" USER="$u" LOGNAME="$u" LANG=C.UTF-8 PATH="$RUNNER_PATH"
       cd "$d" && exec setpriv --reuid="$(id -u "$u")" --regid="$GID_" --init-groups \
         ./config.sh --unattended --url "https://github.com/$(repo_of "$svc")" --name "$(name_of "$svc")" \
-          --labels "self-hosted,$LABEL,qontinui-host-$(host_short)" --no-default-labels \
+          --labels "$LABELS" --no-default-labels \
           --work _work --replace --disableupdate ) || rc=$?
     TOKEN=""
     put_text "$d/.path" "$RUNNER_PATH"
     [ "$rc" = 0 ] || { echo "config.sh failed (exit $rc) for $svc" >&2; exit 1; }
     why=$(guard_ok "$svc") || fail "$svc: guard not intact after registration: $why"
     restart=1
+  elif ! reconcile_classes "$svc"; then UNLABELLED+=("$svc")
   fi
 
   # An idle runner is restarted only when its package, registration or unit
@@ -670,6 +788,10 @@ for unit in "${STARTED[@]}"; do
 done
 if [ "${#PENDING[@]}" -gt 0 ]; then
   echo "NOT COMPLETE: ${PENDING[*]} left alone (a job was running); re-run when idle" >&2
+  [ "$fail" = 1 ] || fail=5
+fi
+if [ "${#UNLABELLED[@]}" -gt 0 ]; then
+  echo "NOT COMPLETE: the memory-class labels of ${UNLABELLED[*]} are not up to date; fix what is named above, then re-run" >&2
   [ "$fail" = 1 ] || fail=5
 fi
 say "done; verify with: sudo /opt/qontinui-prod/local/prod/deploy-runner/install-deploy-runner.sh --check (or install.sh --check)"
