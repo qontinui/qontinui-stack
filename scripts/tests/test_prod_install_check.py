@@ -26,8 +26,18 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-# On Windows a bare "bash" starts WSL's, which cannot read these paths; PATH's can.
-BASH = shutil.which("bash") or "bash"
+
+
+def git_bash() -> str:
+    # On Windows a bare "bash" is WSL's, and PATH's is too outside Git Bash: take the one installed with git.
+    if os.name == "nt":
+        for parent in Path(shutil.which("git") or "").parents:
+            if (parent / "bin" / "bash.exe").is_file():
+                return str(parent / "bin" / "bash.exe")
+    return "bash"
+
+
+BASH = git_bash()
 GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"]
 
 
