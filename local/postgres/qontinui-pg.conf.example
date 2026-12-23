@@ -91,8 +91,8 @@ reverse_dsn =
 [watchdog]
 # subscriber: the logical-replication era (slot, lag, follower, replica identity
 # and reverse read the [publisher]). primary: production is served from this
-# host; only that the cluster answers (and is not in recovery), free space and
-# archiving/backups are watched, no publisher is read.
+# host; only that the cluster answers (and is not in recovery), free space, the
+# nightly logical dump and archiving/backups are watched, no publisher is read.
 role = subscriber
 retained_wal_alert_bytes = 2147483648
 lag_alert_seconds = 1800
@@ -108,6 +108,10 @@ allocated_storage_cmd =
 # A6: the reverse subscription on RDS during D8's window.
 reverse_dsn =
 reverse_subscription =
+# primary only: the nightly pg_dump of the non-coord schemas
+# (local/prod/scripts/logical-dump.sh), and how old its newest file may be.
+logical_dump_dir = /data/prod/backups/logical
+logical_dump_max_age_hours = 26
 # Archiving and backups, per enabled [pgbackrest.repoN] (with [pgbackrest]
 # enabled): a completed WAL segment missing from a repository this long, its last
 # backup this old, its last full this old.

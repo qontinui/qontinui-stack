@@ -21,6 +21,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.environ.get("QPG_SRC", os.path.dirname(HERE))
@@ -29,7 +30,7 @@ sys.path.insert(0, os.path.join(SRC, "lib"))
 from qpg import config as qconfig  # noqa: E402
 from qpg.notify import Notifier  # noqa: E402
 from qpg.pg import PgError  # noqa: E402
-from qpg.watchdog import Watchdog, dropped_wal_lines, repo_summary  # noqa: E402
+from qpg.watchdog import LOGICAL_DUMP_DIR, Watchdog, dropped_wal_lines, repo_summary  # noqa: E402
 
 EXAMPLE = os.path.join(SRC, "qontinui-pg.conf.example")
 NOW = 1_800_000_000.0  # a fixed "now" (2027-01-15)
@@ -121,6 +122,9 @@ class PrimaryWatchdogTest(unittest.TestCase):
         with open(self.push_log, "w", encoding="utf-8") as fh:
             fh.write("2027-01-15 06:00:00.000 P00   INFO: archive-push:async command begin\n")
         self.now = NOW
+        self.dumps = os.path.join(self.tmp, "logical")
+        os.makedirs(self.dumps)
+        self.dump(NOW - HOUR)
         self.cluster = FakeCluster()
         self.host = FakeHost()
         self.conf = os.path.join(self.tmp, "qontinui-pg.conf")
@@ -138,6 +142,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
             ("watchdog", "state_file"): os.path.join(self.tmp, "state.json"),
             ("watchdog", "sent_fallback_file"): os.path.join(self.tmp, "run", "sent.json"),
             ("watchdog", "pgbackrest_log_dir"): self.logs,
+            ("watchdog", "logical_dump_dir"): self.dumps,
             ("cluster", "data_directory"): self.tmp,
             ("watchdog", "free_space_floor_gb"): "0",
             ("pgbackrest", "enabled"): "true",
@@ -162,6 +167,12 @@ class PrimaryWatchdogTest(unittest.TestCase):
     def run_checks(self) -> dict:
         return {c.name: c for c in self.watchdog().run()}
 
+    def dump(self, at: float) -> str:
+        name = time.strftime("qontinui_db-noncoord-%Y%m%dT%H%M%SZ.dump", time.gmtime(at))
+        with open(os.path.join(self.dumps, name), "w", encoding="utf-8") as fh:
+            fh.write("PGDMP")
+        return name
+
     def drop(self, when: str):
         with open(self.push_log, "a", encoding="utf-8") as fh:
             fh.write(f"{when}.123 P00   WARN: dropped WAL file '000000010000000A000000F0' because archive "
@@ -174,7 +185,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
         self.assertIsNone(w.pub)
         names = {c.name for c in w.run()}
         self.assertFalse(names & SUBSCRIBER_ONLY, names)
-        self.assertEqual(names, {"postgres", "free_space", "archiver", "archiver.repo1", "archiver.repo2",
+        self.assertEqual(names, {"postgres", "free_space", "logical_dump", "archiver", "archiver.repo1", "archiver.repo2",
                                  "archiver.dropped_wal"})
 
     def test_02_subscriber_is_still_the_default(self):
@@ -202,6 +213,92 @@ class PrimaryWatchdogTest(unittest.TestCase):
         self.assertEqual(checks["archiver"].status, "OK")
         self.assertNotIn("archiver.repo1", checks)
         self.assertEqual(self.host.calls, [])
+
+    # -- the nightly logical dump -------------------------------------------------------
+    def logical(self) -> str:
+        return self.run_checks()["logical_dump"].status
+
+    def only_dump(self, at: float) -> str:
+        for name in os.listdir(self.dumps):
+            os.remove(os.path.join(self.dumps, name))
+        return self.dump(at)
+
+    def test_12_a_dump_up_to_the_limit_is_ok_and_older_alerts(self):
+        name = self.only_dump(NOW - 26 * HOUR)
+        self.assertEqual(self.logical(), "OK")
+        self.now += 1
+        c = self.run_checks()["logical_dump"]
+        self.assertEqual(c.status, "ALERT", c.message)
+        self.assertIn(name, c.message)
+
+    def test_12b_the_limit_and_directory_fall_back_when_not_configured(self):
+        self.assertEqual(LOGICAL_DUMP_DIR, "/data/prod/backups/logical")
+        for unset in (None, ""):
+            self.now = NOW
+            self.only_dump(NOW - 26 * HOUR)
+            self.write_config({("watchdog", "logical_dump_max_age_hours"): unset, ("watchdog", "logical_dump_dir"): unset})
+            with mock.patch("qpg.watchdog.LOGICAL_DUMP_DIR", self.dumps):
+                self.assertEqual(self.logical(), "OK", unset)
+                self.now += 1
+                self.assertEqual(self.logical(), "ALERT", unset)
+        self.write_config({("watchdog", "logical_dump_max_age_hours"): "28"})
+        self.assertEqual(self.logical(), "OK")
+
+    def test_12c_no_usable_dump_alerts(self):
+        os.remove(os.path.join(self.dumps, self.only_dump(NOW - HOUR)))
+        for name in ("qontinui_db-noncoord-20270115T070000Z.dump.part", "qontinui_db-noncoord-20271399T000000Z.dump"):
+            with open(os.path.join(self.dumps, name), "w", encoding="utf-8") as fh:
+                fh.write("not empty, so only the name rules it out")
+        self.dump(NOW + HOUR)  # ahead of the clock
+        open(os.path.join(self.dumps, "qontinui_db-noncoord-20270115T073000Z.dump"), "w").close()  # empty
+        self.assertEqual(self.logical(), "ALERT")
+
+    def test_12c2_a_dump_pruned_during_the_check_is_skipped(self):
+        self.only_dump(NOW - HOUR)
+        pruned, real = self.dump(NOW - HOUR / 2), os.path.getsize
+
+        def getsize(path):
+            if os.path.basename(path) == pruned:
+                raise FileNotFoundError(2, "No such file or directory", path)
+            return real(path)
+        with mock.patch("os.path.getsize", getsize):
+            self.assertEqual(self.logical(), "OK")
+
+    def test_12d_a_directory_that_cannot_be_listed_is_unknown(self):
+        self.write_config({("watchdog", "logical_dump_dir"): os.path.join(self.tmp, "gone")})
+        self.assertEqual(self.logical(), "UNKNOWN")
+        self.write_config({})
+        real = os.listdir
+
+        def listdir(path="."):
+            if path == self.dumps:
+                raise PermissionError(13, "Permission denied", path)
+            return real(path)
+        with mock.patch("os.listdir", listdir):
+            self.assertEqual(self.logical(), "UNKNOWN")
+
+    def test_12e_a_limit_that_is_no_limit_is_unknown(self):
+        for raw in ("nan", "inf", "0", "-1", "a day"):
+            self.write_config({("watchdog", "logical_dump_max_age_hours"): raw})
+            self.assertEqual(self.logical(), "UNKNOWN", raw)
+
+    def test_12f_one_gap_is_one_notice(self):
+        self.only_dump(NOW - 30 * HOUR)
+        titles = []
+        for _ in range(5):
+            w = self.watchdog()
+            w.run()
+            titles += [n["title"] for n in w.notifier.sent]
+            self.now += 6 * 60  # the age in the message moves; the window (60 min) has not passed
+        self.assertEqual(titles, ["local/postgres watchdog ALERT: logical_dump"])
+
+    def test_12g_the_subscriber_does_not_run_it(self):
+        self.write_config({("watchdog", "role"): "subscriber", ("publisher", "dsn"): "host=192.0.2.1 dbname=x"})
+        w = self.watchdog()
+        w.pub = self.cluster  # its reads fail or answer nonsense; only the check names matter
+        names = {c.name for c in w.run()}
+        self.assertIn("slot", names)
+        self.assertNotIn("logical_dump", names)
 
     # -- (a) pg_stat_archiver -----------------------------------------------------------
     def test_20_archive_failure_newer_than_success_alerts(self):
