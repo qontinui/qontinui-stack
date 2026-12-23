@@ -309,11 +309,19 @@ check() {
   volume_ok() { mountpoint -q "$VOL_MNT" && on_crypt "$VOL_MNT"; }
 
   verdict "$VOL_MNT is a mounted dm-crypt volume" "$VOL_MNT is not a mounted dm-crypt volume" volume_ok
-  # Four rows, because the file alone proves nothing: systemd must have read it.
+  # Five rows, because the file alone proves nothing: systemd must have read it.
   verdict "$CRYPTTAB has the line this script writes" "$CRYPTTAB does not have the line: $CRYPT_LINE (re-run install.sh)" \
     grep -qxF "$CRYPT_LINE" "$CRYPTTAB"
   verdict "the crypttab generator is installed" "$CRYPT_GEN is missing: nothing reads $CRYPTTAB at boot (install the package systemd-cryptsetup, or re-run install.sh)" \
     test -x "$CRYPT_GEN"
+  # The keyfile is the only unattended way in. --test-passphrase opens nothing,
+  # so this is safe on an open volume.
+  if [ ! -r "$VOL_IMG" ] || { [ -e "$VOL_KEY" ] && [ ! -r "$VOL_KEY" ]; }; then
+    bad "keyfile $VOL_KEY: UNKNOWN, $VOL_IMG or the keyfile is not readable (run --check as root)"
+  else
+    verdict "keyfile $VOL_KEY opens $VOL_IMG" "keyfile $VOL_KEY is missing or does not open $VOL_IMG: the next boot stays locked (README, \"If the volume did not unlock at boot\")" \
+      cryptsetup open --test-passphrase --key-file "$VOL_KEY" "$VOL_IMG"
+  fi
   local st; st="$(systemctl show -p LoadState -p ActiveState "$UNLOCK_UNIT" 2>/dev/null | sort | tr '\n' ' ')" || st=""
   case "$st" in
     "ActiveState="?*" LoadState="?*) ;;

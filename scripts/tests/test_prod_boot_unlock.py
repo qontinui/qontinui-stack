@@ -39,6 +39,9 @@ STUBS = {
     "findmnt": "echo /dev/mapper/qontinui-prod",
     "lsblk": "echo crypt",
     "docker": "echo 172.30.0.0/24",
+    # Only the check's read-only call may reach it.
+    "cryptsetup": """[ "$*" = "open --test-passphrase --key-file $T/luks.key $T/prod.luks" ] || exit 99
+[ "$(cat $T/luks.key)" = right ]""",
     "dpkg-query": f"[ ! -e $T/no_version ] && echo '{VERSION}'",
     # $T/apt_fail holds how many install calls still have to fail.
     "apt-get": r"""echo "$DEBIAN_FRONTEND $*" >> $T/apt.log
@@ -76,6 +79,8 @@ class BootUnlock(unittest.TestCase):
         for old, new, n in (
             ("\nOPT=/opt/qontinui-prod\n", f"\nOPT={t}/opt\n", 1),
             ("\nVOL_MNT=/data/prod\n", f"\nVOL_MNT={t}/prod\n", 1),
+            ("\nVOL_IMG=/data/prod.luks\n", f"\nVOL_IMG={t}/prod.luks\n", 1),
+            ("\nVOL_KEY=/etc/qontinui-prod/luks.key\n", f"\nVOL_KEY={t}/luks.key\n", 1),
             ("\nCRYPTTAB=/etc/crypttab\n", f"\nCRYPTTAB={t}/crypttab\n", 1),
             ("\nCRYPT_GEN=/usr/lib/systemd/system-generators/systemd-cryptsetup-generator\n",
              f"\nCRYPT_GEN={t}/gen/generator\n", 1),
@@ -89,7 +94,11 @@ class BootUnlock(unittest.TestCase):
             self.executable(t / "bin" / name, f"T={t}\n{body}\n")
         self.executable(t / "clone/local/prod/deploy-runner/install-deploy-runner.sh", "exit 4\n")
         (t / "opt/marker").write_text("the installed tree\n")
-        self.crypttab(OLD)
+        self.new = NEW.replace("/data/", f"{t}/").replace("/etc/qontinui-prod/", f"{t}/")
+        self.old = OLD.replace("/data/", f"{t}/").replace("/etc/qontinui-prod/", f"{t}/")
+        (t / "prod.luks").touch()
+        (t / "luks.key").write_text("right\n")
+        self.crypttab(self.old)
         self.ctl("before", f"system.slice {QUOTED} umount.target")
         self.ctl("after", f"-.mount {QUOTED} data.mount")
 
@@ -148,7 +157,7 @@ class BootUnlock(unittest.TestCase):
         (self.t / "apt_fail").write_text("9\n")
         self.assert_refused_before_the_swap(self.run_it(), "could not install systemd-cryptsetup")
         self.assertEqual(len(self.apt_calls()), 3)
-        self.assertIn(OLD, self.crypttab_lines())
+        self.assertIn(self.old, self.crypttab_lines())
 
     def test_an_unreadable_systemd_version_installs_nothing(self) -> None:
         (self.t / "no_version").touch()
@@ -166,28 +175,34 @@ class BootUnlock(unittest.TestCase):
         r = self.run_it("--dry-run")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("apt-get " + INSTALL, r.stdout)
-        self.assertIn(f"write to {self.t}/crypttab: {NEW}", r.stdout)
+        self.assertIn(f"write to {self.t}/crypttab: {self.new}", r.stdout)
         self.assertEqual(self.apt_calls(), [])
-        self.assertEqual(self.crypttab_lines(), ["# comment", OTHER, OLD])
+        self.assertEqual(self.crypttab_lines(), ["# comment", OTHER, self.old])
+
+    def test_prepare_volume_installs_the_package_and_writes_the_line(self) -> None:
+        r = self.run_it("--prepare-volume", "--dry-run")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("apt-get " + INSTALL, r.stdout)
+        self.assertIn(f"write to {self.t}/crypttab: {self.new}", r.stdout)
 
     # ---- D4: crypttab -------------------------------------------------------
     def test_the_old_line_is_replaced_and_nothing_else(self) -> None:
         self.generator()
         (self.t / "crypttab").chmod(0o640)
         self.assert_installed(self.run_it())
-        self.assertEqual(self.crypttab_lines(), ["# comment", OTHER, NEW])
+        self.assertEqual(self.crypttab_lines(), ["# comment", OTHER, self.new])
         self.assertEqual((self.t / "crypttab").stat().st_mode & 0o777, 0o640)
         self.assertEqual([p.name for p in self.t.glob("crypttab*")], ["crypttab"])
 
     def test_a_missing_final_newline_does_not_join_lines(self) -> None:
         self.generator()
-        (self.t / "crypttab").write_text(OLD + "\n" + OTHER)
+        (self.t / "crypttab").write_text(self.old + "\n" + OTHER)
         self.assert_installed(self.run_it())
-        self.assertEqual(self.crypttab_lines(), [OTHER, NEW])
+        self.assertEqual(self.crypttab_lines(), [OTHER, self.new])
 
     def test_the_new_line_is_left_alone(self) -> None:
         self.generator()
-        self.crypttab(NEW)
+        self.crypttab(self.new)
         before = (self.t / "crypttab").stat()
         self.assert_installed(self.run_it())
         after = (self.t / "crypttab").stat()
@@ -195,7 +210,7 @@ class BootUnlock(unittest.TestCase):
 
     def test_any_other_line_for_the_volume_is_refused(self) -> None:
         self.generator()
-        for lines in ((NEW + ",discard",), (OLD, NEW), (NEW.replace(" ", "\t"),)):
+        for lines in ((self.new + ",discard",), (self.old, self.new), (self.new.replace(" ", "\t"),)):
             with self.subTest(lines=lines):
                 self.crypttab(*lines)
                 self.assert_refused_before_the_swap(self.run_it(), "has a different qontinui-prod line")
@@ -203,11 +218,11 @@ class BootUnlock(unittest.TestCase):
 
     # ---- D2: --check --------------------------------------------------------
     ROWS = ("has the line this script writes", "the crypttab generator is installed",
-            f"{UNIT} is loaded", "the unlock finishes before data-prod.mount mounts")
+            f"{UNIT} is loaded", "the unlock finishes before data-prod.mount mounts", "/prod.luks")
 
     def healthy(self) -> None:
         self.generator()
-        self.crypttab(NEW)
+        self.crypttab(self.new)
         self.ctl("reloaded", "")
 
     def check_fails_only(self, row: int, says: str) -> None:
@@ -230,7 +245,7 @@ class BootUnlock(unittest.TestCase):
 
     def test_check_fails_on_the_old_line(self) -> None:
         self.healthy()
-        self.crypttab(OLD)
+        self.crypttab(self.old)
         self.check_fails_only(0, "does not have the line")
 
     def test_check_fails_without_the_generator(self) -> None:
@@ -257,6 +272,19 @@ class BootUnlock(unittest.TestCase):
                 self.ctl("after", QUOTED)
                 self.ctl(side, "umount.target")
                 self.check_fails_only(3, "nothing orders")
+
+    def test_check_fails_on_a_keyfile_that_does_not_open_the_volume(self) -> None:
+        self.healthy()
+        (self.t / "luks.key").write_text("wrong\n")
+        self.check_fails_only(4, "is missing or does not open")
+        (self.t / "luks.key").unlink()
+        self.check_fails_only(4, "is missing or does not open")
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root reads every file")
+    def test_check_says_unknown_on_an_unreadable_keyfile(self) -> None:
+        self.healthy()
+        (self.t / "luks.key").chmod(0)
+        self.check_fails_only(4, "luks.key: UNKNOWN")
 
     def test_check_says_unknown_when_systemctl_does_not_answer(self) -> None:
         self.healthy()
