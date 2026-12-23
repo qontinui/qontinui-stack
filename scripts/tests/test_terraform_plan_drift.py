@@ -592,7 +592,7 @@ class RunPlanInitTests(unittest.TestCase):
         self.assertEqual(doc, {"resource_changes": []})
         self.assertEqual(fake.steps(), ["init", "plan", "show"])
         init = fake.calls[0]
-        self.assertIn("-chdir=/nonexistent/aws/staging", init)
+        self.assertIn(f"-chdir={Path('/nonexistent/aws/staging')}", init)
         for flag in ("-backend=false", "-lockfile=readonly", "-input=false", "-no-color"):
             self.assertIn(flag, init)
         # Every step runs uncoloured: the heading parser reads plain/boxed text,
@@ -735,19 +735,24 @@ class MainPostFailureTests(unittest.TestCase):
         err = io.StringIO()
         with tempfile.TemporaryDirectory() as d, mock.patch.object(
             tpd.subprocess, "run", side_effect=_FakeTerraform()
-        ), mock.patch.object(tpd, "_open_no_redirect") as urlopen, mock.patch.dict(
-            os.environ, {"COORD_INGEST_TOKEN": "test-token"}
-        ), contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+        ), mock.patch.object(tpd, "_open_no_redirect") as urlopen, mock.patch.object(
+            tpd, "_sleep"
+        ) as sleep, mock.patch.dict(os.environ, {"COORD_INGEST_TOKEN": "test-token"}), contextlib.redirect_stderr(
+            err
+        ), contextlib.redirect_stdout(io.StringIO()):
             code = tpd.main(["--chdir", d, "--coord-url", "http://coord.example.com"])
         self.assertEqual(code, 2)
         urlopen.assert_not_called()
+        sleep.assert_not_called()
         self.assertIn("coord ingest refused", err.getvalue())
 
     def _post_with(self, urlopen_effect, env=None):
         err = io.StringIO()
         with tempfile.TemporaryDirectory() as d, mock.patch.object(
             tpd.subprocess, "run", side_effect=_FakeTerraform()
-        ), mock.patch.object(tpd, "_open_no_redirect", side_effect=urlopen_effect) as urlopen, mock.patch.dict(
+        ), mock.patch.object(tpd, "_open_no_redirect", side_effect=urlopen_effect) as urlopen, mock.patch.object(
+            tpd, "_sleep"
+        ), mock.patch.dict(
             os.environ, env if env is not None else {"COORD_INGEST_TOKEN": "test-token"}, clear=env is not None
         ), contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
             code = tpd.main(["--chdir", d, "--coord-url", "https://coord.invalid"])
@@ -756,16 +761,17 @@ class MainPostFailureTests(unittest.TestCase):
     def test_every_post_failure_exits_2_and_never_reports_posted(self):
         # Review round 3 A1/A2/A5: each way the post can fail is exit 2.
         http_error = tpd.urllib.error.HTTPError("https://coord.invalid", 401, "no", {}, io.BytesIO(b"denied"))
-        for name, effect in {
-            "HTTPError": http_error,
-            "connection OSError": ConnectionRefusedError("refused"),
-            "pre-send ValueError (CR/LF in header)": ValueError("Invalid header value b'Bearer a\\nb'"),
-            "http.client.InvalidURL": tpd.http.client.InvalidURL("nonnumeric port: '443x'"),
-            "http.client.IncompleteRead": tpd.http.client.IncompleteRead(b""),
+        for name, (effect, requests) in {
+            "HTTPError": (http_error, 1),
+            "connection OSError": (ConnectionRefusedError("refused"), 6),
+            "pre-send ValueError (CR/LF in header)": (ValueError("Invalid header value b'Bearer a\\nb'"), 1),
+            "http.client.InvalidURL": (tpd.http.client.InvalidURL("nonnumeric port: '443x'"), 1),
+            "http.client.IncompleteRead": (tpd.http.client.IncompleteRead(b""), 1),
         }.items():
             with self.subTest(case=name):
-                code, _, err = self._post_with(effect)
+                code, urlopen, err = self._post_with(effect)
                 self.assertEqual(code, 2)
+                self.assertEqual(urlopen.call_count, requests)
                 self.assertNotIn("posted", err)
 
     def test_a_redirect_is_a_failed_post_and_the_token_never_follows_it(self):
@@ -777,6 +783,9 @@ class MainPostFailureTests(unittest.TestCase):
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_POST(self):
+                # Drain the body: closing with it unread can reset the connection
+                # before the client sees the 302, which reads as a transient failure.
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 seen.append(("POST", self.path))
                 self.send_response(302)
                 self.send_header("Location", "/login")
@@ -799,15 +808,16 @@ class MainPostFailureTests(unittest.TestCase):
             err = io.StringIO()
             with tempfile.TemporaryDirectory() as d, mock.patch.object(
                 tpd.subprocess, "run", side_effect=_FakeTerraform()
-            ), mock.patch.dict(os.environ, {"COORD_INGEST_TOKEN": "test-token"}), contextlib.redirect_stderr(
-                err
-            ), contextlib.redirect_stdout(io.StringIO()):
+            ), mock.patch.object(tpd, "_sleep") as sleep, mock.patch.dict(
+                os.environ, {"COORD_INGEST_TOKEN": "test-token"}
+            ), contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
                 code = tpd.main(["--chdir", d, "--coord-url", f"http://127.0.0.1:{server.server_port}"])
         finally:
             server.shutdown()
             server.server_close()
         self.assertEqual(code, 2)
         self.assertEqual(seen, [("POST", "/coord/infra/plan-drift")])
+        sleep.assert_not_called()
         self.assertIn("rejected the post: 302", err.getvalue())
 
     def test_the_post_names_its_own_user_agent_not_urllibs_default(self):
@@ -838,7 +848,7 @@ class MainPostFailureTests(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as d, mock.patch.object(
                 tpd.subprocess, "run", side_effect=_FakeTerraform()
-            ), mock.patch.dict(os.environ, {"COORD_INGEST_TOKEN": "test-token", "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}), contextlib.redirect_stderr(
+            ), mock.patch.object(tpd, "_sleep"), mock.patch.dict(os.environ, {"COORD_INGEST_TOKEN": "test-token", "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}), contextlib.redirect_stderr(
                 io.StringIO()
             ), contextlib.redirect_stdout(io.StringIO()):
                 code = tpd.main(["--chdir", d, "--coord-url", f"http://127.0.0.1:{server.server_port}"])
@@ -879,6 +889,161 @@ class MainPostFailureTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertNotIn("coord ingest refused", err.getvalue())
         self.assertIn("posted; coord's response body did not parse", err.getvalue())
+
+
+class _ScriptedCoord:
+    """A loopback coord that answers each POST with the next scripted status.
+
+    The last status repeats. ``port`` binds a specific port, so a test can bring
+    the server up after a connection to that port was refused.
+    """
+
+    def __init__(self, statuses: list[int], port: int = 0):
+        import http.server
+        import threading
+
+        self.requests: list[dict] = []
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                sent = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                outer.requests.append({"auth": self.headers.get("Authorization"), "body": sent})
+                status = statuses[min(len(outer.requests), len(statuses)) - 1]
+                body = b'{"accepted":0}'
+                self.send_response(status)
+                self.send_header("X-Edge-Detail", "header-that-must-not-be-logged")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        self._server = http.server.HTTPServer(("127.0.0.1", port), Handler)
+        self.port = self._server.server_port
+        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self._server.shutdown()
+        self._server.server_close()
+
+
+class PostRetryTests(unittest.TestCase):
+    """One run is one observation every 6 h, so a transient refusal must not lose it."""
+
+    def _main(self, port: int, on_sleep=None):
+        """Run ``main`` against a loopback port; return (code, sleeps, terraform runs, stderr)."""
+        err = io.StringIO()
+        environ = {"COORD_INGEST_TOKEN": "test-token", "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(
+            tpd.subprocess, "run", side_effect=_FakeTerraform()
+        ) as run, mock.patch.object(tpd, "_sleep", side_effect=on_sleep) as sleep, mock.patch.dict(
+            os.environ, environ
+        ), contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            code = tpd.main(["--chdir", d, "--coord-url", f"http://127.0.0.1:{port}"])
+        return code, [c.args[0] for c in sleep.call_args_list], run.call_count, err.getvalue()
+
+    def _scripted(self, statuses: list[int]):
+        coord = _ScriptedCoord(statuses)
+        self.addCleanup(coord.close)
+        return coord, self._main(coord.port)
+
+    def test_a_transient_status_then_an_accept_lands_the_observation(self):
+        # 503 is a coord that cannot serve; 530 is Cloudflare with no origin.
+        for status in (429, 500, 503, 530, 599):
+            with self.subTest(status=status):
+                coord, (code, sleeps, _, err) = self._scripted([status, 200])
+                self.assertEqual(code, 0)
+                self.assertEqual(len(coord.requests), 2)
+                self.assertEqual(coord.requests[0], coord.requests[1])
+                self.assertEqual(sleeps, [15])
+                self.assertIn(f"attempt 1 of 6 failed: HTTP {status}; retrying in 15 s", err)
+
+    def test_a_refused_connection_then_a_listening_coord_lands_the_observation(self):
+        first = _ScriptedCoord([200])
+        port = first.port
+        first.close()
+        started = []
+
+        def coord_comes_back(_seconds):
+            started.append(_ScriptedCoord([200], port=port))
+            self.addCleanup(started[-1].close)
+
+        code, sleeps, _, _ = self._main(port, on_sleep=coord_comes_back)
+        self.assertEqual(code, 0)
+        self.assertEqual(sleeps, [15])
+        self.assertEqual(len(started[0].requests), 1)
+
+    def test_a_coord_that_never_recovers_exits_2_after_six_attempts(self):
+        coord, (code, sleeps, terraform_runs, err) = self._scripted([503])
+        self.assertEqual(code, 2)
+        self.assertEqual(len(coord.requests), 6)
+        self.assertEqual(sleeps, [15, 30, 60, 120, 240])
+        # init, plan, show: terraform is never run again for a failed post.
+        self.assertEqual(terraform_runs, 3)
+        for n in range(1, 7):
+            self.assertEqual(err.count(f"attempt {n} of 6 failed: HTTP 503"), 1)
+        self.assertIn("coord ingest rejected the post: 503", err)
+        self.assertNotIn("test-token", err)
+        self.assertNotIn("header-that-must-not-be-logged", err)
+
+    def _timed_out_attempts(self, seconds_each):
+        """Run ``main`` on a fake clock; return (code, requests, sleeps, stderr)."""
+        now = [1000.0]
+
+        def slow_refusal(*_args, **_kwargs):
+            now[0] += seconds_each
+            raise TimeoutError("timed out")
+
+        def advance(seconds):
+            now[0] += seconds
+
+        err = io.StringIO()
+        with mock.patch.object(tpd, "_open_no_redirect", side_effect=slow_refusal) as urlopen, mock.patch.object(
+            tpd, "_sleep", side_effect=advance
+        ) as sleep, mock.patch.object(tpd.time, "monotonic", side_effect=lambda: now[0]), mock.patch.object(
+            tpd.subprocess, "run", side_effect=_FakeTerraform()
+        ), mock.patch.dict(os.environ, {"COORD_INGEST_TOKEN": "test-token"}), contextlib.redirect_stderr(
+            err
+        ), tempfile.TemporaryDirectory() as d:
+            code = tpd.main(["--chdir", d, "--coord-url", "https://coord.invalid"])
+        return code, urlopen.call_count, [c.args[0] for c in sleep.call_args_list], err.getvalue()
+
+    def test_slow_attempts_stop_at_the_budget_not_at_the_attempt_count(self):
+        code, requests, sleeps, err = self._timed_out_attempts(180)
+        self.assertEqual(code, 2)
+        # 180 s, wait 15, 375 s, wait 30, 585 s: past 540 s, so no third wait.
+        self.assertEqual(requests, 3)
+        self.assertEqual(sleeps, [15, 30])
+        self.assertIn("the next wait would pass the 540 s budget", err)
+
+    def test_a_wait_that_would_pass_the_budget_is_not_started(self):
+        code, requests, sleeps, _ = self._timed_out_attempts(60)
+        self.assertEqual(code, 2)
+        # Five attempts and four waits take 525 s: under 540 s, but 240 s more is not.
+        self.assertEqual(requests, 5)
+        self.assertEqual(sleeps, [15, 30, 60, 120])
+
+    def test_a_discarded_refusal_is_closed(self):
+        reply = io.BytesIO(b"busy")
+        accepted = mock.MagicMock()
+        accepted.__enter__.return_value.read.return_value = b"{}"
+        refused = tpd.urllib.error.HTTPError("https://coord.invalid", 503, "busy", {}, reply)
+        with mock.patch.object(tpd, "_open_no_redirect", side_effect=[refused, accepted]), mock.patch.object(
+            tpd, "_sleep"
+        ), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(tpd.post_with_retry("https://coord.invalid", "test-token", [], 1.0), b"{}")
+        self.assertTrue(reply.closed)
+
+    def test_a_permanent_refusal_is_not_retried(self):
+        for status in (400, 401, 403, 404, 413):
+            with self.subTest(status=status):
+                coord, (code, sleeps, _, err) = self._scripted([status, 200])
+                self.assertEqual(code, 2)
+                self.assertEqual(len(coord.requests), 1)
+                self.assertEqual(sleeps, [])
+                self.assertIn(f"coord ingest rejected the post: {status}", err)
 
 
 class ClassifyTerraformFailureTests(unittest.TestCase):

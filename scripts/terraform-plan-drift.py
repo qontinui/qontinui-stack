@@ -60,9 +60,11 @@ Exit codes
 ``1`` other — terraform failed for any reason not below, including a timeout
       or ``show`` output that is not JSON.
 ``2`` post failed — the post to coord failed or was refused, or the token is
-      unset. Never a terraform failure class. (Python and argparse also exit 2
-      when the script cannot start: a moved script path or a bad argument in
-      the scheduled task's action. Read stderr before blaming coord.)
+      unset; a transient failure is first tried up to 6 times, the last
+      starting within 540 s; a permanent refusal returns at once. Never a terraform failure class.
+      (Python and argparse also exit 2 when the script cannot start: a moved
+      script path or a bad argument in the scheduled task's action. Read
+      stderr before blaming coord.)
 ``3`` init_required — ``Module not installed``, a provider missing from or
       inconsistent with the dependency lock file, ``Required plugins are not
       installed`` — or the ``init`` step itself failed with any heading not
@@ -768,6 +770,63 @@ def post_to_coord(base_url: str, token: str, records: list[dict[str, Any]], cove
             return None
 
 
+# The scheduled task makes one observation every 6 h and coord calls it stale
+# after 8 h, so one post lost to a coord deploy or a brief outage leaves a 12 h
+# gap and raises a false stale alert. The budget bounds when the last attempt may
+# start, so even three terraform steps at their full timeout leave the run inside
+# the task's 1 h execution limit.
+POST_RETRY_WAITS_SECONDS = (15, 30, 60, 120, 240)
+POST_RETRY_BUDGET_SECONDS = 540
+
+# A seam, so a test never sleeps for real.
+_sleep = time.sleep
+
+
+def is_transient_post_failure(exc: Exception) -> bool:
+    """Whether sending the same request again could succeed.
+
+    The other statuses, 3xx and 4xx, are treated as an answer about this request
+    or this token. Every connection error counts as transient, including ones
+    that will not heal (a bad certificate, a URL with no host): those exit 2
+    after the last attempt instead of at once.
+    """
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code == 429 or 500 <= exc.code <= 599
+    return isinstance(exc, OSError)
+
+
+def post_with_retry(base_url: str, token: str, records: list[dict[str, Any]], coverage: float) -> bytes | None:
+    """:func:`post_to_coord`, repeated while the failure is transient.
+
+    Terraform is not run again: only the post is repeated. The last failure is
+    re-raised unchanged, so the caller reports it exactly as it would a single
+    attempt. If coord stored a post whose reply was lost, the retry adds a second
+    observation; that is harmless, because coord reads only the latest one.
+    """
+    attempts = len(POST_RETRY_WAITS_SECONDS) + 1
+    started = time.monotonic()
+    for attempt in range(1, attempts + 1):
+        try:
+            return post_to_coord(base_url, token, records, coverage)
+        except OSError as e:
+            if not is_transient_post_failure(e):
+                raise
+            reason = f"HTTP {e.code}" if isinstance(e, urllib.error.HTTPError) else f"{type(e).__name__}: {e}"
+            failed = f"coord ingest attempt {attempt} of {attempts} failed: {reason}"
+            if attempt == attempts:
+                print(f"{failed}; giving up", file=sys.stderr)
+                raise
+            wait = POST_RETRY_WAITS_SECONDS[attempt - 1]
+            if time.monotonic() - started + wait > POST_RETRY_BUDGET_SECONDS:
+                print(f"{failed}; giving up, the next wait would pass the {POST_RETRY_BUDGET_SECONDS} s budget", file=sys.stderr)
+                raise
+            print(f"{failed}; retrying in {wait} s", file=sys.stderr)
+            if isinstance(e, urllib.error.HTTPError):
+                e.close()
+        _sleep(wait)
+    raise AssertionError("unreachable: the last attempt returns or raises")
+
+
 def _failure_exit(code: int) -> int:
     """Print the one-line failure class to stderr and return its exit code."""
     print(f"failure_class={FAILURE_CLASS_NAMES[code]} exit={code}", file=sys.stderr)
@@ -854,7 +913,7 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_POST_FAILED
 
     try:
-        body = post_to_coord(args.coord_url, token, records, args.coverage)
+        body = post_with_retry(args.coord_url, token, records, args.coverage)
     except urllib.error.HTTPError as e:
         try:
             detail = e.read().decode(errors="replace")
