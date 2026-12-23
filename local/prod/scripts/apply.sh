@@ -132,8 +132,10 @@ main() {
     echo "FAIL $OPT was installed from '${inst:-UNKNOWN}', not a clean commit on the remote: refusing"; return 2
   fi
   is_installed() {
-    printf '%s\n' "$1" | grep -qxF "OK   $OPT was installed from $2" &&
-      printf '%s\n' "$1" | grep -qxF "OK   $OPT/local/prod and $OPT/object-store equal $2"
+    # No pipe: grep -q exits at its first match, and under pipefail a printf
+    # still writing then fails the whole check on a good install.
+    grep -qxF "OK   $OPT was installed from $2" <<<"$1" &&
+      grep -qxF "OK   $OPT/local/prod and $OPT/object-store equal $2" <<<"$1"
   }
   check() { bash "$tmp/s/local/prod/install.sh" --check --expect-commit "$1" 2>&1; }
   is_installed "$(check "$inst")" "$inst" ||
