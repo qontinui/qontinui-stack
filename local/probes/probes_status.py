@@ -297,12 +297,13 @@ def read_witness(repo: str) -> dict:
         w = json.loads(value)
         at = parse_ts(w["at"])
         coord, p90 = w["coord"], w.get("p90_delay_s_24h")
+        streak = f" (down readings in a row: {w.get('streak')})" if coord == "down" and w.get("streak") else ""
     except (ValueError, KeyError, TypeError, AttributeError):
         return {"state": "unknown", "why": f"{WITNESS_VARIABLE} is unparseable"}
     age = (now() - at).total_seconds() if at else None
     if age is None or not -120 <= age <= WITNESS_FRESH_SECS:
         return {"state": "unknown", "why": f"its last reading is dated {w['at']}"}
-    return {"state": "ok", "verdict": f"coord {coord} at {w['at']}, p90 delay over 24 h {p90} s"}
+    return {"state": "ok", "verdict": f"coord {coord}{streak} at {w['at']}, p90 delay over 24 h {p90} s"}
 
 
 # ---- commands ------------------------------------------------------------------

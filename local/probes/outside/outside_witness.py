@@ -45,7 +45,10 @@ qontinui/outside-witness/: outside_witness.py, state.json (the count and the
 episode), verdicts-<UTC date>.jsonl (one line a reading, KEEP_DAYS days). With
 publishing on, a summary goes to the Actions variable COORD_OUTSIDE_WITNESS
 every PUBLISH_SECS, where the rack's `install.sh --reading` reads it. It names
-no host.
+no host. notify.json holds the outcome of the last notification tried, by the
+loop or by a drill; `check` fails while that one was not accepted. A drill sends
+from your shell, not from the service or task, so its acceptance does not prove
+the loop's own environment can notify.
 
 EXIT: 0 ok | 1 something is wrong | 2 refused, nothing changed | 4 unknown.
 """
@@ -238,6 +241,11 @@ def record(d: Path, row: dict, now: float) -> None:
             f.unlink(missing_ok=True)
 
 
+def record_notify(d: Path, outcome: str, now: float, drill: bool) -> None:
+    """A file of its own, so a drill can write it beside the running loop."""
+    write_atomic(d / "notify.json", json.dumps({"at": iso(now), "outcome": outcome, "drill": drill}) + "\n")
+
+
 def delays(d: Path, now: float, days: float, interval: float = INTERVAL_SECS) -> dict:
     """For EVERY minute scheduled in the window, the wait until the next verdict.
 
@@ -324,6 +332,8 @@ def tick(d: Path, slot: float, a, held: dict, clock=time.time, prober=probe, not
             faults.append(f"{what}: {type(e).__name__}: {e}"[:200])
 
     attempt("record", lambda: record(d, row, done))
+    if "notify" in row:
+        attempt("notify", lambda: record_notify(d, row["notify"], done, a.drill))
     if a.publish and (done - before.get("published_at", 0) >= PUBLISH_SECS - 1 or before.get("coord") != reading["coord"]):
         held["publish"] = "failed: it raised"
         attempt("publish", lambda: held.update(publish=publisher(d, a.repo, reading, state, done)))
@@ -370,6 +380,11 @@ def cmd_drill(a) -> int:
             if row.get("notify"):
                 took = time.time() - start
                 ok = row["notify"] == "down: accepted"
+                if home().is_dir():     # where `check` reads it; nothing is created
+                    try:
+                        record_notify(home(), row["notify"], time.time(), True)
+                    except OSError as e:
+                        print(f"drill: the outcome could not be kept for `check` ({type(e).__name__}: {e})")
                 print(f"drill: {row['notify']} {took:.0f} s after the name stopped answering")
                 return 0 if ok and took <= 300 else 1
             if row["coord"] != "down":
@@ -491,6 +506,18 @@ def cmd_check(a) -> int:
         bad = True
     else:
         print(f"verdict  fresh  {age:.0f} s old")
+    try:
+        n = json.loads((d / "notify.json").read_text(encoding="utf-8"))
+        outcome, at, by = n["outcome"], n["at"], " by a drill" if n["drill"] else ""
+    except FileNotFoundError:
+        print("notify  never tried (`drill` tries one)")
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        print(f"notify  unknown  {type(e).__name__}: {e}")
+        bad = True
+    else:
+        print(f"notify  {outcome}  ({at}{by})")
+        if not outcome.endswith(": accepted"):
+            bad = True      # the alarm may reach nobody; an accepted one clears this
     s = load_state(d)
     print(f"publish  {s.get('publish', 'not yet attempted, or off')}")
     for x in s.get("faults") or []:

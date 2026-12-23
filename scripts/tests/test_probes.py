@@ -510,6 +510,8 @@ class StatusReaderVerdicts(unittest.TestCase):
         good = {"at": self._iso(-60), "coord": "down", "p90_delay_s_24h": 1.2}
         self.assertEqual(answer(0, json.dumps(good)), "ok")
         self.assertIn("coord down", self.m.read_witness("o/r")["verdict"])
+        self.assertEqual(answer(0, json.dumps({**good, "streak": 7})), "ok")
+        self.assertIn("(down readings in a row: 7)", self.m.read_witness("o/r")["verdict"])
         self.assertEqual(answer(0, json.dumps({**good, "at": self._iso(-3600)})), "unknown")
         self.assertEqual(answer(0, json.dumps({**good, "at": self._iso(3600)})), "unknown")
         self.assertEqual(answer(0, json.dumps({"coord": "up"})), "unknown")
