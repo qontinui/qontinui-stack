@@ -972,6 +972,17 @@ class StackLaneUnits(unittest.TestCase):
         self.says("qontinui-prod-late-unlock.service", "LoadState", "not-found")
         self.assert_pending(self.commit(), "qontinui-prod-late-unlock.service")
 
+    def test_a_late_unlock_unit_stays_pending_until_its_device_link_exists(self) -> None:
+        # The name systemd uses for /dev/mapper/qontinui-prod holds a backslash.
+        unit, device = "qontinui-prod-late-unlock.service", r"dev-mapper-qontinui\x2dprod.device"
+        self.unit(unit, f"[Service]\nType=oneshot\nExecStart=/bin/true\n[Install]\nWantedBy={device}\n")
+        self.assert_pending(self.commit(), unit)
+        wants = self.t / "units" / f"{device}.wants"
+        wants.mkdir()
+        (wants / unit).symlink_to(self.t / "units" / unit)
+        (self.t / "repo" / "README.md").write_text("later\n")
+        self.assert_applied(self.commit())
+
     def test_stale_bytes_stay_pending(self) -> None:
         (self.t / "keep_units").touch()
         # The loaded calendar is the new one, so only the file comparison can object.
