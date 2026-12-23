@@ -337,6 +337,15 @@ The unlock fails at once instead of waiting for a passphrase. As root:
    offline passphrase.
 3. `systemctl start postgresql@16-qontinui.service qontinui-prod.service`. Both
    mount `/data/prod` themselves; their start at boot already failed.
+4. After a lost keyfile, make a new one, or the next boot fails the same way:
+
+   ```bash
+   ( umask 077; head -c 64 /dev/urandom > /etc/qontinui-prod/luks.key )
+   chmod 0400 /etc/qontinui-prod/luks.key
+   cryptsetup luksAddKey /data/prod.luks /etc/qontinui-prod/luks.key   # asks for the offline passphrase
+   cryptsetup open --test-passphrase --key-file /etc/qontinui-prod/luks.key /data/prod.luks
+   cryptsetup luksDump /data/prod.luks      # then luksKillSlot the lost key's slot, never the passphrase's
+   ```
 
 ## Things that look wrong but are deliberate
 
