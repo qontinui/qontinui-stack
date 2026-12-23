@@ -5,7 +5,9 @@
 #
 #   install.sh [--dry-run]            copy local/prod and object-store to
 #                                     /opt/qontinui-prod, install prod.slice, the
-#                                     stack unit and the logical-dump timer, create
+#                                     stack unit, the late-unlock unit (enabled: an
+#                                     unlock after boot starts production) and the
+#                                     logical-dump timer, create
 #                                     the qontinui-prod docker network and the
 #                                     /data/prod directories. Does NOT start the
 #                                     stack (the env files must exist first).
@@ -17,6 +19,8 @@
 #                                     root-only to /root, never printed), crypttab
 #                                     and fstab entries, and mount it at /data/prod.
 #                                     Idempotent; refuses if /data is not mounted.
+#                                     Where the late-unlock unit is enabled, opening
+#                                     a locked volume here starts production too.
 #   install.sh --check                read-only verdict; exit 1 on any FAIL. It
 #                                     prints the commit $OPT was installed from
 #                                     ($OPT/INSTALLED_FROM) and
@@ -54,9 +58,13 @@ OPT=/opt/qontinui-prod
 # start docker after the volume is mounted. A daemon-reload applies them; docker
 # itself is never restarted here (CI runs on it), so its ordering takes effect
 # at the next boot.
-UNITS=(prod.slice qontinui-prod.service qontinui-prod-logical-dump.service qontinui-prod-logical-dump.timer
+UNITS=(prod.slice qontinui-prod.service qontinui-prod-late-unlock.service qontinui-prod-logical-dump.service qontinui-prod-logical-dump.timer
   postgresql@16-qontinui.service.d/40-after-mount.conf postgresql@16-qontinui.service.d/50-prod-slice.conf
   docker.service.d/40-after-prod-volume.conf)
+# Enabled by every install, never started by one: only the volume being unlocked
+# starts it. It starts Postgres and the stack, each only if enabled (an enabled
+# stack also pulls Postgres in).
+LATE_UNLOCK=qontinui-prod-late-unlock.service
 NET=qontinui-prod
 SUBNET=172.30.0.0/24
 GATEWAY=172.30.0.1
@@ -242,7 +250,8 @@ prepare_volume() {
   grep -qxF "$ft" /etc/fstab || { grep -q " $VOL_MNT " /etc/fstab && die "/etc/fstab has a different $VOL_MNT line"; [ "$DRY" = 1 ] && echo "+ (dry-run) append to /etc/fstab: $ft" || echo "$ft" >> /etc/fstab; }
   run systemctl daemon-reload
   run install -d "$VOL_MNT"
-  mountpoint -q "$VOL_MNT" || run mount "$VOL_MNT"
+  # The late-unlock unit may be mounting it too: a lost race is not a failure.
+  mountpoint -q "$VOL_MNT" || run mount "$VOL_MNT" || mountpoint -q "$VOL_MNT"
   say "volume ready at $VOL_MNT"
 }
 
@@ -294,6 +303,7 @@ install_all() {
   # unit. Starting it is the next boot's job; the volume is open already.
   [ "$DRY" = 1 ] || [ "$(systemctl show -p LoadState --value "$UNLOCK_UNIT" 2>/dev/null)" = loaded ] ||
     die "$UNLOCK_UNIT is not loaded after daemon-reload: $VOL_MAP would stay locked at the next boot"
+  run systemctl enable "$LATE_UNLOCK" || die "could not enable $LATE_UNLOCK: an unlock after boot would start nothing"
   say "docker network $NET ($SUBNET)"
   if docker network inspect "$NET" >/dev/null 2>&1; then
     [ "$(docker network inspect -f '{{range .IPAM.Config}}{{.Subnet}}{{end}}' "$NET")" = "$SUBNET" ] || die "network $NET exists with another subnet"
@@ -338,11 +348,13 @@ check() {
   volume_ok() { mountpoint -q "$VOL_MNT" && on_crypt "$VOL_MNT"; }
 
   verdict "$VOL_MNT is a mounted dm-crypt volume" "$VOL_MNT is not a mounted dm-crypt volume" volume_ok
-  # Five rows, because the file alone proves nothing: systemd must have read it.
+  # Six rows, because the file alone proves nothing: systemd must have read it.
   verdict "$CRYPTTAB has the line this script writes" "$CRYPTTAB does not have the line, or has another for $VOL_MAP beside it (systemd reads the first): $CRYPT_LINE (re-run install.sh)" \
     eq "$(grep "^${VOL_MAP}[[:space:]]" "$CRYPTTAB" 2>/dev/null || true)" "$CRYPT_LINE"
   verdict "the crypttab generator is installed" "$CRYPT_GEN is missing: nothing reads $CRYPTTAB at boot (install the package systemd-cryptsetup, or re-run install.sh)" \
     test -x "$CRYPT_GEN"
+  verdict "$LATE_UNLOCK enabled" "$LATE_UNLOCK is not enabled, or systemctl did not answer: an unlock after boot may start nothing (re-run --check, then install.sh)" \
+    systemctl is-enabled --quiet "$LATE_UNLOCK"
   # The keyfile is the only unattended way in.
   case "$(key_state)" in
     opens) ok "keyfile $VOL_KEY opens $VOL_IMG" ;;
@@ -449,7 +461,7 @@ expect_commit() {
 }
 
 uninstall() {
-  for u in qontinui-prod-logical-dump.timer qontinui-prod.service; do run systemctl disable --now "$u" 2>/dev/null || true; done
+  for u in "$LATE_UNLOCK" qontinui-prod-logical-dump.timer qontinui-prod.service; do run systemctl disable --now "$u" 2>/dev/null || true; done
   for u in "${UNITS[@]}"; do run rm -f "/etc/systemd/system/$u"; done
   run systemctl daemon-reload
   run rm -rf "$OPT"

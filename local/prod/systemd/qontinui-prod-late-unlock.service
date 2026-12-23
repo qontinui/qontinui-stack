@@ -1,0 +1,27 @@
+# Production starts when its volume is unlocked, however late.
+#
+# At boot, Postgres and the stack each try once and fail if the volume is still
+# locked; opening it later mounts nothing and starts nothing. The mapped device
+# pulls this unit in, so any unlock (the boot unit, a restart of it, or a hand
+# `cryptsetup open`) starts them, and they mount /data/prod themselves.
+#
+# The rule: unlocking the volume is the act that starts production. Stopping the
+# cluster, unmounting or locking the volume is never undone by a timer or a
+# check. So there is no Requires=, BindsTo= or RequiresMountsFor= here (they
+# would make any start of this unit mount the volume), it is not wanted by the
+# mount, and no RemainAfterExit= (an active unit would not run at a later unlock).
+[Unit]
+Description=Start Qontinui production once its volume is unlocked
+After=dev-mapper-qontinui\x2dprod.device
+ConditionPathExists=/dev/mapper/qontinui-prod
+
+[Service]
+Type=oneshot
+# is-enabled: a disabled stack is not started. Postgres is, even so: it reads
+# enabled while its start.conf says auto, whatever `systemctl disable` did. To
+# unlock and start nothing, `systemctl disable` THIS unit first; the next
+# install.sh (so any deploy) enables it again. ($$ is a literal $ to systemd.)
+ExecStart=/bin/sh -c 'for u in postgresql@16-qontinui.service qontinui-prod.service; do if systemctl is-enabled --quiet "$$u"; then systemctl start --no-block "$$u"; fi; done'
+
+[Install]
+WantedBy=dev-mapper-qontinui\x2dprod.device

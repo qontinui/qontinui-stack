@@ -346,8 +346,11 @@ The unlock fails at once instead of waiting for a passphrase. As root:
    `systemctl restart 'systemd-cryptsetup@qontinui\x2dprod.service'`. If the
    keyfile is lost, `cryptsetup open /data/prod.luks qontinui-prod` asks for the
    offline passphrase.
-3. `systemctl start postgresql@16-qontinui.service qontinui-prod.service`. Both
-   mount `/data/prod` themselves; their start at boot already failed.
+3. Either one starts production: `qontinui-prod-late-unlock.service` starts
+   Postgres and the stack, if they are enabled, when the volume opens. They
+   mount `/data/prod` themselves. Check with `systemctl is-active
+   postgresql@16-qontinui.service qontinui-prod.service`. A volume that is
+   already open starts nothing; then start the two by hand.
 4. After a lost keyfile, make a new one, or the next boot fails the same way:
 
    ```bash

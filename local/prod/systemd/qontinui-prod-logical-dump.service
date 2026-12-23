@@ -3,9 +3,10 @@ Description=Qontinui production: pg_dump of the non-coord schemas, one a night
 # Ordered after the cluster, never requiring it: with Requires= this timer would
 # start a cluster stopped on purpose, a pgBackRest restore writing PGDATA
 # included. Against a down cluster pg_dump fails the run, and the next hour's run
-# tries again. Requisite=, not Requires=, on the volume for the same reason: an
-# hourly timer must not mount a volume somebody unmounted.
-Requisite=data-prod.mount
+# tries again. The volume is asserted, not depended on, for the same reason: an
+# hourly timer must not mount a volume somebody unmounted, and Requires= and
+# Requisite= on the mount were both measured doing that.
+AssertPathIsMountPoint=/data/prod
 After=postgresql@16-qontinui.service data-prod.mount
 
 [Service]
