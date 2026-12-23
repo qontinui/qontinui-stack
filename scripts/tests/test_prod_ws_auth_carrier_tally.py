@@ -8,6 +8,11 @@ from __future__ import annotations
 import importlib.util
 import json
 import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
 import unittest
 
 SCRIPTS = pathlib.Path(__file__).resolve().parents[2] / "local" / "prod" / "scripts"
@@ -35,6 +40,7 @@ class Tally(unittest.TestCase):
                 "2026-12-23T18:59:00.000000001Z bye\n",
             ],
             "abc",
+            "c1",
         )
         self.assertEqual(out["from"], "2026-12-23T18:58:01.000000001Z")
         self.assertEqual(out["to"], "2026-12-23T18:59:00.000000001Z")
@@ -52,12 +58,13 @@ class Tally(unittest.TestCase):
                 "Traceback ws_auth_carrier\n",
             ],
             "abc",
+            "c1",
         )
         self.assertEqual(out["carriers"], [])
         self.assertNotIn("SECRET", json.dumps(out))
 
     def test_no_timestamped_line_is_unknown_not_zero(self) -> None:
-        self.assertIsNone(mod.tally(["Error: No such container\n"], "abc"))
+        self.assertIsNone(mod.tally(["Error: No such container\n"], "abc", "c1"))
 
 
 class DeployCallsIt(unittest.TestCase):
@@ -66,6 +73,65 @@ class DeployCallsIt(unittest.TestCase):
         call = text.index("\n  keep_carrier_tally || ")
         self.assertLess(call, text.index("\nphase=rolling\n"))
         self.assertGreater(call, text.index("phase=migrated\n"))
+
+
+# deploy.sh's own function under deploy.sh's own shell options, with docker and
+# timeout replaced. MODE picks what docker does.
+HARNESS = r"""
+set -euo pipefail
+set -E
+here="$1"; LOGDIR="$2"; mode="$3"; prev=oldtag
+trap 'echo ERR-TRAP; exit 1' ERR
+python3() { "$PY" "$@"; }
+timeout() { [ "$1 $2 $3" = "-k 5 60" ] || exit 9; shift 3; "$@"; }
+docker() {
+  if [ "$1" = inspect ]; then
+    if [ "$mode" = gone ]; then return 1; fi
+    echo 0123456789abcdef0123; return 0
+  fi
+  echo '2026-12-23T18:58:36.818533114Z {"event": "ws_auth_carrier", "route": "/a", "carrier": "query"}'
+  if [ "$mode" = cut ]; then return 124; fi
+}
+"""
+
+
+@unittest.skipIf(sys.platform == "win32" or not shutil.which("bash"), "needs a POSIX bash")
+class KeepCarrierTally(unittest.TestCase):
+    def run_mode(self, mode: str) -> tuple[str, str, str]:
+        text = (SCRIPTS / "deploy.sh").read_text(encoding="utf-8")
+        func = re.search(r"^keep_carrier_tally\(\) \{\n.*?^\}\n", text, re.S | re.M)
+        call = re.search(r"^  keep_carrier_tally \|\| .*\n", text, re.M)
+        assert func and call
+        script = HARNESS + func.group(0) + call.group(0) + "echo switched\n"
+        with tempfile.TemporaryDirectory() as d:
+            done = subprocess.run(
+                ["bash", "-c", script, "deploy", str(SCRIPTS), d, mode],
+                env={"PATH": "/usr/bin:/bin", "PY": sys.executable},
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            kept, why = (pathlib.Path(d) / n for n in ("ws-auth-carrier.jsonl", "deploy-web.out"))
+            return (
+                done.stdout,
+                kept.read_text() if kept.exists() else "",
+                why.read_text() if why.exists() else "",
+            )
+
+    def test_a_full_read_is_kept(self) -> None:
+        out, kept, _ = self.run_mode("ok")
+        self.assertEqual(out, "switched\n")
+        self.assertEqual(json.loads(kept)["container"], "0123456789ab")
+        self.assertEqual(json.loads(kept)["carriers"][0]["n"], 1)
+
+    def test_a_cut_short_or_missing_log_keeps_nothing_and_says_why(self) -> None:
+        for mode, code in (("cut", "exit 124"), ("gone", "exit 1 ")):
+            with self.subTest(mode):
+                out, kept, why = self.run_mode(mode)
+                self.assertEqual(out, "switched\n")
+                self.assertEqual(kept, "")
+                self.assertIn(code, why)
 
 
 if __name__ == "__main__":
