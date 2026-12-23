@@ -1,21 +1,24 @@
 # local/probes — the rack probes
 
 Plan `2026-12-06-in-house-services-beyond-aws-and-github`, Phase 6 (DECISIONS D16,
-D17, D22, D33). Four probes; three run on the rack host that runs VictoriaMetrics,
-one runs outside it.
+D17, D22, D33), and plan `2026-12-23-devops-all-three-outage-witnesses-were-dark-when-the-production-host-vanished`.
+Five probes; three run on the rack host that runs VictoriaMetrics, two run outside it.
 
 | Probe | Where it runs | What it reads | Where its result goes | Registry row |
 |---|---|---|---|---|
 | vmalert 1.155.0 | rack, `substrate-vmalert.service` | coord's 31 alert rules (`qontinui-coord` `deploy/prometheus/*.rules.yml`, 6 files, taken at a recorded commit) + `vmalert/expiry.rules.yml` | VictoriaMetrics' `ALERTS` series. **Delivery is absent** (`-notifier.blackhole`) until the alert ingest door (D20) and the pager gate `f087856b` | S-065 |
-| Gatus 5.38.0 | rack, `substrate-gatus.service` | every name in `public-names.txt` over HTTPS; coord on `/health` | in memory; read on loopback by `probes_status.py` | S-066 |
+| Gatus 5.38.0 | rack, `substrate-gatus.service` | every name in `public-names.txt` over HTTPS; coord on `/health` | `<root>/state/probes/gatus.db` (SQLite, 7 days of results); read on loopback by `probes_status.py` | S-066 |
 | expiry probe | rack, `substrate-probe-expiry.timer` (6 h) | each name's certificate (TLS, unverified read, so an expired one is still read) and its domain's RDAP `expiration` | `<root>/state/probes/expiry.json` + VictoriaMetrics samples for the expiry rules | S-066a |
 | coord-down dead-man | GitHub hosted runner, `.github/workflows/coord-dead-man.yml` (every 15 min) | coord's `/health` from the public internet, and the rack Gatus heartbeat | the run summary and the `dead-man-verdict` artifact. **Delivers nothing** until gate `f087856b` | S-066b |
+| outside witness | one machine of ours that is not nilan or nawa, `outside/outside_witness.py` (every minute) | coord's `/health`, with two control sites that tell a coord outage from this machine's own network | a desktop notification after 3 `down` readings in a row; its own verdict log; the `COORD_OUTSIDE_WITNESS` Actions variable every 5 min | none |
 
 Gatus's off-rack witness (D17) is its outbound heartbeat: `probes_status.py
 heartbeat`, every 5 minutes, writes `RACK_GATUS_HEARTBEAT` (an Actions variable on
 this repository) with the gh credential already on the rack host. The dead-man
-reads that variable from outside the rack; a heartbeat older than 20 minutes reads
-`stale`, and one whose Gatus did not answer reads `unknown` -- never up.
+reads that variable from outside the rack; a heartbeat that was older than 20 minutes
+when the run was CREATED reads `stale`, and one whose Gatus did not answer reads
+`unknown` -- never up. Creation time, because the variable's value is taken then while
+the run may wait an hour in the hosted queue; the verdict's `queued_s` says how long.
 
 ## Install, check, read
 
@@ -33,15 +36,47 @@ bash local/probes/install.sh --uninstall   # removes only files carrying its mar
 `--ccfg` and `--coord-repo` default to the qontinui-claude-config and
 qontinui-coord checkouts beside this repository's primary checkout.
 
+### What outlives a memory stop
+
+The substrate's memory watcher stops `substrate.target` when the host runs short, on
+some days dozens of times. Gatus and its heartbeat timer are exempt: they start with the
+user manager, not with the target, so the prober keeps probing while the rest is
+stopped. vmalert and the expiry timer still stop, because without VictoriaMetrics they
+have nothing to read or write. `--install` works while the target is stopped: it starts
+the exempt units and leaves the others to the target. `--check` then judges the exempt
+units as usual and reads `unknown` (exit 4), not a fault, for the stopped ones.
+
+## The outside witness
+
+```bash
+python3 local/probes/outside/outside_witness.py probe       # one reading, nothing written
+python3 local/probes/outside/outside_witness.py install     # refuses on nilan and nawa
+python3 local/probes/outside/outside_witness.py check
+python3 local/probes/outside/outside_witness.py drill       # the notification path, against
+                                                            # a name that never answers
+python3 local/probes/outside/outside_witness.py reading     # delays over the last 7 days
+python3 local/probes/outside/outside_witness.py uninstall   # keeps the verdict log
+```
+
+On Windows it is a scheduled task of the current user, on Linux a systemd user service;
+neither needs administrator rights. It stores no credential: it publishes with the `gh`
+sign-in already on the machine, or not at all with `--no-publish`. A machine at the rack's
+own site cannot see the whole site go dark; the slower GitHub dead-man is the reader for
+that. The notification is a stopgap that reaches only somebody at that desktop: paging
+waits on gate `f087856b`.
+
 ## Binds (D33)
 
 | Listener | Bind | Auth |
 |---|---|---|
 | vmalert HTTP `127.0.0.1:8880` | loopback | none (loopback only) |
 | Gatus HTTP `127.0.0.1:8085` | loopback | none (loopback only) |
-| expiry probe, heartbeat | no listener | — |
+| expiry probe, heartbeat, outside witness | no listener | — |
 
 ## Memory (D16)
+
+The two units that outlive a memory stop are the cost of seeing an outage at all: Gatus and
+a oneshot, inside the same cap.
 
 `substrate-probes.slice` caps vmalert, Gatus and both oneshots together at
 256 MiB. `--check` prints the slice's current memory: resize on that measured

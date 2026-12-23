@@ -24,8 +24,10 @@ Stdlib only (runs in the ``python script unit tests`` job).
 
 from __future__ import annotations
 
+import contextlib
 import datetime as _dt
 import importlib.util
+import io
 import json
 import os
 import re
@@ -35,6 +37,7 @@ import tempfile
 import tomllib
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
 PROBES = REPO / "local" / "probes"
@@ -116,6 +119,12 @@ class BindsAndDelivery(unittest.TestCase):
         self.assertRegex(text, r"(?m)^web:\n  address: 127\.0\.0\.1\n")
         self.assertNotRegex(text, r"(?m)^alerting:")
 
+    def test_gatus_keeps_a_week_of_results_on_disk(self) -> None:
+        text = (PROBES / "gatus" / "config.yaml").read_text()
+        self.assertRegex(text, r'(?m)^storage:\n  type: sqlite\n  path: "\$\{GATUS_STORAGE_PATH\}"\n')
+        kept = int(re.search(r"(?m)^  maximum-number-of-results: (\d+)$", text).group(1))
+        self.assertGreaterEqual(kept, 7 * 24 * 60)
+
     def test_vmalert_binds_loopback_and_delivers_nothing(self) -> None:
         text = (PROBES / "install.sh").read_text()
         self.assertIn("-notifier.blackhole", text)
@@ -131,12 +140,111 @@ class BindsAndDelivery(unittest.TestCase):
             self.assertIn("Slice=substrate-probes.slice", body, unit)
 
 
+class ProberOutlivesTheTarget(unittest.TestCase):
+    """The base's watcher stops substrate.target many times a day. Gatus and its
+    heartbeat must not be tied to it; what needs VictoriaMetrics must be."""
+
+    def _sh(self, body: str, **env: str) -> subprocess.CompletedProcess:
+        prelude = f"""
+. '{(PROBES / 'install.sh').as_posix()}'
+ROOT="$TD/root"; UNIT_DIR="$TD/units"; COORD_REPO="$TD/coord"; COORD_REF=HEAD; CCFG="$TD"; BASE_ENV="$TD/env"
+mkdir -p "$TD/scripts" "$ROOT"; : >"$TD/scripts/install-substrate-base.sh"
+run_base_check() {{ BASE_OUT=ok; }}
+check_placement() {{ :; }}
+pins_ok() {{ :; }}
+git() {{
+  case "$*" in
+    *ls-tree*) echo deploy/prometheus/a.rules.yml ;;
+    *rev-parse*) echo 0123456789012345678901234567890123456789 ;;
+    *show*) echo 'groups: []' ;;
+  esac
+}}
+sleep() {{ :; }}
+# $TARGET: what systemd says of the target. $VM: VictoriaMetrics' health code.
+sc() {{
+  echo "sc $*" >>"$TD/calls"
+  case "$*" in
+    'is-active substrate.target') echo "$TARGET" ;;
+    'cat substrate-vmetrics.service') [ "$VM_INSTALLED" = 1 ] ;;
+    'show -p PartOf'*) printf 'PartOf=%s\nWantedBy=default.target\n' "$TIE" ;;
+    'show -p ActiveState'*timer) printf 'ActiveState=active\nSubState=waiting\n' ;;
+    'show -p ActiveState'*) printf 'ActiveState=%s\nSubState=running\n' "$GATUS" ;;
+    'show -p Result'*) echo success ;;
+    'show -p ExecMainStart'*) date ;;
+    'show -p MemoryCurrent'*) echo 1048576 ;;
+  esac
+}}
+health_code() {{ case "$1" in *8428*|*8880*) echo "$VM" ;; *) echo 200 ;; esac; }}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            e = {"PATH": os.environ.get("PATH", ""), "TD": Path(td).as_posix(), "TARGET": "inactive", "VM": "000",
+                 "VM_INSTALLED": "1", "TIE": "", "GATUS": "active", **env}
+            script = Path(td) / "t.sh"
+            script.write_text(prelude + body, newline="\n")
+            return subprocess.run(["bash", str(script)], env=e, capture_output=True, text=True, timeout=120, check=False)
+
+    def test_each_unit_is_tied_to_the_right_target(self) -> None:
+        r = self._sh('COORD_SHA=HEAD; render_all; for u in $UNITS; do echo "== $u"; cat "$TMPD/$u"; done')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        units = dict(p.split("\n", 1) for p in r.stdout.split("== ")[1:])
+        for u in ("substrate-gatus.service", "substrate-probe-heartbeat.timer"):
+            self.assertNotIn("substrate.target", units[u], u)
+            self.assertIn("[Install]\nWantedBy=default.target", units[u], u)
+        self.assertNotIn("substrate.target", units["substrate-probe-heartbeat.service"])
+        for u in ("substrate-vmalert.service", "substrate-probe-expiry.timer"):
+            self.assertIn("PartOf=substrate.target", units[u], u)
+            self.assertIn("[Install]\nWantedBy=substrate.target", units[u], u)
+        self.assertIn("PartOf=substrate.target", units["substrate-probe-expiry.service"])
+        self.assertIn("root/state/probes/gatus.db", units["substrate-gatus.service"])
+        self.assertNotIn("OOMScoreAdjust", units["substrate-gatus.service"])
+
+    def test_install_while_the_target_is_stopped_starts_the_prober_only(self) -> None:
+        r = self._sh('do_install 0; echo "rc=$?"; cat "$TD/calls"')
+        self.assertIn("rc=0", r.stdout, r.stdout + r.stderr)
+        self.assertIn("sc restart substrate-gatus.service substrate-probe-heartbeat.timer\n", r.stdout)
+        reenabled = next(x for x in r.stdout.splitlines() if x.startswith("sc reenable"))
+        for u in ("substrate-gatus.service", "substrate-vmalert.service", "substrate-probe-expiry.timer"):
+            self.assertIn(u, reenabled)
+
+    def test_install_with_the_target_active_starts_everything(self) -> None:
+        r = self._sh('do_install 0; echo "rc=$?"; cat "$TD/calls"', TARGET="active", VM="200")
+        self.assertIn("rc=0", r.stdout, r.stdout + r.stderr)
+        started = next(x for x in r.stdout.splitlines() if x.startswith("sc restart"))
+        self.assertIn("substrate-vmalert.service", started)
+        self.assertIn("substrate-gatus.service", started)
+
+    def test_a_silent_victoriametrics_still_refuses_where_it_is_a_fault(self) -> None:
+        for why, env in (("target active", {"TARGET": "active"}), ("not installed here", {"VM_INSTALLED": "0"}),
+                         ("target unread", {"TARGET": ""})):
+            r = self._sh("do_install 0", **env)
+            self.assertEqual(r.returncode, 2, why + r.stdout + r.stderr)
+            self.assertIn("REFUSED: VictoriaMetrics", r.stderr, why)
+
+    def test_check_judges_the_prober_while_the_target_is_stopped(self) -> None:
+        installed = 'do_install 0 >/dev/null 2>&1; do_check; echo "rc=$?"'
+        r = self._sh(installed)
+        self.assertIn("rc=4", r.stdout, r.stdout + r.stderr)      # what stopped with the target is UNKNOWN
+        self.assertIn("state  active  substrate-gatus.service", r.stdout)
+        self.assertIn("run  ok  substrate-probe-heartbeat.service", r.stdout)
+        self.assertNotIn("state  NOT-ACTIVE", r.stdout)
+        r = self._sh('do_install 0 >/dev/null 2>&1; GATUS=inactive; do_check; echo "rc=$?"')
+        self.assertIn("NOT-ACTIVE  substrate-gatus.service", r.stdout)
+        self.assertIn("rc=1", r.stdout, "a stopped prober is a fault whatever the target does")
+        r = self._sh('do_install 0 >/dev/null 2>&1; TIE=substrate.target; do_check; echo "rc=$?"')
+        self.assertIn("STILL-ON-TARGET  substrate-gatus.service", r.stdout)
+        self.assertIn("rc=1", r.stdout)
+        r = self._sh(installed, TARGET="active", VM="200")
+        self.assertIn("rc=0", r.stdout, r.stdout + r.stderr)
+
+
 class DeadMan(unittest.TestCase):
     text = (REPO / ".github" / "workflows" / "coord-dead-man.yml").read_text()
 
     def test_reads_no_secret_and_writes_nothing(self) -> None:
         self.assertNotIn("secrets.", self.text)
         self.assertRegex(self.text, r"(?m)^permissions:\n  contents: read\n")
+        scopes = re.findall(r"(?m)^  (\S+): (read|write|none)$", self.text.split("permissions:", 1)[1])
+        self.assertEqual({v for _, v in scopes}, {"read"})
 
     def test_is_scheduled_and_dispatchable(self) -> None:
         self.assertRegex(self.text, r'(?m)^\s+- cron: "\*/15 \* \* \* \*"$')
@@ -152,12 +260,22 @@ class DeadMan(unittest.TestCase):
             body.append(line[10:] if line.startswith(" " * 10) else line.strip())
         return "\n".join(body) + "\n"
 
-    def _verdict(self, heartbeat: str | None) -> tuple[int, dict]:
-        """Run the probe step as Actions does (bash -eo pipefail), coord unreachable."""
+    def _verdict(self, heartbeat: str | None, created: str | None = "now") -> tuple[int, dict]:
+        """Run the probe step as Actions does (bash -eo pipefail), coord unreachable.
+
+        ``created`` is what a stand-in ``gh`` answers for the run's creation time
+        (None: the read fails).
+        """
+        if created == "now":
+            created = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         with tempfile.TemporaryDirectory() as td:
             script = Path(td) / "step.sh"
             script.write_text(self._run_block())
-            env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "COORD_URL": "http://127.0.0.1:9/",
+            gh = Path(td) / "bin" / "gh"
+            gh.parent.mkdir()
+            gh.write_text(f"#!/bin/sh\necho {created}\n" if created else "#!/bin/sh\nexit 1\n")
+            gh.chmod(0o755)
+            env = {"PATH": f"{gh.parent}{os.pathsep}" + os.environ.get("PATH", "/usr/bin:/bin"), "COORD_URL": "http://127.0.0.1:9/",
                    "HEARTBEAT_STALE_SECS": "1200", "RETRY_SLEEP_SECS": "0",
                    "GITHUB_STEP_SUMMARY": str(Path(td) / "summary.md")}
             if heartbeat is not None:
@@ -184,6 +302,22 @@ class DeadMan(unittest.TestCase):
             self.assertEqual(rc, 0, f"heartbeat {hb!r}: the step failed (a failed scheduled run emails)")
             self.assertEqual(v["coord"], "down", hb)
             self.assertEqual(v["heartbeat"], want, hb)
+
+    def test_a_queued_run_judges_the_heartbeat_at_its_creation(self) -> None:
+        # Run 51215672600: created 01:10Z, ran 02:21Z, and called a heartbeat that
+        # was 8 minutes old at creation "stale" by an hour and a quarter.
+        def at(delta: int) -> str:
+            t = _dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(seconds=delta)
+            return t.strftime("%Y-%m-%dT%H:%M:%SZ")
+        hb = json.dumps({"at": at(-4700), "gatus": "ok", "up": 9, "of": 9})
+        _, v = self._verdict(hb, created=at(-4240))
+        self.assertEqual(v["heartbeat"], "fresh")
+        self.assertAlmostEqual(v["queued_s"], 4240, delta=30)
+        _, v = self._verdict(hb, created=at(-60))
+        self.assertEqual(v["heartbeat"], "stale")
+        _, v = self._verdict(hb, created=None)
+        self.assertEqual(v["heartbeat"], "unknown", "queueing and a dead rack look alike")
+        self.assertIsNone(v["queued_s"])
 
     def test_records_its_verdict_where_the_reader_looks(self) -> None:
         status = (PROBES / "probes_status.py").read_text()
@@ -343,6 +477,65 @@ class StatusReaderVerdicts(unittest.TestCase):
         run = [{"databaseId": 7, "status": "completed", "conclusion": "success", "createdAt": self._iso(-300)}]
         self.m.gh = self._gh(0, json.dumps(run))
         self.assertEqual(self.m.read_deadman("o/r")["state"], "unknown", "an unread verdict is not ok")
+
+    def test_a_late_run_with_a_recent_probe_is_a_fresh_verdict(self) -> None:
+        def gh(probed: int):
+            def f(args, timeout=60):
+                if args[:2] == ["run", "download"]:
+                    Path(args[-1], "verdict.json").write_text(json.dumps(
+                        {"coord": "down", "heartbeat": "stale", "at": self._iso(probed)}))
+                    return subprocess.CompletedProcess(args, 0, "", "")
+                runs = [{"databaseId": 7, "status": "completed", "conclusion": "success", "createdAt": self._iso(-6000)},
+                        {"databaseId": 6, "status": "completed", "conclusion": "cancelled", "createdAt": self._iso(-7000)}]
+                return subprocess.CompletedProcess(args, 0, json.dumps(runs), "")
+            return f
+        self.m.gh = gh(-60)
+        d = self.m.read_deadman("o/r")
+        self.assertEqual(d["state"], "ok")
+        self.assertIn("queued 99 min", d["verdict"])
+        self.assertIn("1 of the last 2 runs were cancelled", d["verdict"])
+        self.m.gh = gh(-5000)
+        self.assertEqual(self.m.read_deadman("o/r")["state"], "unknown", "a verdict older than 75 min")
+
+    def test_outside_witness(self) -> None:
+        def answer(rc: int, value=None):
+            rows = [{"name": "OTHER", "value": "x"}]
+            if value is not None:
+                rows.append({"name": self.m.WITNESS_VARIABLE, "value": value})
+            self.m.gh = lambda args, timeout=60: subprocess.CompletedProcess(args, rc, json.dumps(rows), "boom")
+            return self.m.read_witness("o/r")["state"]
+        good = {"at": self._iso(-60), "coord": "down", "p90_delay_s_24h": 1.2}
+        self.assertEqual(answer(0, json.dumps(good)), "ok")
+        self.assertIn("coord down", self.m.read_witness("o/r")["verdict"])
+        self.assertEqual(answer(0, json.dumps({**good, "at": self._iso(-3600)})), "unknown")
+        self.assertEqual(answer(0, json.dumps({**good, "at": self._iso(3600)})), "unknown")
+        self.assertEqual(answer(0, json.dumps({"coord": "up"})), "unknown")
+        self.assertEqual(answer(0, "not json"), "unknown")
+        self.assertEqual(answer(1), "unknown", "a list that could not be read is not absent")
+        self.assertEqual(answer(0), "absent")
+
+    def test_the_reading_prints_both_off_rack_witnesses(self) -> None:
+        sys.path.insert(0, str(PROBES.parents[1]))
+        self.addCleanup(sys.path.pop, 0)
+        from local.probes.probes_status import main
+        def gh(args, timeout=60):
+            if args[:2] == ["run", "download"]:
+                Path(args[-1], "verdict.json").write_text(json.dumps(
+                    {"coord": "down", "heartbeat": "stale", "at": self._iso(-60)}))
+                return subprocess.CompletedProcess(args, 0, "", "")
+            if args[:1] == ["variable"]:
+                rows = [{"name": "COORD_OUTSIDE_WITNESS", "value": json.dumps({"at": self._iso(-60), "coord": "down"})}]
+            else:
+                rows = [{"databaseId": 7, "status": "completed", "conclusion": "success", "createdAt": self._iso(-6000)}]
+            return subprocess.CompletedProcess(args, 0, json.dumps(rows), "")
+        off = {x: (lambda *a: {"state": "absent", "why": "not here"}) for x in ("read_gatus", "read_expiry", "read_vmalert")}
+        out = io.StringIO()
+        with mock.patch.multiple("local.probes.probes_status", gh=gh, **off), contextlib.redirect_stdout(out):
+            self.assertEqual(main(["reading", "--expiry-state", "none"]), 0)
+        lines = out.getvalue().splitlines()
+        self.assertTrue(any(x.startswith("dead-man: coord down") and "queued 99 min" in x for x in lines), lines)
+        self.assertTrue(any(x.startswith("outside-witness: coord down") for x in lines), lines)
+        self.assertEqual(lines[-1], "probes: vmalert absent, gatus absent, dead-man ok, expiry absent")
 
     def test_no_user_bus_is_unknown_not_absent(self) -> None:
         m = _load("probes_status_bus", PROBES / "probes_status.py")

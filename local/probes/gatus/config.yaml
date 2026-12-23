@@ -2,9 +2,15 @@
 # Phase 6; D16, D17, D22). Installed by local/probes/install.sh.
 #
 # Binds loopback only (D33): the API and UI answer on 127.0.0.1:8085 and nothing
-# else. Results are held in memory (no rack PostgreSQL exists yet), so a restart
-# starts with no history, and a STOPPED Gatus has no answer at all -- every
-# reader (install.sh --reading, the heartbeat) reads that as UNKNOWN, never up.
+# else. A STOPPED Gatus has no answer at all -- every reader (install.sh
+# --reading, the heartbeat) reads that as UNKNOWN, never up.
+#
+# Results are kept in SQLite on local disk, so a restart keeps the start of an
+# outage (plan 2026-12-23-devops-all-three-outage-witnesses-were-dark-when-the-
+# production-host-vanished, D2). install.sh sets GATUS_STORAGE_PATH; Gatus expands
+# it. 10080 results are 7 days at one a minute: the default of 100 is 100 minutes,
+# shorter than the 2 h 42 min outage of 2026-12-23. Events (each change between up
+# and down) go back further than results.
 #
 # Delivery: none. No alerting provider is configured; paging waits on the
 # operator gate f087856b. The off-rack witness of THIS process is its heartbeat
@@ -17,7 +23,10 @@
 # connection) reads [STATUS] 0, which `< 500` alone would count as up;
 # coord.qontinui.io is the exception and must answer /health with 200.
 storage:
-  type: memory
+  type: sqlite
+  path: "${GATUS_STORAGE_PATH}"
+  maximum-number-of-results: 10080
+  maximum-number-of-events: 500
 web:
   address: 127.0.0.1
   port: 8085

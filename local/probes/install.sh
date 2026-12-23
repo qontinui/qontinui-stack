@@ -3,7 +3,8 @@
 # as services of the substrate base: vmalert, Gatus, the expiry probe and Gatus's
 # outbound heartbeat. The fourth probe, the coord-down dead-man, is not installed
 # here: it is .github/workflows/coord-dead-man.yml in this repository, and runs
-# on GitHub's hosted runners, outside the rack.
+# on GitHub's hosted runners, outside the rack. Nor is the outside witness
+# (outside/outside_witness.py), which installs itself on a machine off the rack.
 #
 # Plan: 2026-12-06-in-house-services-beyond-aws-and-github, Phase 6 (D16, D17,
 #       D22, D33; [J2 M6]: the configuration lives in qontinui-stack).
@@ -13,9 +14,11 @@
 #   * the substrate base: qontinui-claude-config's `install-substrate-base.sh
 #     --check` exits 0. The base owns substrate.slice / substrate.target and the
 #     memory watcher; SUBSTRATE_ROOT comes from its substrate.env.
-#   * VictoriaMetrics answers http://127.0.0.1:8428/health with 200 -- the
-#     probes are installed BESIDE it (install-substrate-telemetry.sh), on the
-#     host that runs it, and nowhere else.
+#   * VictoriaMetrics answers http://127.0.0.1:8428/health with 200, or is
+#     installed here (substrate-vmetrics.service) and stopped because
+#     substrate.target is stopped -- the probes are installed BESIDE it
+#     (install-substrate-telemetry.sh), on the host that runs it, and nowhere
+#     else.
 #   * the start rule (qontinui-claude-config scripts/lib/substrate-placement.sh)
 #     reads a free session slot. It is NEVER forced (D16): there is no --force.
 #   * every pin in probes.pins.toml has aged past its cooldown.
@@ -44,11 +47,16 @@
 #   substrate-gatus.service          Gatus 5.38.0 on 127.0.0.1:8085, gatus/config.yaml
 #   substrate-probe-expiry.{service,timer}     expiry/expiry_probe.py every 6 h
 #   substrate-probe-heartbeat.{service,timer}  probes_status.py heartbeat every 5 min
-#   Every unit is PartOf= and WantedBy= substrate.target, so the base's watcher
-#   stops and starts them with the target.
+#   Gatus and its heartbeat are WantedBy=default.target and OUTLIVE a stop of
+#   substrate.target: the base's watcher stops it many times a day, and a prober
+#   that goes dark with it cannot witness an outage (plan 2026-12-23-devops-all-
+#   three-outage-witnesses-were-dark-when-the-production-host-vanished, D1; it
+#   amends D16 for the prober only). vmalert and the expiry probe need
+#   VictoriaMetrics, so they stay PartOf= and WantedBy= substrate.target.
 # Under <root>: etc/probes/{gatus.yaml,public-names.txt,probes.env,rules/*.yml},
 #   libexec/probes/{expiry_probe.py,probes_status.py}, bin/{vmalert-prod,gatus},
-#   bin/.probe-pins, state/probes/. Each written file's FIRST line is the marker
+#   bin/.probe-pins, state/probes/ (expiry.json, and Gatus's results in
+#   gatus.db, which --uninstall leaves). Each written file's FIRST line is the marker
 #   below; --uninstall removes only marked files (binaries: only those .probe-pins names).
 #
 # BINDS (D33): vmalert 127.0.0.1:8880, Gatus 127.0.0.1:8085, both loopback, no
@@ -69,8 +77,13 @@ SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]
 HERE="$(dirname "$SELF")"
 PINS_TOML="$HERE/probes.pins.toml"
 SYSTEMCTL=${SUBSTRATE_PROBES_SYSTEMCTL:-systemctl --user}
-SERVICES="substrate-vmalert.service substrate-gatus.service"
-TIMERS="substrate-probe-expiry.timer substrate-probe-heartbeat.timer"
+# Units that outlive substrate.target, and units that stop with it.
+ALWAYS_SERVICES="substrate-gatus.service"
+ALWAYS_TIMERS="substrate-probe-heartbeat.timer"
+TARGET_SERVICES="substrate-vmalert.service"
+TARGET_TIMERS="substrate-probe-expiry.timer"
+SERVICES="$TARGET_SERVICES $ALWAYS_SERVICES"
+TIMERS="$TARGET_TIMERS $ALWAYS_TIMERS"
 UNITS="substrate-probes.slice $SERVICES substrate-probe-expiry.service substrate-probe-heartbeat.service $TIMERS"
 VM_HEALTH=http://127.0.0.1:8428/health
 
@@ -130,60 +143,70 @@ CPUWeight=20
 TasksMax=512
 EOF
 }
-render_service() { # desc execstart gomemlimit [extra Environment= lines...]
-  local desc=$1 exec=$2 gml=$3; shift 3
+# unit_lines / install_lines <target|always>: how a unit is tied to
+# substrate.target, in one place, so no unit can be half in and half out.
+unit_lines() { case "$1" in target) echo "PartOf=substrate.target" ;; always) ;; *) return 1 ;; esac; }
+install_lines() {
+  echo "[Install]"
+  case "$1" in target) echo "WantedBy=substrate.target" ;; always) echo "WantedBy=default.target" ;; *) return 1 ;; esac
+}
+render_service() { # target|always desc execstart gomemlimit [extra Environment= lines...]
+  local tie=$1 desc=$2 exec=$3 gml=$4; shift 4
   cat <<EOF
 $MARK
 [Unit]
 Description=$desc
-PartOf=substrate.target
-After=network.target substrate-vmetrics.service
+EOF
+  unit_lines "$tie"
+  [ "$tie" = target ] && echo "After=substrate-vmetrics.service"
+  cat <<EOF
+After=network.target
 [Service]
 Slice=substrate-probes.slice
 ExecStart=$exec
 Restart=on-failure
 RestartSec=10
-OOMScoreAdjust=900
 LogRateLimitIntervalSec=30s
 LogRateLimitBurst=500
 Environment=GOMAXPROCS=2
 Environment=GOMEMLIMIT=$gml
 EOF
+  # The heavy, replaceable half dies first when memory runs out; a 20 MB prober
+  # is worth most exactly then, so it takes the default score.
+  [ "$tie" = target ] && echo "OOMScoreAdjust=900"
   local e; for e in "$@"; do echo "Environment=$e"; done
-  cat <<EOF
-[Install]
-WantedBy=substrate.target
-EOF
+  install_lines "$tie"
 }
-render_oneshot() { # desc execstart
+render_oneshot() { # target|always desc execstart
   cat <<EOF
 $MARK
 [Unit]
-Description=$1
-PartOf=substrate.target
+Description=$2
+EOF
+  unit_lines "$1"
+  cat <<EOF
 [Service]
 Type=oneshot
 Slice=substrate-probes.slice
-ExecStart=$2
+ExecStart=$3
 TimeoutStartSec=10min
 EOF
 }
-render_timer() { # desc oncalendar-or-empty onunitactive
+render_timer() { # target|always desc oncalendar-or-empty onunitactive
   cat <<EOF
 $MARK
 [Unit]
-Description=$1
-PartOf=substrate.target
+Description=$2
+EOF
+  unit_lines "$1"
+  cat <<EOF
 [Timer]
 OnActiveSec=1min
 EOF
-  [ -n "$2" ] && printf 'OnCalendar=%s\nPersistent=true\n' "$2"
-  [ -n "$3" ] && printf 'OnUnitActiveSec=%s\n' "$3"
-  cat <<EOF
-AccuracySec=30s
-[Install]
-WantedBy=substrate.target
-EOF
+  [ -n "$3" ] && printf 'OnCalendar=%s\nPersistent=true\n' "$3"
+  [ -n "$4" ] && printf 'OnUnitActiveSec=%s\n' "$4"
+  echo "AccuracySec=30s"
+  install_lines "$1"
 }
 with_mark() { echo "$MARK"; cat "$1"; }
 
@@ -193,18 +216,19 @@ render_all() { # needs ROOT, COORD_REPO, COORD_SHA
   TMPD="$(mktemp -d)"; trap 'rm -rf "$TMPD"' EXIT
   local E="$ROOT/etc/probes" L="$ROOT/libexec/probes" f b
   render_slice >"$TMPD/substrate-probes.slice"
-  render_service "vmalert $(pin vmalert version) (rack probes; delivery absent)" \
+  render_service target "vmalert $(pin vmalert version) (rack probes; delivery absent)" \
     "$ROOT/bin/vmalert-prod -rule=$E/rules/*.yml -datasource.url=http://127.0.0.1:8428 -remoteWrite.url=http://127.0.0.1:8428 -remoteRead.url=http://127.0.0.1:8428 -notifier.blackhole -httpListenAddr=127.0.0.1:8880 -evaluationInterval=1m" \
     96MiB >"$TMPD/substrate-vmalert.service"
-  render_service "Gatus $(pin gatus version) (rack prober; loopback)" "$ROOT/bin/gatus" 96MiB \
-    "GATUS_CONFIG_PATH=$E/gatus.yaml" "GATUS_LOG_LEVEL=WARN" >"$TMPD/substrate-gatus.service"
-  render_oneshot "Qontinui expiry probe (RDAP + TLS for every public name)" \
+  render_service always "Gatus $(pin gatus version) (rack prober; loopback)" "$ROOT/bin/gatus" 96MiB \
+    "GATUS_CONFIG_PATH=$E/gatus.yaml" "GATUS_LOG_LEVEL=WARN" \
+    "GATUS_STORAGE_PATH=$ROOT/state/probes/gatus.db" >"$TMPD/substrate-gatus.service"
+  render_oneshot target "Qontinui expiry probe (RDAP + TLS for every public name)" \
     "/usr/bin/python3 -I $L/expiry_probe.py --names $E/public-names.txt --state $ROOT/state/probes/expiry.json --vm http://127.0.0.1:8428" \
     >"$TMPD/substrate-probe-expiry.service"
-  render_timer "Qontinui expiry probe, every 6 hours" '*-*-* 00/6:07:00' '' >"$TMPD/substrate-probe-expiry.timer"
-  render_oneshot "Rack Gatus outbound heartbeat to the off-rack dead-man (D17)" \
+  render_timer target "Qontinui expiry probe, every 6 hours" '*-*-* 00/6:07:00' '' >"$TMPD/substrate-probe-expiry.timer"
+  render_oneshot always "Rack Gatus outbound heartbeat to the off-rack dead-man (D17)" \
     "/usr/bin/python3 -I $L/probes_status.py heartbeat" >"$TMPD/substrate-probe-heartbeat.service"
-  render_timer "Rack Gatus heartbeat, every 5 minutes" '' 5min >"$TMPD/substrate-probe-heartbeat.timer"
+  render_timer always "Rack Gatus heartbeat, every 5 minutes" '' 5min >"$TMPD/substrate-probe-heartbeat.timer"
   local u; for u in $UNITS; do RENDERED+=("$TMPD/$u|$UNIT_DIR/$u|0644"); done
 
   with_mark "$HERE/gatus/config.yaml" >"$TMPD/gatus.yaml"
@@ -295,7 +319,16 @@ preconditions() {
   [ "$rc" = 0 ] || refuse "the substrate base is not in place (install-substrate-base.sh --check exit $rc: $(printf '%s' "$BASE_OUT" | tail -n 1)). Nothing written."
   [ -n "$ROOT" ] || refuse "$BASE_ENV names no SUBSTRATE_ROOT. Nothing written."
   local c; c="$(health_code "$VM_HEALTH")"
-  [ "$c" = 200 ] || refuse "VictoriaMetrics does not answer $VM_HEALTH (HTTP $c): the probes go only on the host that runs it. Nothing written."
+  if [ "$c" != 200 ]; then
+    # The watcher stops the target for hours of the day; that must not make this
+    # host uninstallable. VictoriaMetrics installed here and stopped WITH the
+    # target is still the host that runs it; a silent one beside an active
+    # target is a fault.
+    local ts; ts="$(target_state)"
+    { [ "$ts" = stopped ] && sc cat substrate-vmetrics.service >/dev/null 2>&1; } \
+      || refuse "VictoriaMetrics does not answer $VM_HEALTH (HTTP $c; substrate.target $ts): the probes go only on the host that runs it. Nothing written."
+    say "note: VictoriaMetrics is stopped with substrate.target; vmalert and the expiry probe start with the target"
+  fi
   local why; why="$(pins_aged)" || refuse "pin cooldown: $why. Nothing written."
   git -C "$COORD_REPO" rev-parse --git-dir >/dev/null 2>&1 || refuse "no qontinui-coord checkout at $COORD_REPO (pass --coord-repo). Nothing written."
 }
@@ -314,6 +347,12 @@ check_foreign() {
   done
 }
 
+# target_state -> active | stopped | unknown. No answer is never read as stopped.
+target_state() {
+  case "$(sc is-active substrate.target 2>/dev/null | head -n 1)" in
+    active) echo active ;; inactive|failed) echo stopped ;; *) echo unknown ;;
+  esac
+}
 svc_state() {
   local o a s
   o="$(sc show -p ActiveState -p SubState "$1" 2>/dev/null)" || o=""
@@ -326,11 +365,11 @@ svc_state() {
   esac
 }
 health_url() { case "$1" in substrate-vmalert.service) echo http://127.0.0.1:8880/health ;; substrate-gatus.service) echo http://127.0.0.1:8085/health ;; esac; }
-wait_ready() {
+wait_ready() { # services...
   local limit=60 start u pending code; start=$(date +%s)
   while :; do
     pending=""
-    for u in $SERVICES; do
+    for u in "$@"; do
       [ "$(svc_state "$u")" = active ] || { pending="$pending $u($(svc_state "$u"))"; continue; }
       code="$(health_code "$(health_url "$u")")"; [ "$code" = 200 ] || pending="$pending $u(health $code)"
     done
@@ -374,18 +413,26 @@ do_install() { # dry
     say "wrote $dst"; changed=1
   done
   [ "$changed" = 0 ] || sc daemon-reload || { say "FAILED: daemon-reload" >&2; return 3; }
+  # reenable, not enable: a unit whose WantedBy= changed must also lose its old
+  # substrate.target.wants link, or the target keeps pulling it in.
   # shellcheck disable=SC2086
-  sc enable $SERVICES $TIMERS >/dev/null 2>&1 || { say "FAILED: enable (partially applied)" >&2; return 3; }
-  local ts; ts="$(sc is-active substrate.target 2>/dev/null | head -n 1)"
-  if [ "$ts" = active ]; then
-    # shellcheck disable=SC2086
-    if [ "$changed" = 1 ]; then sc restart $SERVICES $TIMERS; else sc start $SERVICES $TIMERS; fi \
-      || { say "FAILED: could not start the probes (partially applied)" >&2; return 3; }
-    wait_ready || { say "FAILED: not ready (partially applied; see --check)" >&2; return 3; }
-    say "started and ready: $SERVICES; timers $TIMERS"
-  else
-    say "substrate.target reads '${ts:-no answer}', so the probes are enabled but not started; they start with the target"
+  sc reenable $SERVICES $TIMERS >/dev/null 2>&1 || { say "FAILED: reenable (partially applied)" >&2; return 3; }
+  local ts verb=start svcs="$ALWAYS_SERVICES" timers="$ALWAYS_TIMERS"; ts="$(target_state)"
+  [ "$changed" = 1 ] && verb=restart
+  if [ "$ts" = active ]; then svcs="$SERVICES"; timers="$TIMERS"; fi
+  # shellcheck disable=SC2086
+  sc "$verb" $svcs $timers || { say "FAILED: could not start the probes (partially applied)" >&2; return 3; }
+  # shellcheck disable=SC2086
+  if ! wait_ready $svcs; then
+    # The watcher may have stopped the target while this waited: then only the
+    # units that outlive it are owed.
+    if [ "$ts" = active ] && [ "$(target_state)" = stopped ]; then
+      ts=stopped; svcs="$ALWAYS_SERVICES"; timers="$ALWAYS_TIMERS"
+      wait_ready $svcs || { say "FAILED: not ready (partially applied; see --check)" >&2; return 3; }
+    else say "FAILED: not ready (partially applied; see --check)" >&2; return 3; fi
   fi
+  say "started and ready: $svcs; timers $timers"
+  [ "$ts" = active ] || say "substrate.target reads $ts: enabled but not started, they start with it: $TARGET_SERVICES $TARGET_TIMERS"
   say "installed: rack probes under $ROOT (units in $UNIT_DIR); delivery is ABSENT (vmalert -notifier.blackhole, Gatus no alerting) until gate f087856b"
 }
 
@@ -394,7 +441,11 @@ do_check() {
   run_base_check || rc=$?
   if [ "$rc" = 0 ]; then say "base  ok"; else say "base  NOT-OK  (exit $rc)"; bad=1; fi
   [ -n "$ROOT" ] || { say "root  unknown  $BASE_ENV names no SUBSTRATE_ROOT"; say "UNKNOWN"; return 4; }
-  code="$(health_code "$VM_HEALTH")"; [ "$code" = 200 ] && say "vmetrics  ok  $VM_HEALTH" || { say "vmetrics  NOT-OK  $VM_HEALTH -> $code"; bad=1; }
+  local ts; ts="$(target_state)"
+  code="$(health_code "$VM_HEALTH")"
+  if [ "$code" = 200 ]; then say "vmetrics  ok  $VM_HEALTH"
+  elif [ "$ts" = stopped ]; then say "vmetrics  stopped  with substrate.target"; unknown=1
+  else say "vmetrics  NOT-OK  $VM_HEALTH -> $code"; bad=1; fi
   COORD_SHA="$( [ -r "$ROOT/etc/probes/probes.env" ] && sed -n 's/^COORD_RULES_REF=//p' "$ROOT/etc/probes/probes.env" | head -n 1)"
   if [ -z "$COORD_SHA" ]; then say "rules  missing  no COORD_RULES_REF in $ROOT/etc/probes/probes.env (not installed?)"; bad=1
   elif ! git -C "$COORD_REPO" cat-file -e "$COORD_SHA^{commit}" 2>/dev/null; then say "rules  unknown  qontinui-coord@$COORD_SHA is not in $COORD_REPO (fetch it)"; unknown=1
@@ -412,44 +463,55 @@ do_check() {
     fi
   fi
   if pins_ok; then say "pins  ok"; else say "pins  DRIFT-or-missing"; bad=1; fi
-  local ts; ts="$(sc is-active substrate.target 2>/dev/null | head -n 1)"
   case "$ts" in
-    active) say "target  active"
-      for u in $SERVICES; do
-        st="$(svc_state "$u")"
-        case "$st" in
-          active) code="$(health_code "$(health_url "$u")")"
-                  [ "$code" = 200 ] && say "state  active  $u (health $(health_url "$u") -> 200)" || { say "state  NOT-READY  $u (health -> $code)"; bad=1; } ;;
-          unknown) say "state  unknown  $u"; unknown=1 ;;
-          *) say "state  NOT-ACTIVE  $u ($st)"; bad=1 ;;
-        esac
-      done
-      for u in $TIMERS; do
-        st="$(svc_state "$u")"
-        case "$st" in active) say "timer  active  $u" ;; unknown) say "timer  unknown  $u"; unknown=1 ;; *) say "timer  NOT-ACTIVE  $u ($st)"; bad=1 ;; esac
-      done
-      # A timer that fires a oneshot which fails is still `active`: read the
-      # oneshot's last run too, and how old it is. Never run, or last run older
-      # than its interval allows, is UNKNOWN -- never ok. The expiry probe exits
-      # 1 when some name could not be read: that is an UNKNOWN reading, not a
-      # failure of the probe; any other non-zero exit is a failure.
-      local spec res code started age maxage
-      for spec in substrate-probe-expiry.service:25200 substrate-probe-heartbeat.service:900; do
-        u="${spec%%:*}"; maxage="${spec#*:}"
-        res="$(sc show -p Result --value "$u" 2>/dev/null)"; code="$(sc show -p ExecMainStatus --value "$u" 2>/dev/null)"
-        started="$(sc show -p ExecMainStartTimestamp --value "$u" 2>/dev/null)"
-        if [ -z "$started" ] || [ "$started" = n/a ]; then say "run  unknown  $u has not run yet"; unknown=1; continue; fi
-        age=$(( $(date +%s) - $(date -d "$started" +%s 2>/dev/null || echo 0) ))
-        if [ "$age" -gt "$maxage" ]; then say "run  unknown  $u last started ${age}s ago (more than ${maxage}s)"; unknown=1
-        elif [ "$res" = success ]; then say "run  ok  $u (last start $started)"
-        elif [ -z "$res" ]; then say "run  unknown  $u (no Result)"; unknown=1
-        elif [ "$u" = substrate-probe-expiry.service ] && [ "$code" = 1 ]; then
-          say "run  unknown  $u: some name's expiry could not be read (see $ROOT/state/probes/expiry.json)"; unknown=1
-        else say "run  FAILED  $u (result $res, exit ${code:-?}, last start $started; journalctl --user -u $u)"; bad=1; fi
-      done ;;
-    inactive|failed) say "target  stopped  -- the probes are down with it (a stopped Gatus reads UNKNOWN)"; bad=1 ;;
-    *) say "target  unknown  (systemctl gave '${ts:-no answer}')"; unknown=1 ;;
+    active) say "target  active" ;;
+    stopped) say "target  stopped  -- with it: $TARGET_SERVICES $TARGET_TIMERS (their readings are UNKNOWN); the prober is judged below"; unknown=1 ;;
+    *) say "target  unknown  (systemctl gave no readable answer)"; unknown=1 ;;
   esac
+  local svcs="$ALWAYS_SERVICES" timers="$ALWAYS_TIMERS" specs="substrate-probe-heartbeat.service:900"
+  if [ "$ts" = active ]; then svcs="$SERVICES"; timers="$TIMERS"; specs="substrate-probe-expiry.service:25200 $specs"; fi
+  for u in $svcs; do
+    st="$(svc_state "$u")"
+    case "$st" in
+      active) code="$(health_code "$(health_url "$u")")"
+              if [ "$code" = 200 ]; then say "state  active  $u (health $(health_url "$u") -> 200)"; else say "state  NOT-READY  $u (health -> $code)"; bad=1; fi ;;
+      unknown) say "state  unknown  $u"; unknown=1 ;;
+      *) say "state  NOT-ACTIVE  $u ($st)"; bad=1 ;;
+    esac
+  done
+  for u in $timers; do
+    st="$(svc_state "$u")"
+    case "$st" in active) say "timer  active  $u" ;; unknown) say "timer  unknown  $u"; unknown=1 ;; *) say "timer  NOT-ACTIVE  $u ($st)"; bad=1 ;; esac
+  done
+  # A link the target still holds would start the prober with it, and a unit file
+  # still PartOf= it would stop with it: read what systemd serves, not the file.
+  for u in $ALWAYS_SERVICES $ALWAYS_TIMERS; do
+    st="$(sc show -p PartOf -p WantedBy "$u" 2>/dev/null)" || st=""
+    case "$st" in
+      '') say "tie  unknown  $u"; unknown=1 ;;
+      *substrate.target*) say "tie  STILL-ON-TARGET  $u stops or starts with substrate.target (re-run --install)"; bad=1 ;;
+      *) say "tie  ok  $u outlives substrate.target" ;;
+    esac
+  done
+  # A timer that fires a oneshot which fails is still `active`: read the
+  # oneshot's last run too, and how old it is. Never run, or last run older
+  # than its interval allows, is UNKNOWN -- never ok. The expiry probe exits
+  # 1 when some name could not be read: that is an UNKNOWN reading, not a
+  # failure of the probe; any other non-zero exit is a failure.
+  local spec res started age maxage
+  for spec in $specs; do
+    u="${spec%%:*}"; maxage="${spec#*:}"
+    res="$(sc show -p Result --value "$u" 2>/dev/null)"; code="$(sc show -p ExecMainStatus --value "$u" 2>/dev/null)"
+    started="$(sc show -p ExecMainStartTimestamp --value "$u" 2>/dev/null)"
+    if [ -z "$started" ] || [ "$started" = n/a ]; then say "run  unknown  $u has not run yet"; unknown=1; continue; fi
+    age=$(( $(date +%s) - $(date -d "$started" +%s 2>/dev/null || echo 0) ))
+    if [ "$age" -gt "$maxage" ]; then say "run  unknown  $u last started ${age}s ago (more than ${maxage}s)"; unknown=1
+    elif [ "$res" = success ]; then say "run  ok  $u (last start $started)"
+    elif [ -z "$res" ]; then say "run  unknown  $u (no Result)"; unknown=1
+    elif [ "$u" = substrate-probe-expiry.service ] && [ "$code" = 1 ]; then
+      say "run  unknown  $u: some name's expiry could not be read (see $ROOT/state/probes/expiry.json)"; unknown=1
+    else say "run  FAILED  $u (result $res, exit ${code:-?}, last start $started; journalctl --user -u $u)"; bad=1; fi
+  done
   local mem; mem="$(sc show -p MemoryCurrent --value substrate-probes.slice 2>/dev/null)"
   case "$mem" in ''|'[not set]'|infinity) say "memory  unknown  substrate-probes.slice MemoryCurrent unreadable" ;;
     *) say "memory  substrate-probes.slice $((mem / 1048576)) MiB of 256 MiB (D16: resize on this measured value)" ;; esac

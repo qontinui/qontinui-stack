@@ -10,7 +10,8 @@ Installed and run by local/probes/install.sh.
       kill-rule-reread/PROCEDURE.md), body lines first, the `probes:` line last:
           gatus: <n> of <m> names up            (each down name below it)
           expiry: <k> names within 30 days       (each, with its date, below it)
-          dead-man: <its last recorded verdict>
+          dead-man: <its last recorded verdict, and how long it queued>
+          outside-witness: <coord's state as the off-rack witness last saw it>
           probes: vmalert <s>, gatus <s>, dead-man <s>, expiry <s>
       <s> is ok | absent | unknown. `ok` means the probe ran within its interval
       and its last result was read now; `absent` means it is not installed;
@@ -50,6 +51,8 @@ DEADMAN_WORKFLOW = "coord-dead-man.yml"
 GATUS_FRESH_SECS = 5 * 60          # every endpoint is probed every 60 s
 EXPIRY_FRESH_SECS = 7 * 3600       # the expiry timer runs every 6 h
 DEADMAN_FRESH_SECS = 75 * 60       # scheduled every 15 min; GitHub may delay or drop runs
+WITNESS_VARIABLE = "COORD_OUTSIDE_WITNESS"  # written by outside/outside_witness.py
+WITNESS_FRESH_SECS = 15 * 60       # published every 5 min
 EXPECTED_MIN_RULES = 31 + 4        # coord's 31 orphan rules + the 4 expiry rules
 
 
@@ -247,8 +250,10 @@ def read_deadman(repo: str) -> dict:
     if not done:
         return {"state": "unknown", "why": f"no successful {DEADMAN_WORKFLOW} run among the last {len(runs)}"}
     last = done[0]
-    age = (now() - (parse_ts(last.get("createdAt", "")) or now() - dt.timedelta(days=999))).total_seconds()
-    verdict = None
+    created = parse_ts(last.get("createdAt", ""))
+    # The verdict is as old as its probe, not as its schedule: a run can wait
+    # in the hosted queue for an hour and then read coord fresh.
+    read_at, verdict = created, None
     with tempfile.TemporaryDirectory() as td:
         d = gh(["run", "download", str(last["databaseId"]), "-R", repo, "-n", "dead-man-verdict", "-D", td])
         p = os.path.join(td, "verdict.json")
@@ -256,16 +261,48 @@ def read_deadman(repo: str) -> dict:
             try:
                 with open(p, encoding="utf-8") as fh:
                     v = json.load(fh)
+                read_at = parse_ts(v.get("at", ""))
+                lost = sum(1 for x in runs if x.get("conclusion") == "cancelled")
+                waited = (f"{int((read_at - created).total_seconds() // 60)} min"
+                          if read_at and created else "an unknown time")
                 verdict = (f"coord {v.get('coord')}, rack gatus heartbeat {v.get('heartbeat')}"
-                           f" (run {last['databaseId']}, {v.get('at')})")
-            except (OSError, ValueError):
+                           f" (run {last['databaseId']}, {v.get('at')}; it queued {waited},"
+                           f" and {lost} of the last {len(runs)} runs were cancelled)")
+            except (OSError, ValueError, AttributeError):
                 pass
+    if read_at is None:
+        return {"state": "unknown", "why": f"run {last['databaseId']} carries no readable time"}
+    age = (now() - read_at).total_seconds()
     if age > DEADMAN_FRESH_SECS:
-        return {"state": "unknown", "why": f"last successful run is {int(age // 60)} min old"}
+        return {"state": "unknown", "why": f"last verdict is {int(age // 60)} min old"}
     if verdict is None:
         return {"state": "unknown",
                 "why": f"run {last['databaseId']} ran, but its dead-man-verdict artifact could not be read"}
     return {"state": "ok", "verdict": verdict}
+
+
+def read_witness(repo: str) -> dict:
+    """The off-rack witness's published summary. Late or unreadable is UNKNOWN."""
+    try:
+        r = gh(["variable", "list", "-R", repo, "--json", "name,value"])
+        rows = json.loads(r.stdout) if r.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError, ValueError) as e:
+        return {"state": "unknown", "why": f"gh variable list failed ({type(e).__name__})"}
+    if rows is None:
+        return {"state": "unknown", "why": f"gh variable list exit {r.returncode}: {r.stderr.strip()[:200]}"}
+    value = next((x.get("value") for x in rows if x.get("name") == WITNESS_VARIABLE), None)
+    if value is None:
+        return {"state": "absent", "why": f"{repo} has no {WITNESS_VARIABLE} variable: no witness is installed"}
+    try:
+        w = json.loads(value)
+        at = parse_ts(w["at"])
+        coord, p90 = w["coord"], w.get("p90_delay_s_24h")
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return {"state": "unknown", "why": f"{WITNESS_VARIABLE} is unparseable"}
+    age = (now() - at).total_seconds() if at else None
+    if age is None or not -120 <= age <= WITNESS_FRESH_SECS:
+        return {"state": "unknown", "why": f"its last reading is dated {w['at']}"}
+    return {"state": "ok", "verdict": f"coord {coord} at {w['at']}, p90 delay over 24 h {p90} s"}
 
 
 # ---- commands ------------------------------------------------------------------
@@ -294,6 +331,8 @@ def cmd_reading(a) -> int:
         print(f"dead-man: {d['verdict']}")
     else:
         print(f"dead-man: {d['state']} ({d['why']})")
+    w = read_witness(a.repo)
+    print(f"outside-witness: {w['verdict'] if w['state'] == 'ok' else w['state'] + ' (' + w['why'] + ')'}")
     if v["state"] == "ok":
         print(f"vmalert: {v['rules']} rules evaluating, {v['firing']} firing, {len(v['errors'])} with an evaluation error; delivery absent (-notifier.blackhole)")
     else:

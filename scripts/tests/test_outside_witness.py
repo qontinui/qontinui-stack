@@ -1,0 +1,266 @@
+"""The off-rack witness (local/probes/outside) cannot be quietly wrong.
+
+Plan 2026-12-23-devops-all-three-outage-witnesses-were-dark-when-the-production-
+host-vanished. What each test pins:
+
+* A reading this machine's own network could have caused is `unknown`, and an
+  `unknown` never raises the alarm.
+* Three `down` readings in a row raise one notification; a refused one is tried
+  again; the recovery is announced once.
+* A stopped witness lengthens its own p90 delay instead of vanishing from it.
+* The drill runs the production path, takes under five minutes and never publishes.
+* It refuses to be installed on the machines it watches.
+
+Stdlib only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import importlib.util
+import io
+import json
+import re
+import tempfile
+import unittest
+from pathlib import Path, PurePosixPath
+
+SCRIPT = Path(__file__).resolve().parents[2] / "local" / "probes" / "outside" / "outside_witness.py"
+
+
+def _load():
+    spec = importlib.util.spec_from_file_location("outside_witness", SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+    return mod
+
+
+W = _load()
+T0 = 1_800_000_000
+
+
+def _args(**kw) -> argparse.Namespace:
+    return argparse.Namespace(**{"url": W.COORD_URL, "interval": 60, "notify": "auto", "drill": False,
+                                 "publish": False, "repo": "o/r", **kw})
+
+
+class Verdict(unittest.TestCase):
+    def _probe(self, answers: dict) -> str:
+        return W.probe("coord", ("c1", "c2"), lambda u: (answers.get(u, 0), "refused"))["coord"]
+
+    def test_only_a_200_is_up(self) -> None:
+        self.assertEqual(self._probe({"coord": 200}), "up")
+        for code in (0, 204, 301, 403, 502, 530):
+            self.assertEqual(self._probe({"coord": code, "c1": 200}), "down", code)
+
+    def test_down_needs_another_site_to_answer(self) -> None:
+        self.assertEqual(self._probe({"c2": 301}), "down", "one control is enough, whatever it answers")
+        self.assertEqual(self._probe({}), "unknown")
+        self.assertEqual(self._probe({"coord": 530}), "unknown")
+
+    def test_a_name_that_never_resolves_is_no_answer(self) -> None:
+        code, why = W.http_status(W.DRILL_URL, 5)
+        self.assertEqual(code, 0)
+        self.assertTrue(why)
+
+
+class Loop(unittest.TestCase):
+    """tick() is the whole production path; only the clock, the network and the
+    desktop are stand-ins."""
+
+    def setUp(self) -> None:
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.d = Path(td.name)
+        self.sent: list[str] = []
+        self.answer = "accepted"
+        self.now = float(T0)
+
+    def _notify(self, title: str, body: str) -> str:
+        self.sent.append(title)
+        return self.answer
+
+    def _go(self, *verdicts: str, gap: float = 60, **kw) -> list[dict]:
+        rows = []
+        for v in verdicts:
+            rows.append(W.tick(self.d, self.now, _args(**kw), clock=lambda: self.now + 1,
+                               prober=lambda url, v=v: {"coord": v, "http": 0}, notifier=self._notify,
+                               publisher=lambda *a: "sent"))
+            self.now += gap
+        return rows
+
+    def test_three_in_a_row_raise_one_notification_and_one_recovery(self) -> None:
+        self._go("down", "down")
+        self.assertEqual(self.sent, [])
+        self._go("down", "down", "down")
+        self.assertEqual(self.sent, ["coord is DOWN"])
+        self._go("up", "up")
+        self.assertEqual(self.sent, ["coord is DOWN", "coord is back"])
+
+    def test_an_up_clears_the_count_and_an_unknown_never_alarms(self) -> None:
+        self._go("down", "down", "up", "down", "down")
+        self._go(*["unknown"] * 20)
+        self.assertEqual(self.sent, [])
+        self._go("down")
+        self.assertEqual(len(self.sent), 1, "an unknown does not clear the count either")
+
+    def test_readings_across_a_sleep_are_not_in_a_row(self) -> None:
+        self._go("down", "down")
+        self.now += 3600
+        self._go("down")
+        self.assertEqual(self.sent, [])
+
+    def test_a_refused_notification_is_recorded_and_tried_again(self) -> None:
+        self.answer = "refused: exit 3 notifications are DisabledForUser"
+        rows = self._go("down", "down", "down", "down")
+        self.assertEqual(len(self.sent), 2)
+        self.assertIn("DisabledForUser", rows[-1]["notify"])
+        self.answer = "accepted"
+        self._go("down", "down")
+        self.assertEqual(len(self.sent), 3)
+
+    def test_it_repeats_every_half_hour_while_down(self) -> None:
+        self._go(*["down"] * 65)
+        self.assertEqual(len(self.sent), 3)   # minutes 2, 32 and 62
+
+    def test_notify_off_counts_but_sends_nothing(self) -> None:
+        rows = self._go(*["down"] * 5, notify="off")
+        self.assertEqual(self.sent, [])
+        self.assertEqual(rows[-1]["streak"], 5)
+
+    def test_publishes_every_five_minutes_and_at_once_on_a_change(self) -> None:
+        calls = []
+
+        def pub(d, repo, reading, state, now):
+            calls.append((int(now - T0) // 60, reading["coord"]))
+            return "sent"
+        for i, v in enumerate(["up"] * 7 + ["down"] * 2):
+            t = T0 + 60 * i
+            W.tick(self.d, t, _args(publish=True, notify="off"), clock=lambda t=t: t + 1,
+                   prober=lambda url, v=v: {"coord": v}, publisher=pub)
+        self.assertEqual(calls, [(0, "up"), (5, "up"), (7, "down")])
+
+    def test_what_it_publishes_names_no_host(self) -> None:
+        got = []
+        real = W.run_cmd
+        W.run_cmd = lambda args, *a, **k: (got.append(args), (0, ""))[1]
+        try:
+            self.assertEqual(W.publish(self.d, "o/r", {"coord": "up", "http": 200}, {}, T0), "sent")
+        finally:
+            W.run_cmd = real
+        body = json.loads(got[0][-1])
+        self.assertEqual(set(body), {"schema", "at", "coord", "http", "streak", "p90_delay_s_24h"})
+
+
+class Delay(unittest.TestCase):
+    def _record(self, d: Path, slots) -> None:
+        for s in slots:
+            W.record(d, {"slot": T0 + 60 * s, "done": T0 + 60 * s + 2, "coord": "up"}, T0 + 60 * s)
+
+    def test_a_steady_witness_is_seconds_late(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            self._record(Path(td), range(100))
+            q = W.delays(Path(td), T0 + 6000, 7)
+            self.assertEqual((q["slots"], q["own"], q["p90"]), (100, 100, 2))
+
+    def test_minutes_without_a_verdict_count_against_it(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            self._record(Path(td), [*range(40), *range(60, 100)])    # dark for 20 of 100
+            q = W.delays(Path(td), T0 + 6000, 7)
+            self.assertEqual((q["slots"], q["own"]), (100, 80))
+            self.assertGreater(q["p90"], 300)
+
+    def test_a_witness_that_stopped_keeps_getting_worse(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            self._record(Path(td), range(10))
+            self.assertGreater(W.delays(Path(td), T0 + 86400, 7)["p90"], 3600)
+
+    def test_no_record_is_unknown(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            self.assertEqual(W.delays(Path(td), T0, 7), {"slots": 0})
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(W.main(["reading", "--state", td]), 4)
+
+    def test_old_days_are_deleted(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            self._record(d, [0])
+            W.record(d, {"slot": 0, "done": 0, "coord": "up"}, T0 + 40 * 86400)
+            self.assertEqual(len(list(d.glob("verdicts-*"))), 1)
+
+
+class Drill(unittest.TestCase):
+    def _drill(self, answer: str, coord: str = "down") -> tuple[int, list]:
+        """The real drill on a clock that only sleep() moves."""
+        m = _load()
+        t = [float(T0)]
+        sent: list = []
+        m.time = type("T", (), {"time": staticmethod(lambda: t[0]),
+                                "sleep": staticmethod(lambda s: t.__setitem__(0, t[0] + s))})
+        real = m.tick
+        m.tick = lambda d, slot, a: real(d, slot, a, clock=m.time.time,
+                                         prober=lambda u: (self.assertEqual(u, m.DRILL_URL), {"coord": coord})[1],
+                                         notifier=lambda ti, b: (sent.append(ti), answer)[1],
+                                         publisher=lambda *a: self.fail("a drill was published"))
+        with contextlib.redirect_stdout(io.StringIO()):
+            return m.main(["drill"]), sent
+
+    def test_the_drill_notifies_and_says_it_is_one(self) -> None:
+        rc, sent = self._drill("accepted")
+        self.assertEqual(rc, 0)
+        self.assertEqual(sent, ["DRILL, not an outage: coord is DOWN"])
+
+    def test_a_refused_or_unexercised_drill_does_not_pass(self) -> None:
+        self.assertEqual(self._drill("refused: exit 3")[0], 1)
+        self.assertEqual(self._drill("unavailable: no desktop session")[0], 1)
+        self.assertEqual(self._drill("accepted", coord="unknown"), (4, []))
+
+    def test_the_alarm_is_due_within_five_minutes(self) -> None:
+        worst = W.ALERT_AFTER * W.INTERVAL_SECS + (1 + len(W.CONTROL_URLS)) * W.HTTP_TIMEOUT_SECS + 30
+        self.assertLess(worst, 300)
+
+
+class Install(unittest.TestCase):
+    def test_never_on_the_rack(self) -> None:
+        for h in ("nilan", "NAWA", "nawa.tail.example"):
+            self.assertTrue(W.on_rack(h), h)
+        self.assertFalse(W.on_rack("spaceship"))
+
+    def test_the_unit_and_the_task_run_the_installed_copy(self) -> None:
+        unit = W.render_unit(PurePosixPath("/h/outside_witness.py"), ["run", "--notify", "auto"])
+        self.assertIn('ExecStart="/usr/bin/python3" "-I" "/h/outside_witness.py" "run" "--notify" "auto"\n', unit)
+        self.assertIn("Restart=always", unit)
+        self.assertIn("WantedBy=default.target", unit)
+        self.assertNotIn("substrate", unit)
+        task = W.render_task(Path("C:/py/pythonw.exe"), Path("C:/it's/w.py"), ["run"])
+        self.assertIn("-Execute 'C:", task)
+        self.assertIn("it''s", task)
+        for need in ("IgnoreNew", "ExecutionTimeLimit ([TimeSpan]::Zero)", "-RepetitionInterval"):
+            self.assertIn(need, task)
+
+    def test_the_repo_name_cannot_carry_a_command(self) -> None:
+        for bad in ("o/r' ; calc", 'o/r" x', "o", "o/r/x"):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                W.repo_slug(bad)
+
+    def test_nothing_a_server_said_reaches_the_script_text(self) -> None:
+        seen = {}
+
+        def run(args, timeout, env=None):
+            seen["args"], seen["env"] = args, env
+            return 0, ""
+        real = W.WINDOWS
+        W.WINDOWS = True
+        try:
+            self.assertEqual(W.notify("t", "$(calc)", run=run), "accepted")
+        finally:
+            W.WINDOWS = real
+        self.assertNotIn("calc", " ".join(seen["args"]))
+        self.assertEqual(seen["env"]["WITNESS_BODY"], "$(calc)")
+        self.assertRegex(W.TOAST_PS, re.escape("SecurityElement]::Escape($env:WITNESS_BODY)"))
+
+
+if __name__ == "__main__":
+    unittest.main()
