@@ -83,7 +83,7 @@ set -E
 here="$1"; LOGDIR="$2"; mode="$3"; prev=oldtag
 trap 'echo ERR-TRAP; exit 1' ERR
 python3() { "$PY" "$@"; }
-timeout() { [ "$1 $2 $3" = "-k 5 60" ] || exit 9; shift 3; "$@"; }
+timeout() { case "$1 $2 $3 $5" in "-k 5 10 inspect"|"-k 5 60 logs") ;; *) exit 9 ;; esac; shift 3; "$@"; }
 docker() {
   if [ "$1" = inspect ]; then
     if [ "$mode" = gone ]; then return 1; fi
