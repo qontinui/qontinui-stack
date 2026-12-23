@@ -307,7 +307,7 @@ PY
 
 # unit_live <unit file of the commit>: 0 only when systemd has loaded exactly
 # that file with no drop-in over it, every WantedBy= of the file (and, for a
-# service, of the timer of the same name) has its link
+# service, of the timer of the same name, which is active) has its link
 # (install.sh only enables under --enable), and a timer also runs its calendar.
 # Otherwise 1, with the reason on stdout; an unreadable answer is a reason.
 # LoadState is asked because NeedDaemonReload also reads "no" for a file systemd
@@ -322,6 +322,10 @@ unit_live() {
   done
   for f in "$1" "${1%.service}.timer"; do   # a timer's service runs only if the timer is enabled
     [ -f "$f" ] || continue
+    if [ "$f" != "$1" ]; then   # and runs only while that timer is active
+      v="$(systemctl show -p ActiveState --value "${f##*/}" 2>/dev/null)" || v=UNKNOWN
+      [ "$v" = active ] || { echo "${f##*/} ActiveState reads '$v'"; return 1; }
+    fi
     read -ra wants <<<"$(sed -n 's/^WantedBy=//p' "$f" | tr '\n' ' ')"
     for t in "${wants[@]+"${wants[@]}"}"; do
       [ -L "$UNITDIR/$t.wants/${f##*/}" ] || { echo "not enabled: no $t.wants/${f##*/} link"; return 1; }

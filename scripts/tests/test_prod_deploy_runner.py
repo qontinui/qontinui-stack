@@ -972,7 +972,12 @@ class StackLaneUnits(unittest.TestCase):
 
     def test_inactive_timer_stays_pending(self) -> None:
         self.says(self.TIMER, "ActiveState", "inactive")
-        self.assert_pending(self.change_both(), self.TIMER)
+        self.assert_pending(self.change_both(), self.SVC, self.TIMER)
+
+    def test_a_service_of_an_inactive_timer_stays_pending(self) -> None:
+        self.says(self.TIMER, "ActiveState", "inactive")
+        self.unit(self.SVC, "[Service]\nExecStart=/new\n")
+        self.assert_pending(self.commit(), self.SVC)
 
     def test_a_disabled_timer_stays_pending(self) -> None:
         self.link.unlink()
@@ -1005,10 +1010,10 @@ class StackLaneUnits(unittest.TestCase):
             with self.subTest(prop):
                 (self.t / "ctl" / "fail").write_text(prop + "\n")
                 self.assert_pending(sha, self.SVC, self.TIMER)
-        for prop in ("ActiveState", "TimersCalendar"):
+        for prop, units in (("ActiveState", (self.SVC, self.TIMER)), ("TimersCalendar", (self.TIMER,))):
             with self.subTest(prop):
                 (self.t / "ctl" / "fail").write_text(prop + "\n")
-                self.assert_pending(sha, self.TIMER)
+                self.assert_pending(sha, *units)
 
     def test_an_empty_answer_stays_pending(self) -> None:
         sha = self.change_both()
@@ -1024,7 +1029,7 @@ class StackLaneUnits(unittest.TestCase):
 
     def test_a_carried_unit_is_dropped_once_live(self) -> None:
         self.says(self.TIMER, "ActiveState", "inactive")
-        self.assert_pending(self.change_both(), self.TIMER)
+        self.assert_pending(self.change_both(), self.SVC, self.TIMER)
         (self.t / "ctl" / f"{self.TIMER}.ActiveState").unlink()
         (self.t / "repo" / "README.md").write_text("later\n")
         self.assert_applied(self.commit())
