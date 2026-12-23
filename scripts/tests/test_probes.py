@@ -515,6 +515,11 @@ class StatusReaderVerdicts(unittest.TestCase):
         self.assertIn("coord down", self.m.read_witness("o/r")["verdict"])
         self.assertEqual(answer(0, json.dumps({**good, "streak": 7})), "ok")
         self.assertIn("(down readings in a row: 7)", self.m.read_witness("o/r")["verdict"])
+        for code, said in ((502, "coord down (HTTP 502) at"), (0, "coord down (no HTTP answer) at")):
+            answer(0, json.dumps({**good, "http": code}))
+            self.assertIn(said, self.m.read_witness("o/r")["verdict"])
+        answer(0, json.dumps({**good, "coord": "up", "http": 200}))
+        self.assertIn("coord up at", self.m.read_witness("o/r")["verdict"])
         self.assertEqual(answer(0, json.dumps({**good, "at": self._iso(-3600)})), "unknown")
         self.assertEqual(answer(0, json.dumps({**good, "at": self._iso(3600)})), "unknown")
         self.assertEqual(answer(0, json.dumps({"coord": "up"})), "unknown")
