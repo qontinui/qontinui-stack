@@ -24,8 +24,12 @@ history. This file covers what each remaining piece is and how to run it.
 | edge (Caddy) | compose; the ALB's routing, including the `/metrics` token gate; loopback port 8080 | none |
 | cloudflared | compose profile `tunnel`; the only way in from the internet (outbound tunnel) | none |
 
-`/data/prod` is a LUKS2 volume (a file container on the 7 TB `/data` disk,
-unlocked at boot by a root-only keyfile). Nothing starts unless it is mounted.
+`/data/prod` is a LUKS2 volume (a file container on the 7 TB `/data` disk),
+unlocked at boot by a root-only keyfile through `/etc/crypttab`. That needs the
+package `systemd-cryptsetup`, which `install.sh` installs: on Debian 13
+`cryptsetup` alone leaves the file unread. `install.sh --check` asks systemd
+whether the unlock unit is loaded. Nothing starts unless the volume is mounted
+(what to do when it is not: "If the volume did not unlock at boot", below).
 Every container and the Postgres unit run under `prod.slice` (CPU and IO weight
 1000 against the default 100 of CI and agent slices, plus 64 GiB of memory
 protected from reclaim).
@@ -321,6 +325,18 @@ before the deploy, with no other coord deploy in between (one that lands first
 recreates the container and the overlay copy is gone), and afterwards check each
 copied bare with `git -C <bare> fsck`: coord is live during the copy, so a push
 that lands mid-copy can leave a bare half-written.
+
+## If the volume did not unlock at boot
+
+The unlock fails at once instead of waiting for a passphrase. As root:
+
+1. `systemctl status 'systemd-cryptsetup@qontinui\x2dprod.service'` says why.
+2. Put back what is missing (usually `/etc/qontinui-prod/luks.key`), then
+   `systemctl restart 'systemd-cryptsetup@qontinui\x2dprod.service'`. If the
+   keyfile is lost, `cryptsetup open /data/prod.luks qontinui-prod` asks for the
+   offline passphrase.
+3. `systemctl start postgresql@16-qontinui.service qontinui-prod.service`. Both
+   mount `/data/prod` themselves; their start at boot already failed.
 
 ## Things that look wrong but are deliberate
 

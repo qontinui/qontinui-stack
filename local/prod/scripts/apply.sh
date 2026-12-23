@@ -51,10 +51,11 @@
 #      migrator) and edge are recreated here; anything else -- another service,
 #      a removed one, a host file install.sh lays down that nothing here
 #      restarts (systemd/, deploy-runner/, backup/) -- is NAMED (exit 8). The
-#      two logical-dump units are the exception: install.sh's copy and
-#      daemon-reload are all they need, so after step 6 each is dropped from
-#      that list when unit_live proves the host runs the commit's file (and
-#      has it enabled: nothing on this path enables a unit).
+#      two logical-dump units and the late-unlock unit are the exception:
+#      install.sh's copy and daemon-reload (and, for the late-unlock unit, its
+#      enable) are all they need, so after step 6 each is dropped from that
+#      list when unit_live proves the host runs the commit's file (and has it
+#      enabled: nothing on this path enables a logical-dump unit).
 #   5. install.sh from the clone, then both --expect-commit rows must be OK.
 #   6. Each changed service in turn, under the deploy lock: coord and web via
 #      deploy.sh on their CURRENT tag (web also runs `alembic upgrade head`, as
@@ -80,7 +81,7 @@
 #   7 install.sh or its check failed before any service was recreated; the
 #     previous commit is re-installed (NOT live)
 #   8 installed and every recreatable changed service verified, but the PENDING
-#     line names what this script cannot restart, or a logical-dump unit it
+#     line names what this script cannot restart, or one of those units it
 #     could not prove live (an INFO line says why): carrying those live is a
 #     change to this script (or a host step), never a hand-off. <sha> is NOT
 #     recorded as applied, so every later run names them again until they are
@@ -279,12 +280,13 @@ PY
   done
   is_installed "$(check "$SHA")" "$SHA" || { echo "FAIL $OPT moved off $SHA during this run"; return 1; }
   # install.sh has copied the units and run daemon-reload. For the logical-dump
-  # pair that is the whole deploy, so a proved one is not pending. No other unit
-  # is exempt: the rest need a restart that nothing here does.
+  # pair and the late-unlock oneshot (which only a volume being opened starts)
+  # that is the whole deploy, so a proved one is not pending. No other unit is
+  # exempt: the rest need a restart that nothing here does.
   local still=() why
   for c in "${pending[@]+"${pending[@]}"}"; do
     case "$c" in
-      host:local/prod/systemd/qontinui-prod-logical-dump.service|host:local/prod/systemd/qontinui-prod-logical-dump.timer)
+      host:local/prod/systemd/qontinui-prod-logical-dump.service|host:local/prod/systemd/qontinui-prod-logical-dump.timer|host:local/prod/systemd/qontinui-prod-late-unlock.service)
         if why="$(unit_live "$tmp/s/${c#host:}")"; then echo "INFO ${c#host:} is live: installed and loaded"; continue; fi
         echo "INFO ${c#host:} is not proved live: $why" ;;
     esac

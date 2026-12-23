@@ -960,6 +960,18 @@ class StackLaneUnits(unittest.TestCase):
     def test_both_units_live_completes_the_deploy(self) -> None:
         self.assert_applied(self.change_both())
 
+    def test_the_late_unlock_unit_completes_the_deploy_that_brings_it(self) -> None:
+        # Plan 2026-12-23-nilan-cannot-unlock-its-production-volume-at-boot-because-
+        # systemd-cryptsetup-is-not-installed: sudo runs the installed apply.sh, so
+        # it must know the unit before the commit that brings it.
+        self.unit("qontinui-prod-late-unlock.service", "[Service]\nType=oneshot\nExecStart=/bin/true\n")
+        self.assert_applied(self.commit())
+
+    def test_a_late_unlock_unit_that_is_not_loaded_stays_pending(self) -> None:
+        self.unit("qontinui-prod-late-unlock.service", "[Service]\nType=oneshot\nExecStart=/bin/true\n")
+        self.says("qontinui-prod-late-unlock.service", "LoadState", "not-found")
+        self.assert_pending(self.commit(), "qontinui-prod-late-unlock.service")
+
     def test_stale_bytes_stay_pending(self) -> None:
         (self.t / "keep_units").touch()
         # The loaded calendar is the new one, so only the file comparison can object.

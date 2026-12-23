@@ -1,0 +1,271 @@
+"""local/prod/install.sh: the production volume is unlocked at boot.
+
+Plan 2026-12-23-nilan-cannot-unlock-its-production-volume-at-boot-because-
+systemd-cryptsetup-is-not-installed, Phase 1. Debian 13 ships the generator that
+reads /etc/crypttab in the package systemd-cryptsetup. Nilan had the crypttab
+line and not the package, `--check` only grepped the file, and production stayed
+down after a power-off until somebody opened the volume by hand.
+
+The real install.sh runs here over a throwaway tree, with its fixed host paths
+rewritten and stub apt-get, dpkg-query, systemctl, docker and mount tools.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+BASH = shutil.which("bash")
+UNIT = r"systemd-cryptsetup@qontinui\x2dprod.service"
+TARGET = r"blockdev@dev-mapper-qontinui\x2dprod.target"
+# How systemd 257 prints a unit name that holds a backslash.
+QUOTED = '"' + TARGET.replace("\\", "\\\\") + '"'
+NEW = "qontinui-prod /data/prod.luks /etc/qontinui-prod/luks.key luks,nofail,headless=true"
+OLD = "qontinui-prod /data/prod.luks /etc/qontinui-prod/luks.key luks,nofail,x-systemd.requires=data.mount"
+OTHER = "swap /dev/sda2 /dev/urandom swap"
+VERSION = "257.13-1~deb13u1"
+APT = "-o DPkg::Lock::Timeout=300 "
+INSTALL = f"{APT}install -y -qq --no-install-recommends --no-remove systemd-cryptsetup={VERSION}"
+
+STUBS = {
+    "id": "echo 0",
+    "chown": "exit 0",
+    "mountpoint": "exit 0",
+    "findmnt": "echo /dev/mapper/qontinui-prod",
+    "lsblk": "echo crypt",
+    "docker": "echo 172.30.0.0/24",
+    "dpkg-query": f"[ ! -e $T/no_version ] && echo '{VERSION}'",
+    # $T/apt_fail holds how many install calls still have to fail.
+    "apt-get": r"""echo "$DEBIAN_FRONTEND $*" >> $T/apt.log
+case "$*" in *" install "*) ;; *) exit 0 ;; esac
+n=$(cat $T/apt_fail 2>/dev/null || echo 0)
+if [ "$n" -gt 0 ]; then echo $((n - 1)) > $T/apt_fail; exit 100; fi
+mkdir -p $T/gen; printf '#!/bin/sh\n' > $T/gen/generator; chmod +x $T/gen/generator""",
+    # Answers from $T/ctl; $T/ctl/down makes every call fail. The unit is
+    # loaded only once the generator exists and a daemon-reload has run.
+    "systemctl": r"""[ ! -e $T/ctl/down ] || { echo "Failed to connect to bus" >&2; exit 1; }
+load() { cat $T/ctl/load 2>/dev/null || { if [ -x $T/gen/generator ] && [ -e $T/ctl/reloaded ]; then echo loaded; else echo not-found; fi; }; }
+case "$*" in
+  daemon-reload) touch $T/ctl/reloaded ;;
+  "show -p LoadState --value "*) load ;;
+  "show -p LoadState -p ActiveState "*) echo "LoadState=$(load)"; echo "ActiveState=$(cat $T/ctl/active 2>/dev/null || echo inactive)" ;;
+  "show -p Before --value "*) cat $T/ctl/before ;;
+  "show -p After --value data-prod.mount") cat $T/ctl/after ;;
+  is-enabled*) exit 1 ;;
+  *) echo ;;
+esac""",
+}
+
+
+@unittest.skipIf(os.name == "nt" or BASH is None or shutil.which("flock") is None, "install.sh runs on Linux")
+class BootUnlock(unittest.TestCase):
+    def setUp(self) -> None:
+        self.t = t = Path(tempfile.mkdtemp(prefix="prod-boot-unlock-"))
+        self.addCleanup(shutil.rmtree, t, ignore_errors=True)
+        for d in ("bin", "ctl", "gen", "opt", "prod", "units", "clone/local"):
+            (t / d).mkdir(parents=True)
+        shutil.copytree(REPO / "local/prod", t / "clone/local/prod", symlinks=True)
+        shutil.copytree(REPO / "object-store", t / "clone/object-store", symlinks=True)
+        self.script = t / "clone/local/prod/install.sh"
+        src = self.script.read_text(encoding="utf-8")
+        for old, new, n in (
+            ("\nOPT=/opt/qontinui-prod\n", f"\nOPT={t}/opt\n", 1),
+            ("\nVOL_MNT=/data/prod\n", f"\nVOL_MNT={t}/prod\n", 1),
+            ("\nCRYPTTAB=/etc/crypttab\n", f"\nCRYPTTAB={t}/crypttab\n", 1),
+            ("\nCRYPT_GEN=/usr/lib/systemd/system-generators/systemd-cryptsetup-generator\n",
+             f"\nCRYPT_GEN={t}/gen/generator\n", 1),
+            ("9>/run/qontinui-prod-deploy.lock", f"9>{t}/deploy.lock", 1),
+            ('"/etc/systemd/system/$u"', f'"{t}/units/$u"', 3),
+        ):
+            self.assertEqual(src.count(old), n, old)
+            src = src.replace(old, new)
+        self.script.write_text(src, encoding="utf-8")
+        for name, body in STUBS.items():
+            self.executable(t / "bin" / name, f"T={t}\n{body}\n")
+        self.executable(t / "clone/local/prod/deploy-runner/install-deploy-runner.sh", "exit 4\n")
+        (t / "opt/marker").write_text("the installed tree\n")
+        self.crypttab(OLD)
+        self.ctl("before", f"system.slice {QUOTED} umount.target")
+        self.ctl("after", f"-.mount {QUOTED} data.mount")
+
+    @staticmethod
+    def executable(path: Path, body: str) -> None:
+        path.write_text("#!/usr/bin/env bash\n" + body, encoding="utf-8")
+        path.chmod(0o755)
+
+    def ctl(self, name: str, text: str) -> None:
+        (self.t / "ctl" / name).write_text(text + "\n")
+
+    def crypttab(self, *lines: str) -> None:
+        (self.t / "crypttab").write_text("\n".join(["# comment", OTHER, *lines]) + "\n")
+
+    def crypttab_lines(self) -> list[str]:
+        return (self.t / "crypttab").read_text().splitlines()
+
+    def generator(self) -> None:
+        self.executable(self.t / "gen/generator", "")
+
+    def run_it(self, *args: str) -> subprocess.CompletedProcess:
+        env = dict(os.environ, PATH=f"{self.t}/bin:{os.environ['PATH']}", QONTINUI_PROD_OPT=str(self.t / "opt"))
+        return subprocess.run([BASH, str(self.script), *args], capture_output=True, text=True, timeout=120,
+                              env=env, check=False)
+
+    def apt_calls(self) -> list[str]:
+        log = self.t / "apt.log"
+        return log.read_text().splitlines() if log.exists() else []
+
+    def assert_installed(self, r: subprocess.CompletedProcess) -> None:
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue((self.t / "opt/INSTALLED_FROM").exists())
+
+    def assert_refused_before_the_swap(self, r: subprocess.CompletedProcess, why: str) -> None:
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn(why, r.stderr)
+        self.assertEqual([p.name for p in (self.t / "opt").iterdir()], ["marker"])
+        self.assertFalse((self.t / "opt.new").exists())
+
+    # ---- D1: the package ----------------------------------------------------
+    def test_a_present_generator_calls_no_apt(self) -> None:
+        self.generator()
+        self.assert_installed(self.run_it())
+        self.assertEqual(self.apt_calls(), [])
+
+    def test_an_absent_generator_is_installed_once_at_systemds_version(self) -> None:
+        self.assert_installed(self.run_it())
+        self.assertEqual(self.apt_calls(), ["noninteractive " + INSTALL])
+
+    def test_a_failed_install_updates_and_retries_once(self) -> None:
+        (self.t / "apt_fail").write_text("1\n")
+        self.assert_installed(self.run_it())
+        self.assertEqual(self.apt_calls(), [f"noninteractive {c}" for c in (INSTALL, APT + "update -qq", INSTALL)])
+
+    def test_a_second_failure_refuses_and_leaves_opt(self) -> None:
+        (self.t / "apt_fail").write_text("9\n")
+        self.assert_refused_before_the_swap(self.run_it(), "could not install systemd-cryptsetup")
+        self.assertEqual(len(self.apt_calls()), 3)
+        self.assertIn(OLD, self.crypttab_lines())
+
+    def test_an_unreadable_systemd_version_installs_nothing(self) -> None:
+        (self.t / "no_version").touch()
+        self.assert_refused_before_the_swap(self.run_it(), "cannot read the installed systemd version")
+        self.assertEqual(self.apt_calls(), [])
+
+    def test_a_unit_not_loaded_after_the_reload_fails(self) -> None:
+        self.generator()
+        self.ctl("load", "not-found")
+        r = self.run_it()
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("is not loaded after daemon-reload", r.stderr)
+
+    def test_dry_run_prints_the_command_and_changes_nothing(self) -> None:
+        r = self.run_it("--dry-run")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("apt-get " + INSTALL, r.stdout)
+        self.assertIn(f"write to {self.t}/crypttab: {NEW}", r.stdout)
+        self.assertEqual(self.apt_calls(), [])
+        self.assertEqual(self.crypttab_lines(), ["# comment", OTHER, OLD])
+
+    # ---- D4: crypttab -------------------------------------------------------
+    def test_the_old_line_is_replaced_and_nothing_else(self) -> None:
+        self.generator()
+        (self.t / "crypttab").chmod(0o640)
+        self.assert_installed(self.run_it())
+        self.assertEqual(self.crypttab_lines(), ["# comment", OTHER, NEW])
+        self.assertEqual((self.t / "crypttab").stat().st_mode & 0o777, 0o640)
+        self.assertEqual([p.name for p in self.t.glob("crypttab*")], ["crypttab"])
+
+    def test_a_missing_final_newline_does_not_join_lines(self) -> None:
+        self.generator()
+        (self.t / "crypttab").write_text(OLD + "\n" + OTHER)
+        self.assert_installed(self.run_it())
+        self.assertEqual(self.crypttab_lines(), [OTHER, NEW])
+
+    def test_the_new_line_is_left_alone(self) -> None:
+        self.generator()
+        self.crypttab(NEW)
+        before = (self.t / "crypttab").stat()
+        self.assert_installed(self.run_it())
+        after = (self.t / "crypttab").stat()
+        self.assertEqual((before.st_ino, before.st_mtime_ns), (after.st_ino, after.st_mtime_ns))
+
+    def test_any_other_line_for_the_volume_is_refused(self) -> None:
+        self.generator()
+        for lines in ((NEW + ",discard",), (OLD, NEW), (NEW.replace(" ", "\t"),)):
+            with self.subTest(lines=lines):
+                self.crypttab(*lines)
+                self.assert_refused_before_the_swap(self.run_it(), "has a different qontinui-prod line")
+                self.assertEqual(self.crypttab_lines(), ["# comment", OTHER, *lines])
+
+    # ---- D2: --check --------------------------------------------------------
+    ROWS = ("has the line this script writes", "the crypttab generator is installed",
+            f"{UNIT} is loaded", "the unlock finishes before data-prod.mount mounts")
+
+    def healthy(self) -> None:
+        self.generator()
+        self.crypttab(NEW)
+        self.ctl("reloaded", "")
+
+    def check_fails_only(self, row: int, says: str) -> None:
+        out = self.run_it("--check").stdout
+        fails = [ln for ln in out.splitlines() if ln.startswith("FAIL") and says in ln]
+        self.assertEqual(len(fails), 1, out)
+        for i, ok in enumerate(self.ROWS):
+            hit = [ln for ln in out.splitlines() if ln.startswith("OK   ") and ln.endswith(ok)]
+            self.assertEqual(len(hit), 0 if i == row else 1, f"{ok}\n{out}")
+
+    def test_check_passes_on_a_unit_that_has_not_run_yet(self) -> None:
+        self.healthy()
+        for names in (QUOTED, TARGET):   # quoted with the backslash doubled, or bare
+            with self.subTest(names=names):
+                self.ctl("before", names)
+                self.ctl("after", names)
+                out = self.run_it("--check").stdout.splitlines()
+                for ok in self.ROWS:
+                    self.assertEqual(len([ln for ln in out if ln.startswith("OK   ") and ln.endswith(ok)]), 1, ok)
+
+    def test_check_fails_on_the_old_line(self) -> None:
+        self.healthy()
+        self.crypttab(OLD)
+        self.check_fails_only(0, "does not have the line")
+
+    def test_check_fails_without_the_generator(self) -> None:
+        self.healthy()
+        self.ctl("load", "loaded")
+        (self.t / "gen/generator").unlink()
+        self.check_fails_only(1, "install the package systemd-cryptsetup")
+
+    def test_check_fails_on_a_unit_not_found(self) -> None:
+        self.healthy()
+        self.ctl("load", "not-found")
+        self.check_fails_only(2, "is not loaded")
+
+    def test_check_fails_on_a_failed_unit(self) -> None:
+        self.healthy()
+        self.ctl("active", "failed")
+        self.check_fails_only(2, f"{UNIT} failed")
+
+    def test_check_fails_when_either_side_of_the_ordering_is_missing(self) -> None:
+        for side in ("before", "after"):
+            with self.subTest(side=side):
+                self.healthy()
+                self.ctl("before", QUOTED)
+                self.ctl("after", QUOTED)
+                self.ctl(side, "umount.target")
+                self.check_fails_only(3, "nothing orders")
+
+    def test_check_says_unknown_when_systemctl_does_not_answer(self) -> None:
+        self.healthy()
+        self.ctl("down", "")
+        r = self.run_it("--check")
+        self.assertEqual(r.returncode, 1)
+        for row in (f"FAIL {UNIT}: UNKNOWN", "FAIL unlock ordering: UNKNOWN"):
+            self.assertIn(row, r.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
