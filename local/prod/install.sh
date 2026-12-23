@@ -58,6 +58,18 @@ VOL_IMG=/data/prod.luks
 VOL_KEY=/etc/qontinui-prod/luks.key
 VOL_MAP=qontinui-prod
 VOL_MNT=/data/prod
+CRYPTTAB=/etc/crypttab
+# headless=true: with the key file missing the unlock fails at once. Without it
+# the unit asks for a passphrase for ever, and a hand `cryptsetup open` mounts
+# nothing because the mount waits on that unit.
+CRYPT_LINE="$VOL_MAP $VOL_IMG $VOL_KEY luks,nofail,headless=true"
+CRYPT_LINE_OLD="$VOL_MAP $VOL_IMG $VOL_KEY luks,nofail,x-systemd.requires=data.mount"
+# What turns $CRYPTTAB into the unlock unit at boot. Debian 13 ships it in the
+# package systemd-cryptsetup, not in cryptsetup; without it nothing reads the
+# file (Nilan stayed down after the 2026-12-23 power-off).
+CRYPT_GEN=/usr/lib/systemd/system-generators/systemd-cryptsetup-generator
+UNLOCK_UNIT='systemd-cryptsetup@qontinui\x2dprod.service'
+UNLOCK_TARGET='blockdev@dev-mapper-qontinui\x2dprod.target'
 PASS_FILE=/root/qontinui-prod-luks-offline-passphrase.txt
 
 MODE=install DRY=0 ENABLE=0 VOL_GB=1500 EXPECT=""
@@ -142,9 +154,49 @@ on_crypt() { local src; src="$(findmnt -no SOURCE -T "$1" 2>/dev/null | head -1)
 
 if [ "$DRY" = 0 ] && [ "$(id -u)" != 0 ] && [ "$MODE" != check ]; then die "$MODE needs root (or --dry-run)"; fi
 
+# ensure_crypttab_generator: install the generator's package when it is absent.
+# Pinned to the running systemd's version, which the package depends on exactly,
+# so this can never upgrade systemd. It leaves an open volume alone.
+ensure_crypttab_generator() {
+  [ ! -x "$CRYPT_GEN" ] || return 0
+  local v apt=(env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300)
+  v="$(dpkg-query -W -f='${Version}' systemd 2>/dev/null)" || v=""
+  [ -n "$v" ] || [ "$DRY" = 1 ] || die "cannot read the installed systemd version, so systemd-cryptsetup cannot be pinned to it"
+  local get=("${apt[@]}" install -y -qq --no-install-recommends --no-remove "systemd-cryptsetup=${v:-UNKNOWN}")
+  say "package systemd-cryptsetup (it unlocks $VOL_MAP at boot)"
+  if ! run "${get[@]}"; then
+    run "${apt[@]}" update -qq || echo "install.sh: WARN apt-get update failed; retrying the install anyway" >&2
+    run "${get[@]}" || die "could not install systemd-cryptsetup=$v: nothing would unlock $VOL_MAP at boot"
+  fi
+  [ "$DRY" = 1 ] || [ -x "$CRYPT_GEN" ] || die "systemd-cryptsetup is installed but $CRYPT_GEN is not executable"
+}
+
+# write_crypttab: put $CRYPT_LINE in $CRYPTTAB, replacing only the exact line
+# this script used to write. Any other line for the volume is somebody's.
+write_crypttab() {
+  local have tmp
+  have="$(grep "^${VOL_MAP}[[:space:]]" "$CRYPTTAB" 2>/dev/null || true)"
+  case "$have" in
+    "$CRYPT_LINE") return 0 ;;
+    "$CRYPT_LINE_OLD"|"") ;;
+    *) die "$CRYPTTAB has a different $VOL_MAP line; expected: $CRYPT_LINE" ;;
+  esac
+  if [ "$DRY" = 1 ]; then echo "+ (dry-run) write to $CRYPTTAB: $CRYPT_LINE"; return 0; fi
+  tmp="$(mktemp "$CRYPTTAB.XXXXXX")" || die "cannot write beside $CRYPTTAB"
+  if [ -e "$CRYPTTAB" ]; then
+    # `$a\` ends the last line if the file does not.
+    { cp -p "$CRYPTTAB" "$tmp" && sed -i -e "/^${VOL_MAP}[[:space:]]/d" -e '$a\' "$tmp"; } || { rm -f "$tmp"; die "cannot copy $CRYPTTAB"; }
+  else
+    chmod 0644 "$tmp"
+  fi
+  { echo "$CRYPT_LINE" >> "$tmp" && mv -f "$tmp" "$CRYPTTAB"; } || { rm -f "$tmp"; die "cannot replace $CRYPTTAB"; }
+  say "$CRYPTTAB: $CRYPT_LINE"
+}
+
 prepare_volume() {
   mountpoint -q /data || die "/data is not mounted"
   command -v cryptsetup >/dev/null || run env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq cryptsetup
+  ensure_crypttab_generator
   run install -d -m 0700 "$(dirname "$VOL_KEY")"
   if [ ! -f "$VOL_KEY" ]; then
     say "boot keyfile $VOL_KEY"
@@ -163,13 +215,12 @@ prepare_volume() {
   fi
   [ -e "/dev/mapper/$VOL_MAP" ] || run cryptsetup open --key-file "$VOL_KEY" "$VOL_IMG" "$VOL_MAP"
   if [ "$DRY" = 1 ] || ! blkid "/dev/mapper/$VOL_MAP" >/dev/null 2>&1; then run mkfs.ext4 -q -L qontinui-prod "/dev/mapper/$VOL_MAP"; fi
-  # crypttab: systemd-cryptsetup handles a file-backed container (loop device) itself.
-  local ct="$VOL_MAP $VOL_IMG $VOL_KEY luks,nofail,x-systemd.requires=data.mount"
   # fstab: no x-systemd.requires= — the device dependency is implicit, and the
   # option takes the ESCAPED unit name (qontinui\x2dprod), which a plain one
   # silently misses, stopping the mount at boot (met on Nilan 2026-12-15).
   local ft="/dev/mapper/$VOL_MAP $VOL_MNT ext4 defaults,nofail 0 2"
-  grep -qxF "$ct" /etc/crypttab 2>/dev/null || { grep -q "^$VOL_MAP " /etc/crypttab 2>/dev/null && die "/etc/crypttab has a different $VOL_MAP line"; [ "$DRY" = 1 ] && echo "+ (dry-run) append to /etc/crypttab: $ct" || echo "$ct" >> /etc/crypttab; }
+  # systemd-cryptsetup handles a file-backed container (loop device) itself.
+  write_crypttab
   grep -qxF "$ft" /etc/fstab || { grep -q " $VOL_MNT " /etc/fstab && die "/etc/fstab has a different $VOL_MNT line"; [ "$DRY" = 1 ] && echo "+ (dry-run) append to /etc/fstab: $ft" || echo "$ft" >> /etc/fstab; }
   run systemctl daemon-reload
   run install -d "$VOL_MNT"
@@ -184,6 +235,9 @@ install_all() {
   if grep -rlI $'\r' "$HERE" "$REPO/object-store" >/dev/null 2>&1; then
     die "CRLF line endings in the source tree (a Windows checkout or archive?): clone on this host instead"
   fi
+  # Before the swap: a refusal here leaves $OPT as it was.
+  ensure_crypttab_generator
+  write_crypttab
   say "copying the stack to $OPT"
   run rm -rf "$OPT.new"
   run install -d "$OPT.new/local"
@@ -218,6 +272,10 @@ install_all() {
   say "units"
   for u in "${UNITS[@]}"; do run install -D -m 0644 "$HERE/systemd/$u" "/etc/systemd/system/$u"; done
   run systemctl daemon-reload
+  # The package has no maintainer scripts: the reload above is what loads the
+  # unit. Starting it is the next boot's job; the volume is open already.
+  [ "$DRY" = 1 ] || [ "$(systemctl show -p LoadState --value "$UNLOCK_UNIT" 2>/dev/null)" = loaded ] ||
+    die "$UNLOCK_UNIT is not loaded after daemon-reload: $VOL_MAP would stay locked at the next boot"
   say "docker network $NET ($SUBNET)"
   if docker network inspect "$NET" >/dev/null 2>&1; then
     [ "$(docker network inspect -f '{{range .IPAM.Config}}{{.Subnet}}{{end}}' "$NET")" = "$SUBNET" ] || die "network $NET exists with another subnet"
@@ -251,8 +309,38 @@ check() {
   volume_ok() { mountpoint -q "$VOL_MNT" && on_crypt "$VOL_MNT"; }
 
   verdict "$VOL_MNT is a mounted dm-crypt volume" "$VOL_MNT is not a mounted dm-crypt volume" volume_ok
-  verdict "crypttab unlocks $VOL_MAP at boot" "crypttab has no $VOL_MAP line" \
-    grep -q "^$VOL_MAP $VOL_IMG $VOL_KEY " /etc/crypttab
+  # Four rows, because the file alone proves nothing: systemd must have read it.
+  verdict "$CRYPTTAB has the line this script writes" "$CRYPTTAB does not have the line: $CRYPT_LINE (re-run install.sh)" \
+    grep -qxF "$CRYPT_LINE" "$CRYPTTAB"
+  verdict "the crypttab generator is installed" "$CRYPT_GEN is missing: nothing reads $CRYPTTAB at boot (install the package systemd-cryptsetup, or re-run install.sh)" \
+    test -x "$CRYPT_GEN"
+  local st; st="$(systemctl show -p LoadState -p ActiveState "$UNLOCK_UNIT" 2>/dev/null | sort | tr '\n' ' ')" || st=""
+  case "$st" in
+    "ActiveState="?*" LoadState="?*) ;;
+    *) st="" ;;
+  esac
+  case "$st" in
+    "") bad "$UNLOCK_UNIT: UNKNOWN, systemctl did not answer (re-run --check on the host)" ;;
+    "ActiveState=failed "*) bad "$UNLOCK_UNIT failed (see its journal; then: systemctl restart '$UNLOCK_UNIT')" ;;
+    # inactive is normal: installed onto an open volume, it first runs at the next boot.
+    *" LoadState=loaded ") ok "$UNLOCK_UNIT is loaded" ;;
+    *) bad "$UNLOCK_UNIT is not loaded, $st(install systemd-cryptsetup, then systemctl daemon-reload)" ;;
+  esac
+  # lists UNIT PROPERTY NAME: 0 named, 1 not named, 2 unreadable. systemctl may
+  # print a name that has a backslash in quotes with the backslash doubled.
+  lists() {
+    local v; v="$(systemctl show -p "$2" --value "$1" 2>/dev/null)" || return 2
+    v="${v//\"/}"; v="${v//\\\\/\\}"
+    case " $v " in *" $3 "*) return 0 ;; *) return 1 ;; esac
+  }
+  local a=0 b=0
+  lists "$UNLOCK_UNIT" Before "$UNLOCK_TARGET" || a=$?
+  lists data-prod.mount After "$UNLOCK_TARGET" || b=$?
+  case "$a$b" in
+    00) ok "the unlock finishes before data-prod.mount mounts" ;;
+    *2*) bad "unlock ordering: UNKNOWN, systemctl did not answer (re-run --check on the host)" ;;
+    *) bad "nothing orders $UNLOCK_UNIT before data-prod.mount through $UNLOCK_TARGET (systemctl daemon-reload, then compare $CRYPTTAB and /etc/fstab)" ;;
+  esac
   if ! grep -q " $VOL_MNT " /etc/fstab; then
     bad "fstab has no $VOL_MNT line"
   elif grep " $VOL_MNT " /etc/fstab | grep -q 'x-systemd.requires=systemd-cryptsetup@qontinui-prod'; then
