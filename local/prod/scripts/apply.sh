@@ -55,7 +55,15 @@
 #      install.sh's copy and daemon-reload (and, for the late-unlock unit, its
 #      enable) are all they need, so after step 6 each is dropped from that
 #      list when unit_live proves the host runs the commit's file (and has it
-#      enabled: nothing on this path enables a logical-dump unit).
+#      enabled: nothing on this path enables a logical-dump unit). So is
+#      deploy-runner/install-deploy-runner.sh, whose only other copy is the
+#      deploy runners' ExecStartPre in RUNNER_LIB: installer_live copies the
+#      commit's file there and drops the item when that commit's own
+#      `install-deploy-runner.sh --check` exits 0, else puts the old copy back.
+#      What the installer itself lays down (hooks, unit, sudoers, users, the
+#      runner package) is never touched here, so a change to any of it fails
+#      that check and stays PENDING. An installer change --check has no row for
+#      is NOT caught: give it one. A row it prints without failing is in the log.
 #   5. install.sh from the clone, then both --expect-commit rows must be OK.
 #   6. Each changed service in turn, under the deploy lock: coord and web via
 #      deploy.sh on their CURRENT tag (web also runs `alembic upgrade head`, as
@@ -81,8 +89,8 @@
 #   7 install.sh or its check failed before any service was recreated; the
 #     previous commit is re-installed (NOT live)
 #   8 installed and every recreatable changed service verified, but the PENDING
-#     line names what this script cannot restart, or one of those units it
-#     could not prove live (an INFO line says why): carrying those live is a
+#     line names what this script cannot restart, or one of those units (or the
+#     deploy-runner installer) it could not prove live (an INFO line says why): carrying those live is a
 #     change to this script (or a host step), never a hand-off. <sha> is NOT
 #     recorded as applied, so every later run names them again until they are
 #     live and a root run with APPLY_ACK_PENDING=1 records it
@@ -106,6 +114,7 @@ APPLIED=/data/prod/stack-applied
 PENDING=/data/prod/stack-pending
 LOGDIR=/data/prod/logs/stack-apply
 UNITDIR=/etc/systemd/system
+RUNNER_LIB=/usr/local/lib/qontinui-prod-deploy
 REMOTE=https://github.com/qontinui/qontinui-stack.git
 
 main() {
@@ -282,12 +291,16 @@ PY
   # install.sh has copied the units and run daemon-reload. For the logical-dump
   # pair and the late-unlock oneshot (which only a volume being opened starts)
   # that is the whole deploy, so a proved one is not pending. No other unit is
-  # exempt: the rest need a restart that nothing here does.
+  # exempt: the rest need a restart that nothing here does. The deploy-runner
+  # installer needs its one other copy moved, which installer_live does.
   local still=() why
   for c in "${pending[@]+"${pending[@]}"}"; do
     case "$c" in
       host:local/prod/systemd/qontinui-prod-logical-dump.service|host:local/prod/systemd/qontinui-prod-logical-dump.timer|host:local/prod/systemd/qontinui-prod-late-unlock.service)
         if why="$(unit_live "$tmp/s/${c#host:}")"; then echo "INFO ${c#host:} is live: installed and loaded"; continue; fi
+        echo "INFO ${c#host:} is not proved live: $why" ;;
+      host:local/prod/deploy-runner/install-deploy-runner.sh)
+        if why="$(installer_live)"; then echo "INFO ${c#host:} is live: $why"; continue; fi
         echo "INFO ${c#host:} is not proved live: $why" ;;
     esac
     still+=("$c")
@@ -307,6 +320,36 @@ PY
   rm -f "$PENDING"
   echo "OK   applied $SHA; recreated ${svcs[*]:-nothing}; recorded in $APPLIED"
   return 0
+}
+
+# installer_live: carry the installed commit's install-deploy-runner.sh to the
+# copy the deploy runners' ExecStartPre runs ($RUNNER_LIB), and keep it only if
+# that commit's own --check then exits 0. Otherwise the previous copy is put back
+# and 1 is returned with the reason. --check's rows that are not OK are printed
+# either way. A host
+# without the copy has no deploy runners installed, which this never does.
+# Both moves are renames within the root-owned directory, so an ExecStartPre
+# starting meanwhile reads one whole file or the other.
+installer_live() {
+  local src="$OPT/local/prod/deploy-runner/install-deploy-runner.sh" dst="$RUNNER_LIB/install-deploy-runner.sh"
+  local old="$tmp/runner-installer.old" out rc
+  { [ -f "$dst" ] && [ ! -L "$dst" ]; } || { echo "$dst is missing or not a regular file"; return 1; }
+  cp "$dst" "$old" || { echo "$dst could not be saved"; return 1; }
+  put_installer "$src" "$dst" || { echo "$dst could not be replaced"; return 1; }
+  out="$(timeout -k 10 300 "$src" --check 2>&1)"; rc=$?
+  if [ "$rc" = 0 ]; then echo "$dst replaced, and its --check exits 0"
+  else
+    put_installer "$old" "$dst" || echo "$dst could NOT be put back: it holds this commit's file;"
+    echo "install-deploy-runner.sh --check exits $rc"
+  fi
+  grep -v '^OK ' <<<"$out" | sed 's/^/INFO   /'   # what it reports without failing, too
+  [ "$rc" = 0 ]
+}
+put_installer() {   # put_installer <source> <target>: root 0755, by rename
+  local t
+  t="$(mktemp "$(dirname "$2")/.install-deploy-runner.XXXXXX")" || return 1
+  if cat "$1" >"$t" && chown root:root "$t" && chmod 0755 "$t" && mv -f "$t" "$2"; then return 0; fi
+  rm -f "$t"; return 1
 }
 
 # unit_live <unit file of the commit>: 0 only when systemd has loaded exactly

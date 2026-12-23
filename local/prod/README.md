@@ -233,7 +233,12 @@ no docker group) runs `sudo -n /opt/qontinui-prod/local/prod/scripts/apply.sh
 main has moved past is a green no-op (exit 9), and one that changes a service
 it cannot restart is installed and named (exit 8, a red run, repeated by every
 later run until a root run with `APPLY_ACK_PENDING=1` records it once those are
-live). It diffs from `/data/prod/stack-applied`, the last commit it proved live,
+live). A change to `deploy-runner/install-deploy-runner.sh` alone deploys green
+by itself: `apply.sh` also replaces the copy the runner units' ExecStartPre runs,
+and keeps it only when the commit's own `--check` passes. It never runs the
+installer, so what a new version does differently reaches the existing runners
+only when somebody re-runs it; a change to the hook, the runner unit or the
+sudoers is still named. It diffs from `/data/prod/stack-applied`, the last commit it proved live,
 not from `INSTALLED_FROM`. By hand it is the same command, and `APPLY_DRY_RUN=1`
 prints what it would change.
 
