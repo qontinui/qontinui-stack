@@ -50,7 +50,10 @@
 #      reads (env_file, bind mount) or its build context. coord, web (with its
 #      migrator) and edge are recreated here; anything else -- another service,
 #      a removed one, a host file install.sh lays down that nothing here
-#      restarts (systemd/, deploy-runner/, backup/) -- is NAMED (exit 8).
+#      restarts (systemd/, deploy-runner/, backup/) -- is NAMED (exit 8). The
+#      two logical-dump units are the exception: install.sh's copy and
+#      daemon-reload are all they need, so after step 6 each is dropped from
+#      that list when unit_live proves the host runs the commit's file.
 #   5. install.sh from the clone, then both --expect-commit rows must be OK.
 #   6. Each changed service in turn, under the deploy lock: coord and web via
 #      deploy.sh on their CURRENT tag (web also runs `alembic upgrade head`, as
@@ -76,7 +79,8 @@
 #   7 install.sh or its check failed before any service was recreated; the
 #     previous commit is re-installed (NOT live)
 #   8 installed and every recreatable changed service verified, but the PENDING
-#     line names what this script cannot restart: carrying those live is a
+#     line names what this script cannot restart, or a logical-dump unit it
+#     could not prove live (an INFO line says why): carrying those live is a
 #     change to this script (or a host step), never a hand-off. <sha> is NOT
 #     recorded as applied, so every later run names them again until they are
 #     live and a root run with APPLY_ACK_PENDING=1 records it
@@ -99,6 +103,7 @@ LOCK=/run/qontinui-stack-apply.lock
 APPLIED=/data/prod/stack-applied
 PENDING=/data/prod/stack-pending
 LOGDIR=/data/prod/logs/stack-apply
+UNITDIR=/etc/systemd/system
 REMOTE=https://github.com/qontinui/qontinui-stack.git
 
 main() {
@@ -270,6 +275,19 @@ PY
     fi
   done
   is_installed "$(check "$SHA")" "$SHA" || { echo "FAIL $OPT moved off $SHA during this run"; return 1; }
+  # install.sh has copied the units and run daemon-reload. For the logical-dump
+  # pair that is the whole deploy, so a proved one is not pending. No other unit
+  # is exempt: the rest need a restart that nothing here does.
+  local still=() why
+  for c in "${pending[@]+"${pending[@]}"}"; do
+    case "$c" in
+      host:local/prod/systemd/qontinui-prod-logical-dump.service|host:local/prod/systemd/qontinui-prod-logical-dump.timer)
+        if why="$(unit_live "$tmp/s/${c#host:}")"; then echo "INFO ${c#host:} is live: installed and loaded"; continue; fi
+        echo "INFO ${c#host:} is not proved live: $why" ;;
+    esac
+    still+=("$c")
+  done
+  pending=("${still[@]+"${still[@]}"}")
   if [ "${#pending[@]}" -gt 0 ] && [ "${APPLY_ACK_PENDING:-}" != 1 ]; then
     echo "PENDING ${pending[*]}"
     echo "INFO installed $SHA and recreated ${svcs[*]:-nothing}; NOT recreated by this script: ${pending[*]}"
@@ -284,6 +302,26 @@ PY
   rm -f "$PENDING"
   echo "OK   applied $SHA; recreated ${svcs[*]:-nothing}; recorded in $APPLIED"
   return 0
+}
+
+# unit_live <unit file of the commit>: 0 only when systemd has loaded exactly
+# that file with no drop-in over it, and for a timer also runs its calendar.
+# Otherwise 1, with the reason on stdout; an unreadable answer is a reason.
+# LoadState is asked because NeedDaemonReload also reads "no" for a file systemd
+# read and refused (bad-setting).
+unit_live() {
+  local u="${1##*/}" v want got p
+  cmp -s "$1" "$UNITDIR/$u" || { echo "$UNITDIR/$u differs from the commit's file"; return 1; }
+  for p in LoadState=loaded NeedDaemonReload=no DropInPaths= ActiveState=active; do
+    case "$p:$u" in ActiveState*.service) continue ;; esac   # a oneshot: inactive between runs
+    v="$(systemctl show -p "${p%%=*}" --value "$u" 2>/dev/null)" || v=UNKNOWN
+    [ "$v" = "${p#*=}" ] || { echo "${p%%=*} reads '$v'"; return 1; }
+  done
+  case "$u" in *.timer) ;; *) return 0 ;; esac
+  v="$(systemctl show -p TimersCalendar --value "$u" 2>/dev/null)" || v=UNKNOWN
+  want="$(sed -n 's/^OnCalendar=//p' "$1" | sort)"
+  got="$(printf '%s\n' "$v" | sed -n 's/^{ OnCalendar=\(.*\) ; next_elapse=.*/\1/p' | sort)"
+  [ -n "$want" ] && [ "$got" = "$want" ] || { echo "the loaded calendar reads '${v:-UNKNOWN}', the file says '$want'"; return 1; }
 }
 
 # recreate <svc>: put <svc> on /opt's current compose and prove it healthy.

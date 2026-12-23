@@ -839,5 +839,176 @@ class StackLane(unittest.TestCase):
         self.assertIn("group: deploy-stack-apply", self.WF.split("\n  apply:\n", 1)[1])
 
 
+STACK_INSTALL_STUB = r"""#!/usr/bin/env bash
+# stub install.sh: what apply.sh reads from the real one, over $T/opt and $T/units
+T=__T__; R="$(cd "$(dirname "$0")/../.." && pwd)"
+if [ "${1:-}" = --check ]; then
+  [ "$(cat "$T/opt/INSTALLED_FROM")" = "$3" ] || exit 1
+  echo "OK   $T/opt was installed from $3"
+  echo "OK   $T/opt/local/prod and $T/opt/object-store equal $3"
+  exit 0
+fi
+git -C "$R" rev-parse HEAD > "$T/opt/INSTALLED_FROM"
+[ -e "$T/keep_units" ] || cp "$R"/local/prod/systemd/* "$T/units/"
+"""
+
+# Answers in the form systemd 257 prints. $T/ctl/<unit>.<property> overrides
+# one answer; $T/ctl/fail holds the properties whose call fails.
+SYSTEMCTL_STUB = r"""#!/usr/bin/env bash
+T=__T__
+grep -qx "$3" "$T/ctl/fail" 2>/dev/null && { echo "Failed to connect to bus" >&2; exit 1; }
+[ "$1 $2 $4" = "show -p --value" ] || { echo "stub systemctl: unhandled $*" >&2; exit 99; }
+[ -e "$T/ctl/$5.$3" ] && { cat "$T/ctl/$5.$3"; exit 0; }
+case "$3" in
+  LoadState) echo loaded ;;
+  NeedDaemonReload) echo no ;;
+  DropInPaths) echo ;;
+  ActiveState) echo active ;;
+  TimersCalendar) sed -n 's/^OnCalendar=\(.*\)/{ OnCalendar=\1 ; next_elapse=Thu 2026-12-24 03:30:00 UTC }/p' "$T/units/$5" ;;
+  *) exit 99 ;;
+esac
+"""
+
+
+@unittest.skipIf(os.name == "nt" or BASH is None or shutil.which("flock") is None or shutil.which("git") is None,
+                 "apply.sh behaviour runs on Linux (stub PATH, flock)")
+class StackLaneUnits(unittest.TestCase):
+    """apply.sh end to end over a local remote and stub docker, systemctl and
+    install.sh: a changed logical-dump unit completes the deploy only when it is
+    proved live.
+
+    Plan 2026-12-23-devops-the-nightly-logical-dump-is-lost-when-its-catch-up-
+    runs-before-postgres-is-up, Phase 1.
+    """
+
+    SVC = "qontinui-prod-logical-dump.service"
+    TIMER = "qontinui-prod-logical-dump.timer"
+    OLD_CAL = "*-*-* 03:30:00 UTC"
+    NEW_CAL = "*-*-* *:30:00 UTC"
+
+    write = staticmethod(DeployBehaviour.write)
+
+    def setUp(self) -> None:
+        self.t = t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, t, ignore_errors=True)
+        for d in ("bin", "opt", "units", "ctl", "data", "repo/local/prod/systemd"):
+            (t / d).mkdir(parents=True)
+        src = APPLY.read_text(encoding="utf-8")
+        for old, new in (("\nPATH=/usr/local/sbin:", f"\nPATH={t}/bin:/usr/local/sbin:"),
+                         ("\nOPT=/opt/qontinui-prod\n", f"\nOPT={t}/opt\n"),
+                         ("\nLOCK=/run/qontinui-stack-apply.lock\n", f"\nLOCK={t}/apply.lock\n"),
+                         ("\nDEPLOY_LOCK=/run/qontinui-prod-deploy.lock\n", f"\nDEPLOY_LOCK={t}/deploy.lock\n"),
+                         ("\nUNITDIR=/etc/systemd/system\n", f"\nUNITDIR={t}/units\n"),
+                         ("\nREMOTE=https://github.com/qontinui/qontinui-stack.git\n", f"\nREMOTE={t}/repo\n")):
+            self.assertEqual(src.count(old), 1, old)
+            src = src.replace(old, new)
+        self.write(t / "apply.sh", src.replace("/data/prod/", f"{t}/data/"))
+        self.write(t / "bin" / "id", "#!/bin/sh\necho 0\n")
+        self.write(t / "bin" / "docker", "#!/bin/sh\necho '{\"services\": {}}'\n")
+        self.write(t / "bin" / "systemctl", SYSTEMCTL_STUB.replace("__T__", str(t)))
+        (t / "data" / "SERVING").touch()
+        self.write(t / "repo/local/prod/install.sh", STACK_INSTALL_STUB.replace("__T__", str(t)))
+        (t / "repo/local/prod/docker-compose.yml").write_text("services: {}\n")
+        self.git("init", "-q", "-b", "main")
+        self.unit(self.SVC, "[Service]\nExecStart=/old\n")
+        self.unit(self.TIMER, f"[Timer]\nOnCalendar={self.OLD_CAL}\n")
+        self.unit("prod.slice", "[Slice]\n")
+        self.old = self.commit()
+        (t / "opt" / "INSTALLED_FROM").write_text(self.old + "\n")
+        (t / "data" / "stack-applied").write_text(self.old + "\n")
+        shutil.copytree(t / "repo/local/prod/systemd", t / "units", dirs_exist_ok=True)
+
+    def git(self, *args: str) -> str:
+        cmd = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-C", str(self.t / "repo"), *args]
+        return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout.strip()
+
+    def unit(self, name: str, text: str) -> None:
+        (self.t / "repo/local/prod/systemd" / name).write_text(text)
+
+    def commit(self) -> str:
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "x")
+        return self.git("rev-parse", "HEAD")
+
+    def change_both(self) -> str:
+        self.unit(self.SVC, "[Service]\nExecStart=/new\n")
+        self.unit(self.TIMER, f"[Timer]\nOnCalendar={self.NEW_CAL}\n")
+        return self.commit()
+
+    def says(self, unit: str, prop: str, value: str) -> None:
+        (self.t / "ctl" / f"{unit}.{prop}").write_text(value + "\n")
+
+    def assert_applied(self, sha: str) -> None:
+        r = subprocess.run([BASH, str(self.t / "apply.sh"), sha], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((self.t / "data" / "stack-applied").read_text().strip(), sha)
+        self.assertFalse((self.t / "data" / "stack-pending").exists())
+
+    def assert_pending(self, sha: str, *units: str) -> None:
+        r = subprocess.run([BASH, str(self.t / "apply.sh"), sha], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 8, r.stdout + r.stderr)
+        self.assertIn("\nPENDING " + " ".join("host:local/prod/systemd/" + u for u in units) + "\n", r.stdout)
+        self.assertEqual((self.t / "data" / "stack-applied").read_text().strip(), self.old)
+
+    def test_both_units_live_completes_the_deploy(self) -> None:
+        self.assert_applied(self.change_both())
+
+    def test_stale_bytes_stay_pending(self) -> None:
+        (self.t / "keep_units").touch()
+        # The loaded calendar is the new one, so only the file comparison can object.
+        self.says(self.TIMER, "TimersCalendar", f"{{ OnCalendar={self.NEW_CAL} ; next_elapse=Thu 2026-12-24 03:30:00 UTC }}")
+        self.assert_pending(self.change_both(), self.SVC, self.TIMER)
+
+    def test_need_daemon_reload_stays_pending(self) -> None:
+        self.says(self.SVC, "NeedDaemonReload", "yes")
+        self.assert_pending(self.change_both(), self.SVC)
+
+    def test_inactive_timer_stays_pending(self) -> None:
+        self.says(self.TIMER, "ActiveState", "inactive")
+        self.assert_pending(self.change_both(), self.TIMER)
+
+    def test_old_loaded_calendar_stays_pending(self) -> None:
+        self.says(self.TIMER, "TimersCalendar", f"{{ OnCalendar={self.OLD_CAL} ; next_elapse=Thu 2026-12-24 03:30:00 UTC }}")
+        self.assert_pending(self.change_both(), self.TIMER)
+
+    def test_a_unit_systemd_refuses_stays_pending(self) -> None:
+        self.says(self.SVC, "LoadState", "bad-setting")
+        self.assert_pending(self.change_both(), self.SVC)
+
+    def test_a_unit_with_a_drop_in_stays_pending(self) -> None:
+        self.says(self.SVC, "DropInPaths", "/etc/systemd/system/qontinui-prod-logical-dump.service.d/x.conf")
+        self.assert_pending(self.change_both(), self.SVC)
+
+    def test_a_failing_systemctl_stays_pending(self) -> None:
+        sha = self.change_both()
+        for prop in ("LoadState", "NeedDaemonReload", "DropInPaths"):
+            with self.subTest(prop):
+                (self.t / "ctl" / "fail").write_text(prop + "\n")
+                self.assert_pending(sha, self.SVC, self.TIMER)
+        for prop in ("ActiveState", "TimersCalendar"):
+            with self.subTest(prop):
+                (self.t / "ctl" / "fail").write_text(prop + "\n")
+                self.assert_pending(sha, self.TIMER)
+
+    def test_an_empty_answer_stays_pending(self) -> None:
+        sha = self.change_both()
+        for prop in ("LoadState", "NeedDaemonReload", "ActiveState", "TimersCalendar"):
+            with self.subTest(prop):
+                self.says(self.TIMER, prop, "")
+                self.assert_pending(sha, self.TIMER)
+                (self.t / "ctl" / f"{self.TIMER}.{prop}").unlink()
+
+    def test_no_other_unit_is_exempt(self) -> None:
+        self.unit("prod.slice", "[Slice]\nCPUWeight=1\n")
+        self.assert_pending(self.change_both(), "prod.slice")
+
+    def test_a_carried_unit_is_dropped_once_live(self) -> None:
+        self.says(self.TIMER, "ActiveState", "inactive")
+        self.assert_pending(self.change_both(), self.TIMER)
+        (self.t / "ctl" / f"{self.TIMER}.ActiveState").unlink()
+        (self.t / "repo" / "README.md").write_text("later\n")
+        self.assert_applied(self.commit())
+
+
 if __name__ == "__main__":
     unittest.main()
