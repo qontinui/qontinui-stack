@@ -68,7 +68,7 @@ one credential chain for both.
 | `scripts/set-pg-password.sh` | Nilan | sets the local `qontinui_user` password from `/data/prod/secrets/generated.json` |
 | `scripts/logical-dump.sh` | Nilan (timer) | one `pg_dump` a night of every schema except `coord`, so a new schema is included without an edit (due at 03:30 UTC, retried hourly until it succeeds), 14 kept |
 | `scripts/apply.sh` | Nilan | applies a landed commit of this repo: install, recreate every changed coord / web / edge service, verify, put the previous commit back on failure (`deploy-stack.yml` runs it) |
-| `deploy-runner/install-deploy-runner.sh` | Nilan | the three production-deploy GitHub Actions runners (coord, web, stack); `--check`, `--uninstall` |
+| `deploy-runner/install-deploy-runner.sh` | Nilan | the three production-deploy GitHub Actions runners (coord, web, stack), each labelled with the memory classes its unit can use; `--check`, `--uninstall` |
 
 **Reading the WebSocket auth carriers**, last 7 days, as root:
 
@@ -231,6 +231,12 @@ They build `qontinui-prod-<svc>:<sha>` on the rootful daemon and run
   root-equivalent through docker, so the hook fails every job whose
   `GITHUB_WORKFLOW_REF` is not exactly the deploy workflow at
   `refs/heads/main`, before any step runs.
+- **Each registration carries `ram-<N>g`** for every fleet memory class its
+  unit can really use (the smallest of the unit's and its slices' limits and the
+  host's RAM). A re-run of the installer brings an existing registration's
+  classes up to date and touches no other label; `--check` reports a difference
+  as `DRIFT` without failing. They only route jobs: a job still needs
+  `qontinui-prod-deploy`, and the hook still decides.
 - **sudo admits one command per user**: `deploy.sh coord <40 hex>` /
   `deploy.sh web <40 hex>`, by sudo regex (`deploy-runner/sudoers`, sudo >=
   1.9.10). Nilan has 1.9.16p2.

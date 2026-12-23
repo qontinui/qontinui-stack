@@ -17,6 +17,8 @@ Plan 2026-12-15-production-moves-off-aws-onto-nilan-by-dump-and-restore, Phase 4
   the token's environment cut are checked as text only (they need root);
 * the runner users get a FIXED uid outside useradd's system range, and no kill
   selects by uid (a container sharing the uid would be hit);
+* a registration carries exactly the ram-<N>g memory classes its unit can use,
+  and a limit that cannot be read gives none (stub systemctl and gh functions);
 * deploy.sh's exit codes (0 deployed, 3 moved and put back healthy, 1 unknown,
   2 refused/nothing changed), its SIGTERM rollback, its image retention and
   the coord-key move it runs before recreating coord,
@@ -25,6 +27,7 @@ Plan 2026-12-15-production-moves-off-aws-onto-nilan-by-dump-and-restore, Phase 4
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -46,6 +49,11 @@ UNIT = (DR / "qontinui-prod-deploy-runner@.service").read_text(encoding="utf-8")
 DEPLOY = PROD / "scripts" / "deploy.sh"
 APPLY = PROD / "scripts" / "apply.sh"
 WORKFLOW = REPO / ".github" / "workflows" / "deploy-stack.yml"
+try:
+    import pwd
+except ImportError:
+    pwd = None   # Windows: the tests that need it are skipped
+
 BASH = shutil.which("bash")
 
 REF = {
@@ -348,6 +356,242 @@ def installer_functions(*names: str) -> str:
         assert m, n
         out.append(m.group(0))
     return "\n".join(out)
+
+
+# `systemctl show` over $T/units/<unit>: the answer verbatim; a missing file is a
+# failed call. `op_gh` logs each call and answers from $T/runners.json, or
+# refuses while $T/refuse holds a word of the call.
+CLASS_STUBS = r"""
+systemctl() {
+  [ "$1 $2 $3 $4" = "show -p LoadState,MemoryHigh,MemoryMax,Slice --" ] || { echo "stub systemctl: $*" >&2; exit 99; }
+  cat "$T/units/$5" 2>/dev/null
+}
+op_gh() {
+  echo "$*" >> "$T/calls"
+  if [ -e "$T/refuse" ] && grep -qF -- "$(cat "$T/refuse")" <<<"$*"; then echo "HTTP 403" >&2; return 1; fi
+  case "$*" in *--paginate*) jq -r "$5" "$T/runners.json" ;; esac
+}
+hostname() { echo Nilan; }
+"""
+
+
+@unittest.skipIf(os.name == "nt" or BASH is None or shutil.which("jq") is None, "runs the installer's bash functions")
+class DeployRunnerClasses(unittest.TestCase):
+    """The ram-<N>g memory classes a deploy runner's registration carries.
+
+    Plan 2026-12-17-ccfg-scheduled-lints-ui-bridge-version-and-runner-size-
+    class-red, Phase 4.
+    """
+
+    TEXT = INSTALLER.read_text(encoding="utf-8")
+    UNIT = "qontinui-prod-deploy-runner@coord.service"
+    BASE = ["self-hosted", "qontinui-prod-deploy", "qontinui-host-nilan"]
+    API = "repos/qontinui/qontinui-coord/actions/runners"
+    GIB = 1 << 30
+
+    def setUp(self) -> None:
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t, ignore_errors=True)
+        (self.t / "units").mkdir()
+        (self.t / "calls").touch()
+        self.meminfo(125)
+        self.answer("-.slice", slice_="")
+        self.answer("prod.slice", slice_="-.slice")
+        self.answer(self.UNIT, high=60 * self.GIB, slice_="prod.slice")
+
+    def meminfo(self, gib: float) -> None:
+        (self.t / "meminfo").write_text(f"MemTotal:       {int(gib * 1024 * 1024)} kB\nMemFree: 1 kB\n")
+
+    def answer(self, unit: str, high: object = "infinity", max_: object = "infinity", slice_: str = "prod.slice",
+               load: str = "loaded") -> None:
+        (self.t / "units" / unit).write_text(
+            f"Slice={slice_}\nMemoryHigh={high}\nMemoryMax={max_}\nLoadState={load}\n")
+
+    def registered(self, *labels: str, name: str = "nilan-prod-deploy-coord") -> None:
+        rows = [{"id": 11, "name": "other", "labels": [{"name": "ram-40g"}]},
+                {"id": 9887, "name": name, "labels": [{"name": x} for x in labels]}]
+        (self.t / "runners.json").write_text(json.dumps({"runners": rows}))
+
+    def run_fn(self, call: str, operator: str = "/home/op") -> subprocess.CompletedProcess:
+        consts = "\n".join(re.search(rf"(?m)^{k}=.*$", self.TEXT).group(0) for k in ("LABEL", "RAM_CLASSES_GIB"))
+        script = "\n".join((
+            "set -euo pipefail", f"T={self.t}", consts, f"MEMINFO={self.t}/meminfo", f"OP_HOME={operator}",
+            installer_functions("repo_of", "unit_of", "host_short", "name_of", "effective_ceiling_gib", "ram_classes",
+                                "registration_labels", "registration_of", "class_drift", "reconcile_classes",
+                                "class_row"),
+            CLASS_STUBS, call))
+        return subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=30)
+
+    def labels(self) -> tuple[list[str], str]:
+        r = self.run_fn("registration_labels coord")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = r.stdout.strip().split(",")
+        self.assertEqual(got[:3], self.BASE)
+        return got[3:], r.stderr
+
+    def writes(self) -> list[str]:
+        return [c for c in (self.t / "calls").read_text().splitlines() if "--paginate" not in c]
+
+    def test_a_60g_unit_registers_every_class(self) -> None:
+        self.assertEqual(self.labels(), (["ram-2g", "ram-4g", "ram-16g", "ram-40g"], ""))
+
+    def test_the_smallest_limit_decides(self) -> None:
+        small = ["ram-2g", "ram-4g"]
+        for what in ("unit high", "unit max", "slice max", "root slice max", "host RAM"):
+            with self.subTest(what):
+                self.setUp()
+                if what == "unit high":
+                    self.answer(self.UNIT, high=10 * self.GIB)
+                elif what == "unit max":
+                    self.answer(self.UNIT, high=60 * self.GIB, max_=10 * self.GIB)
+                elif what == "slice max":
+                    self.answer("prod.slice", max_=10 * self.GIB, slice_="-.slice")
+                elif what == "root slice max":
+                    self.answer("-.slice", max_=10 * self.GIB, slice_="")
+                else:
+                    self.meminfo(10)
+                self.assertEqual(self.labels(), (small, ""))
+
+    def test_an_uncapped_unit_gets_the_hosts_ram(self) -> None:
+        for none in ("infinity", "max", "", 2**64 - 1):
+            with self.subTest(none):
+                self.answer(self.UNIT, high=none, max_=none)
+                self.meminfo(31.2)
+                self.assertEqual(self.labels(), (["ram-2g", "ram-4g", "ram-16g"], ""))
+
+    def test_a_class_is_earned_only_in_full(self) -> None:
+        self.answer(self.UNIT, high=16 * self.GIB - 1)
+        self.assertEqual(self.labels()[0], ["ram-2g", "ram-4g"])
+        self.answer(self.UNIT, high=16 * self.GIB)
+        self.assertEqual(self.labels()[0], ["ram-2g", "ram-4g", "ram-16g"])
+
+    def unreadable(self):
+        """Each way a ceiling cannot be read, as (name, a word of its reason)."""
+        yield "slice file refused", "prod.slice is not loaded"
+        self.answer("prod.slice", load="bad-setting", slice_="")
+        yield None, None
+        yield "unit not found", "coord.service is not loaded"
+        self.answer(self.UNIT, load="not-found", slice_="")
+        yield None, None
+        yield "garbage", "MemoryHigh reads '60G'"
+        self.answer(self.UNIT, high="60G")
+        yield None, None
+        yield "too long for the shell", "MemoryMax reads '9999999999999999999'"
+        self.answer(self.UNIT, max_="9" * 19)
+        yield None, None
+        yield "no MemoryMax line", "no MemoryMax in the answer"
+        (self.t / "units" / self.UNIT).write_text("LoadState=loaded\nMemoryHigh=infinity\nSlice=prod.slice\n")
+        yield None, None
+        yield "a service in no slice", "names no slice"
+        self.answer(self.UNIT, high=60 * self.GIB, slice_="")
+        yield None, None
+        yield "slices in a ring", "do not end"
+        self.answer("prod.slice", slice_="prod.slice")
+        yield None, None
+        yield "systemctl fails", "systemctl show prod.slice failed"
+        (self.t / "units" / "prod.slice").unlink()
+        yield None, None
+        yield "no MemTotal", "MemTotal"
+        (self.t / "meminfo").write_text("MemFree: 1 kB\n")
+        yield None, None
+
+    def test_an_unreadable_ceiling_is_unknown_everywhere(self) -> None:
+        cases = self.unreadable()
+        for name, reason in cases:
+            self.setUp()
+            next(cases)
+            self.registered(*self.BASE, "ram-40g")
+            with self.subTest(name):
+                got, err = self.labels()
+                self.assertEqual(got, [])
+                self.assertIn("UNKNOWN", err)
+                self.assertIn(reason, err)
+                r = self.run_fn("reconcile_classes coord")
+                self.assertEqual((r.returncode, self.writes()), (1, []))
+                self.assertIn("UNKNOWN: coord: memory classes left as they are", r.stdout)
+                r = self.run_fn("class_row coord")
+                self.assertEqual(r.returncode, 0)
+                self.assertRegex(r.stdout, r"\AUNKNOWN coord: .*\n\Z")
+
+    def test_a_rerun_adds_what_is_missing(self) -> None:
+        self.registered(*self.BASE, "ram-4g", "coord-probe-nilan-prod-deploy-coord")
+        r = self.run_fn("reconcile_classes coord")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.writes(), [f"api -X POST {self.API}/9887/labels -f labels[]=ram-{n}g" for n in (2, 16, 40)])
+
+    def test_a_rerun_removes_only_overclaimed_classes(self) -> None:
+        self.answer(self.UNIT, high=10 * self.GIB)
+        self.registered(*self.BASE, "ram-2g", "ram-4g", "ram-8g", "ram-16g", "ram-40g", "coord-probe-x", "program-40g")
+        r = self.run_fn("reconcile_classes coord")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.writes(), [f"api -X DELETE {self.API}/9887/labels/ram-{n}g" for n in (16, 40)])
+
+    def test_a_rerun_with_nothing_to_change_writes_nothing(self) -> None:
+        self.registered(*self.BASE, "ram-2g", "ram-4g", "ram-16g", "ram-40g")
+        self.assertEqual((self.run_fn("reconcile_classes coord").returncode, self.writes()), (0, []))
+
+    def test_a_refused_write_is_named_and_the_rest_still_happens(self) -> None:
+        self.registered(*self.BASE)
+        (self.t / "refuse").write_text("ram-4g")
+        r = self.run_fn("reconcile_classes coord || echo rc=$?")
+        self.assertIn("PENDING: coord: GitHub refused adding ram-4g\n", r.stdout)
+        self.assertTrue(r.stdout.endswith("rc=1\n"), r.stdout)
+        self.assertEqual(len(self.writes()), 4)
+
+    def test_no_registration_or_two_is_unknown_and_writes_nothing(self) -> None:
+        self.registered(*self.BASE, name="someone-else")
+        one = json.loads((self.t / "runners.json").read_text())
+        two = {"runners": [{"id": i, "name": "nilan-prod-deploy-coord", "labels": [{"name": "x"}]} for i in (1, 2)]}
+        for body in (one, two):
+            with self.subTest(len(body["runners"])):
+                (self.t / "runners.json").write_text(json.dumps(body))
+                r = self.run_fn("reconcile_classes coord")
+                self.assertEqual((r.returncode, self.writes()), (1, []))
+                self.assertIn("does not list exactly one nilan-prod-deploy-coord", r.stdout)
+
+    def test_check_reports_each_state_and_never_fails(self) -> None:
+        self.registered(*self.BASE, "ram-2g", "ram-4g", "ram-16g", "ram-40g")
+        rows = [self.run_fn("class_row coord")]
+        self.registered(*self.BASE, "ram-2g", "ram-4g", "ram-16g", "ram-80g")
+        rows.append(self.run_fn("class_row coord"))
+        rows.append(self.run_fn("class_row coord", operator=""))
+        (self.t / "refuse").write_text("--paginate")
+        rows.append(self.run_fn("class_row coord"))
+        self.assertEqual([r.returncode for r in rows], [0] * 4)
+        for r, want in zip(rows, ("OK   coord: labels match", "DRIFT coord: labels differ", "UNKNOWN coord: ",
+                                  "UNKNOWN coord: ")):
+            self.assertRegex(r.stdout, rf"\A{want}[^\n]*\n\Z")
+        self.assertIn(": +ram-40g -ram-80g (", rows[1].stdout)
+        self.assertIn("no operator", rows[2].stdout)
+        self.assertIn("could not be listed", rows[3].stdout)
+        self.assertEqual(self.writes(), [])
+
+    def test_missing_classes_make_the_install_incomplete(self) -> None:
+        block = re.search(r'(?ms)^if \[ "\$\{#UNLABELLED\[@\]\}" -gt 0 \]; then\n.*?^fi$', self.TEXT).group(0)
+        for unlabelled, fail, want in (("coord", 0, 5), ("coord", 1, 1), ("", 0, 0)):
+            with self.subTest((unlabelled, fail)):
+                r = self.run_fn(f"UNLABELLED=({unlabelled}); fail={fail}\n{block}\nexit $fail")
+                self.assertEqual(r.returncode, want, r.stderr)
+
+    def test_check_asks_github_only_as_a_real_operator(self) -> None:
+        block = re.search(r'(?ms)^  OP_UID="" OP_GID="" OP_HOME=""\n.*?^  fi$', self.TEXT).group(0)
+        me = pwd.getpwuid(os.getuid()) if os.getuid() else pwd.getpwnam("nobody")
+        for user, home in ((None, ""), ("root", ""), ("no-such-user", ""), (me.pw_name, me.pw_dir)):
+            with self.subTest(user):
+                setup = "unset SUDO_USER" if user is None else f"SUDO_USER={user}"
+                r = self.run_fn(f'{setup}\n{block}\necho "[$OP_HOME]"')
+                self.assertEqual((r.returncode, r.stdout), (0, f"[{home}]\n"), r.stderr)
+
+    def test_the_modes_call_them(self) -> None:
+        check, install = self.TEXT.split("\nif [ \"$MODE\" = check ]; then\n", 1)[1].split("\n# ---", 1)
+        self.assertEqual(check.count("\n    class_row \"$svc\""), 1)
+        self.assertIn("\n    LABELS=$(registration_labels \"$svc\")\n", install)
+        self.assertIn(" --labels \"$LABELS\" --no-default-labels ", install)
+        self.assertIn("elif ! reconcile_classes \"$svc\"; then UNLABELLED+=(\"$svc\")", install)
+        # A new registration without a class is as incomplete as an old one.
+        self.assertIn('\n    case "$LABELS" in *,ram-*) ;; *) UNLABELLED+=("$svc") ;; esac\n', install)
+        # Bounded: --check runs inside a production deploy.
+        self.assertIn("  timeout -k 5 60 setpriv ", installer_functions("op_gh"))
 
 
 class RunnerUser(unittest.TestCase):
