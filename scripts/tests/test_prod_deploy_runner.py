@@ -976,7 +976,12 @@ class StackLaneUnits(unittest.TestCase):
 
     def test_a_disabled_timer_stays_pending(self) -> None:
         self.link.unlink()
-        self.assert_pending(self.change_both(), self.TIMER)
+        self.assert_pending(self.change_both(), self.SVC, self.TIMER)
+
+    def test_a_service_of_a_disabled_timer_stays_pending(self) -> None:
+        self.link.unlink()
+        self.unit(self.SVC, "[Service]\nExecStart=/new\n")
+        self.assert_pending(self.commit(), self.SVC)
 
     def test_a_new_wanted_by_stays_pending(self) -> None:
         self.unit(self.TIMER, self.timer(self.OLD_CAL, "timers.target\nWantedBy=multi-user.target"))

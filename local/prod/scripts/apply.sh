@@ -306,22 +306,26 @@ PY
 }
 
 # unit_live <unit file of the commit>: 0 only when systemd has loaded exactly
-# that file with no drop-in over it, every WantedBy= of the file has its link
+# that file with no drop-in over it, every WantedBy= of the file (and, for a
+# service, of the timer of the same name) has its link
 # (install.sh only enables under --enable), and a timer also runs its calendar.
 # Otherwise 1, with the reason on stdout; an unreadable answer is a reason.
 # LoadState is asked because NeedDaemonReload also reads "no" for a file systemd
 # read and refused (bad-setting).
 unit_live() {
-  local u="${1##*/}" v want got p t wants
+  local u="${1##*/}" v want got p t wants f
   cmp -s "$1" "$UNITDIR/$u" || { echo "$UNITDIR/$u differs from the commit's file"; return 1; }
   for p in LoadState=loaded NeedDaemonReload=no DropInPaths= ActiveState=active; do
     case "$p:$u" in ActiveState*.service) continue ;; esac   # a oneshot: inactive between runs
     v="$(systemctl show -p "${p%%=*}" --value "$u" 2>/dev/null)" || v=UNKNOWN
     [ "$v" = "${p#*=}" ] || { echo "${p%%=*} reads '$v'"; return 1; }
   done
-  read -ra wants <<<"$(sed -n 's/^WantedBy=//p' "$1" | tr '\n' ' ')"
-  for t in "${wants[@]+"${wants[@]}"}"; do
-    [ -L "$UNITDIR/$t.wants/$u" ] || { echo "not enabled: no $t.wants/$u link"; return 1; }
+  for f in "$1" "${1%.service}.timer"; do   # a timer's service runs only if the timer is enabled
+    [ -f "$f" ] || continue
+    read -ra wants <<<"$(sed -n 's/^WantedBy=//p' "$f" | tr '\n' ' ')"
+    for t in "${wants[@]+"${wants[@]}"}"; do
+      [ -L "$UNITDIR/$t.wants/${f##*/}" ] || { echo "not enabled: no $t.wants/${f##*/} link"; return 1; }
+    done
   done
   case "$u" in *.timer) ;; *) return 0 ;; esac
   v="$(systemctl show -p TimersCalendar --value "$u" 2>/dev/null)" || v=UNKNOWN
