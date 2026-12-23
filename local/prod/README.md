@@ -57,6 +57,7 @@ one credential chain for both.
 | `install.sh` | Nilan | `--prepare-volume`, install / `--enable`, `--check [--expect-commit <sha>]`, `--uninstall` |
 | `scripts/iam-keys.sh` | driver | creates the IAM users' access keys straight into `/data/prod/secrets/iam-*.json`; after a `--rotate`, put the new keys into the env files by hand (below) |
 | `scripts/deploy.sh` | Nilan | rolls coord or web to an image on the host (web migrates first), with health check and rollback |
+| `scripts/ws_auth_carrier_tally.py` | Nilan (deploy.sh) | counts web's `ws_auth_carrier` log events; `deploy.sh web` appends the result to `/data/prod/logs/ws-auth-carrier.jsonl` before it replaces the container |
 | `scripts/move-pem-env-to-files.sh` | Nilan (deploy.sh, install.sh) | moves coord's three PEM private keys from `coord.env` into `secrets/coord-keys/` (compose file secrets); `--check` |
 | `scripts/set-compose-env.sh` | Nilan | upserts the image tags, or the tunnel token, in `compose.env` |
 | `scripts/set-pg-password.sh` | Nilan | sets the local `qontinui_user` password from `/data/prod/secrets/generated.json` |
