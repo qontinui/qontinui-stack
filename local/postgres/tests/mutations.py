@@ -441,6 +441,73 @@ MUTATIONS = {
         "    return Check(name, \"UNKNOWN\", text[:600])\n",
         ["test_watchdog_primary.PrimaryWatchdogTest"],
     ),
+    # The nightly logical dump going stale (plan 2026-12-23-devops-the-nightly-logical-dump-...).
+    "watchdog-logical-dump-not-run": (
+        "lib/qpg/watchdog.py",
+        "            checks.append(self._guard(\"logical_dump\", self.check_logical_dump))\n",
+        "            pass\n",
+        ["test_watchdog_primary.PrimaryWatchdogTest"],
+    ),
+    "watchdog-logical-dump-on-subscriber": (
+        "lib/qpg/watchdog.py",
+        "        if not subscriber:\n",
+        "        if True:\n",
+        ["test_watchdog_primary.PrimaryWatchdogTest"],
+    ),
+    "watchdog-logical-dump-no-age-limit": (
+        "lib/qpg/watchdog.py",
+        '"ALERT" if age > limit else "OK"',
+        '"OK"',
+        ["test_watchdog_primary.PrimaryWatchdogTest"],
+    ),
+    "watchdog-logical-dump-none-is-ok": (
+        "lib/qpg/watchdog.py",
+        'Check("logical_dump", "ALERT", f"{path} holds',
+        'Check("logical_dump", "OK", f"{path} holds',
+        ["test_watchdog_primary.PrimaryWatchdogTest"],
+    ),
+    "watchdog-logical-dump-future-counts": (
+        "lib/qpg/watchdog.py",
+        "if at <= now and (newest",
+        "if at < math.inf and (newest",
+        ["test_watchdog_primary.PrimaryWatchdogTest"],
+    ),
+    "watchdog-logical-dump-empty-counts": (
+        "lib/qpg/watchdog.py",
+        " and os.path.getsize(os.path.join(path, name)):",
+        ":",
+        ["test_watchdog_primary.PrimaryWatchdogTest"],
+    ),
+    "watchdog-logical-dump-part-counts": (
+        "lib/qpg/watchdog.py",
+        "_LOGICAL_DUMP.fullmatch(name)",
+        "_LOGICAL_DUMP.match(name)",
+        ["test_watchdog_primary.PrimaryWatchdogTest"],
+    ),
+    "watchdog-logical-dump-pruned-breaks": (
+        "lib/qpg/watchdog.py",
+        "except (ValueError, FileNotFoundError):",
+        "except ValueError:",
+        ["test_watchdog_primary.PrimaryWatchdogTest"],
+    ),
+    "watchdog-logical-dump-default-too-short": (
+        "lib/qpg/watchdog.py",
+        '.strip() or "26"',
+        '.strip() or "1"',
+        ["test_watchdog_primary.PrimaryWatchdogTest"],
+    ),
+    "watchdog-logical-dump-wrong-directory": (
+        "lib/qpg/watchdog.py",
+        'LOGICAL_DUMP_DIR = "/data/prod/backups/logical"',
+        'LOGICAL_DUMP_DIR = "/data/prod/backups"',
+        ["test_watchdog_primary.PrimaryWatchdogTest"],
+    ),
+    "watchdog-logical-dump-dedupes-on-age": (
+        "lib/qpg/watchdog.py",
+        "text, dedupe=newest[1])",
+        "text)",
+        ["test_watchdog_primary.PrimaryWatchdogTest"],
+    ),
     # Phase 3: the primary still opens the subscriber-era publisher connection.
     "watchdog-primary-reads-publisher": (
         "lib/qpg/watchdog.py",

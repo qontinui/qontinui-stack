@@ -6,8 +6,8 @@ an unread signal never passes as healthy.
 
 ``[watchdog] role``: ``subscriber`` (the default; the logical-replication era)
 runs every check below except ``postgres``. ``primary`` (production served
-from this host, no publisher) runs only ``postgres``, ``free_space`` and the
-``archiver`` checks and opens no publisher connection: the subscriber-only
+from this host, no publisher) runs only ``postgres``, ``free_space``,
+``logical_dump`` and the ``archiver`` checks and opens no publisher connection: the subscriber-only
 checks read RDS, which is gone.
 
 Checks:
@@ -37,6 +37,12 @@ Checks:
                       ``free_space_floor_gb`` (30 GB): a full subscriber disk
                       is the likeliest way to stop apply long enough to lose
                       the slot (D4).
+* ``logical_dump``  — primary only: the newest ``qontinui_db-noncoord-<UTC
+                      stamp>.dump`` in ``logical_dump_dir`` (local/prod's
+                      logical-dump.sh, one a night) older than
+                      ``logical_dump_max_age_hours`` (26), or none at all
+                      (an empty file is none), is
+                      an ALERT; a directory that cannot be listed is UNKNOWN.
 * ``archiver``      — with pgBackRest on: ``pg_stat_archiver``'s last failure
                       newer than its last success. A queue-max drop does NOT
                       show here: past ``archive-push-queue-max`` pgBackRest
@@ -96,12 +102,14 @@ from .pg import PgError, lit
 
 GB = 1024 ** 3
 ROLES = ("subscriber", "primary")
+LOGICAL_DUMP_DIR = "/data/prod/backups/logical"  # where local/prod/scripts/logical-dump.sh writes
 # pgBackRest's warning when archive-push-queue-max is exceeded and a segment is
 # dropped instead of archived ("dropped WAL file '<name>' because archive queue
 # exceeded <size>").
 DROPPED_WAL = "dropped WAL file"
 _LOG_TIME = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)")
 _WAL_NAME = re.compile(r"[0-9A-F]{24}")
+_LOGICAL_DUMP = re.compile(r"qontinui_db-noncoord-(\d{8}T\d{6}Z)\.dump")
 
 
 def _run(argv: list[str]) -> subprocess.CompletedProcess:
@@ -482,6 +490,32 @@ class Watchdog:
         band = MAX_RANK if free <= 0 else min(MAX_RANK, int(math.log2(floor / free))) if free < floor else 0
         return Check("free_space", "ALERT" if free < floor else "OK", text,
                      dedupe=f"{path}: below the floor of {floor:.0f} GB", rank=band)
+
+    def check_logical_dump(self) -> Check:
+        path = (self.cfg.get("watchdog", "logical_dump_dir", fallback="") or "").strip() or LOGICAL_DUMP_DIR
+        raw = (self.cfg.get("watchdog", "logical_dump_max_age_hours", fallback="") or "").strip() or "26"
+        try:
+            limit = float(raw)
+        except ValueError:
+            limit = math.nan
+        if not math.isfinite(limit) or limit <= 0:
+            raise ConfigError(f"[watchdog] logical_dump_max_age_hours = {raw}: a finite number of hours over 0")
+        now, newest = self.clock(), None
+        for name in os.listdir(path):
+            m = _LOGICAL_DUMP.fullmatch(name)
+            try:
+                at = datetime.strptime(m[1], "%Y%m%dT%H%M%S%z").timestamp() if m else math.inf
+                # A stamp ahead of the clock proves nothing, and neither does an empty file.
+                if at <= now and (newest is None or at > newest[0]) and os.path.getsize(os.path.join(path, name)):
+                    newest = (at, name)
+            except (ValueError, FileNotFoundError):  # digits that are no date; a file pruned since the listing
+                continue
+        if newest is None:
+            return Check("logical_dump", "ALERT", f"{path} holds no logical dump of the non-coord schemas")
+        age = (now - newest[0]) / 3600
+        text = f"{path}: the newest logical dump is {newest[1]}, {age:.1f} h old (limit {limit:g} h)"
+        # Deduped on the file, not on its age: one gap makes one notice per window.
+        return Check("logical_dump", "ALERT" if age > limit else "OK", text, dedupe=newest[1])
 
     def check_archiver(self) -> list[Check]:
         """Archiving and backups (Phase 3 of plan
@@ -1221,6 +1255,8 @@ class Watchdog:
         else:
             checks.append(self._guard("postgres", self.check_postgres))
         checks.append(self._guard("free_space", self.check_free_space))
+        if not subscriber:
+            checks.append(self._guard("logical_dump", self.check_logical_dump))
         checks += self._archiver_checks()
         if subscriber:
             checks.append(self._guard("replica_identity", self.check_replica_identity))

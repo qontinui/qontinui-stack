@@ -246,6 +246,11 @@ cluster, not a reload) and renders `/etc/pgbackrest/pgbackrest.conf` from one
   then alerts on that unit's failed `Result` until the next backup of that
   kind succeeds. After the maintenance, run the missed unit by hand
   (`systemctl start qontinui-pg-backup-full-repoN.service`).
+- **The nightly logical dump.** With `[watchdog] role = primary` the watchdog's
+  `logical_dump` check alerts when the newest dump in `logical_dump_dir`
+  (written by `local/prod/scripts/logical-dump.sh`) is older than
+  `logical_dump_max_age_hours`, or there is none. The check always runs on a
+  primary, so a host without that dump reports it on every window.
 - **Archiving with one repository down.** With several repositories,
   `archive-push` pushes each WAL segment to all of them. When one cannot be
   reached, the others still receive WAL, but only with `archive-async=y`.
