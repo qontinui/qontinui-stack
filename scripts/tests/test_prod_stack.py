@@ -29,6 +29,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -316,10 +317,160 @@ class Units(unittest.TestCase):
         self.assertIn("data-prod.mount", pulls, lines)
         self.assertIn("postgresql@16-qontinui.service", [v for k, vs in pairs if k == "After" for v in vs], lines)
 
+    def test_the_dump_timer_is_hourly_and_never_mounts_the_volume(self) -> None:
+        t = (PROD / "systemd" / "qontinui-prod-logical-dump.timer").read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r"(?m)^OnCalendar=(.*)$", t), ["*-*-* *:30:00 UTC"])
+        u = (PROD / "systemd" / "qontinui-prod-logical-dump.service").read_text(encoding="utf-8")
+        self.assertRegex(u, r"(?m)^Requisite=.*\bdata-prod\.mount\b")
+        self.assertNotRegex(u, r"(?m)^(Requires|Wants|BindsTo|Upholds)=.*\bdata-prod\.mount\b")
+        self.assertNotRegex(u, r"(?m)^RequiresMountsFor=")
+
+    def test_a_hung_dump_ends_before_the_next_hours_run(self) -> None:
+        u = (PROD / "systemd" / "qontinui-prod-logical-dump.service").read_text(encoding="utf-8")
+        minutes = re.findall(r"(?m)^TimeoutStartSec=(\d+)min$", u)
+        self.assertEqual(len(minutes), 1, u)
+        self.assertTrue(0 < int(minutes[0]) < 60, minutes)
+
     def test_slice_weights(self) -> None:
         s = (PROD / "systemd" / "prod.slice").read_text(encoding="utf-8")
         self.assertRegex(s, r"(?m)^CPUWeight=1000$")
         self.assertRegex(s, r"(?m)^MemoryMin=\d+G$")
+
+
+DUMP_STUBS = {
+    "id": "#!/bin/sh\necho 0\n",
+    "install": '#!/bin/sh\nfor d; do :; done\nmkdir -p "$d"\n',
+    "runuser": '#!/bin/sh\nshift 3\nexec "$@"\n',
+    # Writes part of the file before it fails, as a dump cut short does.
+    "pg_dump": '#!/bin/sh\necho called >> "$T/pg_dump.calls"\nfor f; do :; done\necho DUMP > "$f"\n[ ! -e "$T/cluster_down" ]\n',
+    "pg_restore": '#!/bin/sh\n[ "$1" = -l ] && [ ! -e "$T/unlistable" ] && cat "$2"\n',
+}
+
+
+@unittest.skipIf(os.name == "nt" or shutil.which("bash") is None, "logical-dump.sh runs on Linux (stub PATH, GNU find)")
+class LogicalDump(unittest.TestCase):
+    """logical-dump.sh run for real over stub Postgres tools: it dumps when one is
+    owed, is safe to retry every hour, and never leaves a .dump it could not list.
+
+    Plan 2026-12-23-devops-the-nightly-logical-dump-is-lost-when-its-catch-up-
+    runs-before-postgres-is-up, Phase 2.
+    """
+
+    def setUp(self) -> None:
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t, ignore_errors=True)
+        self.out = self.t / "out"
+        self.out.mkdir()
+        (self.t / "bin").mkdir()
+        for name, text in DUMP_STUBS.items():
+            p = self.t / "bin" / name
+            p.write_text(text, encoding="utf-8", newline="\n")
+            p.chmod(0o755)
+
+    def have(self, *stamps: str) -> None:
+        """Dumps already on disk, oldest first by mtime too."""
+        for i, s in enumerate(stamps):
+            p = self.out / f"qontinui_db-noncoord-{s}.dump"
+            p.write_text("DUMP\n")
+            os.utime(p, (1_700_000_000 + i, 1_700_000_000 + i))
+
+    def part(self, stamp: str, age_hours: float) -> Path:
+        p = self.out / f"qontinui_db-noncoord-{stamp}.dump.part"
+        p.write_text("")
+        at = time.time() - age_hours * 3600
+        os.utime(p, (at, at))
+        return p
+
+    def run_at(self, now: str) -> subprocess.CompletedProcess:
+        env = {"PATH": f"{self.t}/bin:/usr/bin:/bin", "T": str(self.t), "QONTINUI_DUMP_DIR": str(self.out),
+               "QONTINUI_DUMP_NOW": now}
+        return subprocess.run(["bash", str(PROD / "scripts" / "logical-dump.sh")], env=env, capture_output=True,
+                              text=True, timeout=60)
+
+    def dumps(self) -> list[str]:
+        return sorted(p.name[len("qontinui_db-noncoord-"):-len(".dump")] for p in self.out.glob("*.dump"))
+
+    def pg_dump_calls(self) -> int:
+        p = self.t / "pg_dump.calls"
+        return len(p.read_text().splitlines()) if p.exists() else 0
+
+    def assert_dumps(self, now: str) -> None:
+        before = self.dumps()
+        r = self.run_at(now)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.dumps(), sorted([*before, now]))
+        self.assertEqual(list(self.out.glob("*.part")), [])
+
+    def assert_not_due(self, now: str) -> None:
+        before = self.dumps()
+        r = self.run_at(now)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("not due", r.stdout)
+        self.assertEqual((self.dumps(), self.pg_dump_calls()), (before, 0))
+
+    def test_a_dump_after_the_slot_is_enough(self) -> None:
+        self.have("20261222T033512Z", "20261223T034159Z")
+        self.assert_not_due("20261223T233000Z")
+
+    def test_a_dump_before_the_slot_is_not(self) -> None:
+        self.have("20261222T033512Z")
+        self.assert_dumps("20261223T043000Z")
+
+    def test_no_dump_at_all_is_due(self) -> None:
+        self.assert_dumps("20261223T120000Z")
+
+    def test_before_0330_the_slot_is_yesterdays(self) -> None:
+        self.have("20261231T033000Z")
+        self.assert_not_due("20270101T032959Z")
+
+    def test_before_0330_a_missed_yesterday_is_still_owed(self) -> None:
+        self.have("20261231T032959Z")
+        self.assert_dumps("20270101T032959Z")
+
+    def test_exactly_0330_is_todays_slot(self) -> None:
+        self.have("20261222T233000Z")
+        self.assert_dumps("20261223T033000Z")
+
+    def test_a_dump_stamped_on_the_slot_counts(self) -> None:
+        self.have("20261223T033000Z")
+        self.assert_not_due("20261223T043000Z")
+
+    def test_a_future_stamp_does_not_count(self) -> None:
+        self.have("20261222T033512Z", "20270101T033000Z")
+        self.assert_dumps("20261223T043000Z")
+
+    def test_a_down_cluster_fails_and_the_next_run_dumps(self) -> None:
+        (self.t / "cluster_down").touch()
+        r = self.run_at("20261223T042805Z")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(list(self.out.iterdir()), [])
+        (self.t / "cluster_down").unlink()
+        self.assert_dumps("20261223T053000Z")
+
+    def test_an_unlistable_dump_is_never_named_dump(self) -> None:
+        (self.t / "unlistable").touch()
+        r = self.run_at("20261223T043000Z")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.pg_dump_calls(), 1)
+        self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_only_an_old_foreign_part_is_removed(self) -> None:
+        old, young = self.part("20261222T042805Z", 25), self.part("20261223T042805Z", 23)
+        self.assertEqual(self.run_at("20261223T043000Z").returncode, 0)
+        self.assertEqual((old.exists(), young.exists()), (False, True))
+
+    def test_the_newest_14_are_kept(self) -> None:
+        self.have(*[f"202612{d:02d}T033000Z" for d in range(9, 23)])
+        r = self.run_at("20261223T033500Z")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.dumps(), [f"202612{d:02d}T033000Z" for d in range(10, 23)] + ["20261223T033500Z"])
+
+    def test_future_stamps_never_push_out_a_real_dump(self) -> None:
+        future = [f"203001{d:02d}T033000Z" for d in range(1, 15)]
+        self.have("20261222T033000Z", *future)
+        r = self.run_at("20261223T033500Z")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.dumps(), ["20261222T033000Z", "20261223T033500Z", *future])
 
 
 class Scripts(unittest.TestCase):
