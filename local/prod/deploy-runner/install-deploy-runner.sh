@@ -381,7 +381,7 @@ while [ $# -gt 0 ]; do
     --verify-guard) is_service "${2:-}" || die "--verify-guard takes coord, web or stack"; MODE=verify; ONLY=$2; shift ;;
     --render-hook) is_service "${2:-}" || die "--render-hook takes coord, web or stack"; MODE=render; ONLY=$2; shift ;;
     --root-safe) [ -n "${2:-}" ] || die "--root-safe takes a path"; MODE=rootsafe; RS_PATH=$2; shift ;;   # tests
-    -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+    -h|--help) sed -n -e '1d' -e '/^#/!q' -e p "$0"; exit 0 ;;
     *) die "unknown argument $1" ;;
   esac
   shift

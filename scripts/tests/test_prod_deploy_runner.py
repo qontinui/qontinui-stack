@@ -61,6 +61,19 @@ def bash(args: list[str], env: dict[str, str] | None = None, cwd: Path | None = 
 
 
 @unittest.skipIf(BASH is None, "bash not installed")
+class Help(unittest.TestCase):
+    def test_help_prints_the_whole_header(self) -> None:
+        r = subprocess.run([BASH, INSTALLER.as_posix(), "--help"], capture_output=True, encoding="utf-8", timeout=60)
+        header = []
+        for line in INSTALLER.read_text(encoding="utf-8").splitlines()[1:]:
+            if not line.startswith("#"):
+                break
+            header.append(line)
+        self.assertEqual(r.stdout.splitlines(), header)
+        self.assertIn("# Exit: 0 ok", r.stdout)
+
+
+@unittest.skipIf(BASH is None, "bash not installed")
 class Hook(unittest.TestCase):
     rendered: dict[str, str] = {}
 
