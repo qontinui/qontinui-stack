@@ -185,12 +185,24 @@ write_crypttab() {
   tmp="$(mktemp "$CRYPTTAB.XXXXXX")" || die "cannot write beside $CRYPTTAB"
   if [ -e "$CRYPTTAB" ]; then
     # `$a\` ends the last line if the file does not.
-    { cp -p "$CRYPTTAB" "$tmp" && sed -i -e "/^${VOL_MAP}[[:space:]]/d" -e '$a\' "$tmp"; } || { rm -f "$tmp"; die "cannot copy $CRYPTTAB"; }
+    { cp -p "$CRYPTTAB" "$tmp" && sed -i -e "/^${VOL_MAP}[[:space:]]/d" -e "\$a\\" "$tmp"; } || { rm -f "$tmp"; die "cannot copy $CRYPTTAB"; }
   else
     chmod 0644 "$tmp"
   fi
   { echo "$CRYPT_LINE" >> "$tmp" && mv -f "$tmp" "$CRYPTTAB"; } || { rm -f "$tmp"; die "cannot replace $CRYPTTAB"; }
   say "$CRYPTTAB: $CRYPT_LINE"
+}
+
+# key_state: does the boot keyfile open the volume? Prints opens, broken or
+# unknown. --test-passphrase opens nothing, so this is safe on an open volume.
+# cryptsetup exits 2 for a key that fits no slot; any other failure (no memory,
+# busy device) says nothing about the key.
+key_state() {
+  local r=0
+  if [ ! -r "$VOL_IMG" ] || { [ -e "$VOL_KEY" ] && [ ! -r "$VOL_KEY" ]; }; then echo unknown; return 0; fi
+  if [ ! -e "$VOL_KEY" ]; then echo broken; return 0; fi
+  cryptsetup open --test-passphrase --key-file "$VOL_KEY" "$VOL_IMG" >&2 || r=$?
+  case "$r" in 0) echo opens ;; 2) echo broken ;; *) echo unknown ;; esac
 }
 
 prepare_volume() {
@@ -296,6 +308,17 @@ install_all() {
     [ -s "$VOL_MNT/secrets/compose.env" ] || die "no $VOL_MNT/secrets/compose.env yet: provide it before --enable (it must hold COORD_TAG, WEB_TAG, MIGRATOR_TAG, REDIS_PASSWORD, NATS_PASSWORD, S3_ACCESS_KEY, S3_SECRET_KEY, METRICS_TOKEN; deploy.sh updates the tags afterwards)"
     run systemctl enable --now qontinui-prod.service qontinui-prod-logical-dump.timer
   fi
+  # Only root can test the keyfile, and only a deploy runs as root unasked, so
+  # the answer goes in its log: apply.sh prints this script's last 3 lines. Not
+  # a refusal: a lost keyfile breaks the next boot, not the running stack.
+  if [ "$DRY" = 1 ]; then echo "+ (dry-run) test that $VOL_KEY opens $VOL_IMG"
+  else
+    case "$(key_state)" in
+      opens) say "boot unlock: OK, the keyfile opens $VOL_IMG" ;;
+      broken) say "boot unlock: FAIL, the keyfile is missing or does not open $VOL_IMG: the next boot stays locked (README, \"If the volume did not unlock at boot\")" ;;
+      *) say "boot unlock: UNKNOWN, could not test the keyfile on $VOL_IMG (run install.sh --check as root)" ;;
+    esac
+  fi
   say "installed"
 }
 
@@ -310,18 +333,16 @@ check() {
 
   verdict "$VOL_MNT is a mounted dm-crypt volume" "$VOL_MNT is not a mounted dm-crypt volume" volume_ok
   # Five rows, because the file alone proves nothing: systemd must have read it.
-  verdict "$CRYPTTAB has the line this script writes" "$CRYPTTAB does not have the line: $CRYPT_LINE (re-run install.sh)" \
-    grep -qxF "$CRYPT_LINE" "$CRYPTTAB"
+  verdict "$CRYPTTAB has the line this script writes" "$CRYPTTAB does not have the line, or has another for $VOL_MAP beside it (systemd reads the first): $CRYPT_LINE (re-run install.sh)" \
+    eq "$(grep "^${VOL_MAP}[[:space:]]" "$CRYPTTAB" 2>/dev/null || true)" "$CRYPT_LINE"
   verdict "the crypttab generator is installed" "$CRYPT_GEN is missing: nothing reads $CRYPTTAB at boot (install the package systemd-cryptsetup, or re-run install.sh)" \
     test -x "$CRYPT_GEN"
-  # The keyfile is the only unattended way in. --test-passphrase opens nothing,
-  # so this is safe on an open volume.
-  if [ ! -r "$VOL_IMG" ] || { [ -e "$VOL_KEY" ] && [ ! -r "$VOL_KEY" ]; }; then
-    bad "keyfile $VOL_KEY: UNKNOWN, $VOL_IMG or the keyfile is not readable (run --check as root)"
-  else
-    verdict "keyfile $VOL_KEY opens $VOL_IMG" "keyfile $VOL_KEY is missing or does not open $VOL_IMG: the next boot stays locked (README, \"If the volume did not unlock at boot\")" \
-      cryptsetup open --test-passphrase --key-file "$VOL_KEY" "$VOL_IMG"
-  fi
+  # The keyfile is the only unattended way in.
+  case "$(key_state)" in
+    opens) ok "keyfile $VOL_KEY opens $VOL_IMG" ;;
+    broken) bad "keyfile $VOL_KEY is missing or does not open $VOL_IMG: the next boot stays locked (README, \"If the volume did not unlock at boot\")" ;;
+    *) bad "keyfile $VOL_KEY: UNKNOWN, could not test it on $VOL_IMG (run --check as root)" ;;
+  esac
   local st; st="$(systemctl show -p LoadState -p ActiveState "$UNLOCK_UNIT" 2>/dev/null | sort | tr '\n' ' ')" || st=""
   case "$st" in
     "ActiveState="?*" LoadState="?*) ;;
