@@ -64,7 +64,8 @@
 #      the Caddyfile it mounts and by coord's and web's routes answering
 #      through it.
 #   7. On any failure the previous commit is re-installed and every service
-#      this run touched is recreated on it again.
+#      this run touched is recreated on it again. A unit file the previous
+#      commit does not have stays installed (and enabled, if install.sh did it).
 #
 # OUTPUT goes to /data/prod/logs/stack-apply/<time>-<sha12>.log and is printed
 # at the end. INT, TERM, HUP and PIPE are ignored: a cancelled job (or a Ctrl-C
@@ -312,7 +313,8 @@ PY
 # unit_live <unit file of the commit>: 0 only when systemd has loaded exactly
 # that file with no drop-in over it, every WantedBy= of the file (and, for a
 # service, of the timer of the same name, which is active) has its link
-# (install.sh only enables under --enable), and a timer also runs its calendar.
+# (a plain install.sh enables only the late-unlock unit; the logical-dump timer
+# needs --enable), and a timer also runs its calendar.
 # Otherwise 1, with the reason on stdout; an unreadable answer is a reason.
 # LoadState is asked because NeedDaemonReload also reads "no" for a file systemd
 # read and refused (bad-setting).

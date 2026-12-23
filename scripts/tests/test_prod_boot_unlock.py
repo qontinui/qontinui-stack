@@ -59,6 +59,11 @@ case "$*" in
   "show -p LoadState -p ActiveState "*) echo "LoadState=$(load)"; echo "ActiveState=$(cat $T/ctl/active 2>/dev/null || echo inactive)" ;;
   "show -p Before --value "*) cat $T/ctl/before ;;
   "show -p After --value data-prod.mount") cat $T/ctl/after ;;
+  "enable qontinui-prod-late-unlock.service") [ ! -e $T/ctl/no_enable ] && [ -e $T/ctl/reloaded ] && [ -e $T/units/$2 ] && touch $T/ctl/late ;;
+  "disable --now qontinui-prod-late-unlock.service") [ -e $T/units/$3 ] && echo "$*" >> $T/ctl/disabled ;;
+  disable*) echo "$*" >> $T/ctl/disabled ;;
+  start*|restart*) echo "$*" >> $T/ctl/started ;;
+  "is-enabled --quiet qontinui-prod-late-unlock.service") [ -e $T/ctl/late ] ;;
   is-enabled*) exit 1 ;;
   *) echo ;;
 esac""",
@@ -231,12 +236,14 @@ class BootUnlock(unittest.TestCase):
 
     # ---- D2: --check --------------------------------------------------------
     ROWS = ("has the line this script writes", "the crypttab generator is installed",
-            f"{UNIT} is loaded", "the unlock finishes before data-prod.mount mounts", "/prod.luks")
+            f"{UNIT} is loaded", "the unlock finishes before data-prod.mount mounts", "/prod.luks",
+            "qontinui-prod-late-unlock.service enabled")
 
     def healthy(self) -> None:
         self.generator()
         self.crypttab(self.new)
         self.ctl("reloaded", "")
+        self.ctl("late", "")
 
     def check_fails_only(self, row: int, says: str) -> None:
         out = self.run_it("--check").stdout
@@ -318,6 +325,58 @@ class BootUnlock(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         for row in (f"FAIL {UNIT}: UNKNOWN", "FAIL unlock ordering: UNKNOWN"):
             self.assertIn(row, r.stdout)
+
+    # ---- D3: the late unlock (Phase 2) --------------------------------------
+    def test_install_enables_the_late_unlock_unit_and_never_starts_it(self) -> None:
+        self.assert_installed(self.run_it())
+        self.assertTrue((self.t / "ctl/late").exists())   # the stub takes a bare `enable`, after the reload, only
+        self.assertFalse((self.t / "ctl/started").exists())
+
+    def test_an_install_that_cannot_enable_it_fails(self) -> None:
+        self.ctl("no_enable", "")
+        r = self.run_it()
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("could not enable qontinui-prod-late-unlock.service", r.stderr)
+
+    def test_uninstall_disables_it_before_removing_it(self) -> None:
+        self.assert_installed(self.run_it())
+        self.assertEqual(self.run_it("--uninstall").returncode, 0)
+        # the stub records this disable only while the unit file still exists
+        self.assertIn("disable --now qontinui-prod-late-unlock.service", (self.t / "ctl/disabled").read_text())
+        self.assertFalse((self.t / "units/qontinui-prod-late-unlock.service").exists())
+
+    def test_check_fails_when_it_is_not_enabled(self) -> None:
+        self.healthy()
+        (self.t / "ctl/late").unlink()
+        self.check_fails_only(5, "is not enabled, or systemctl did not answer")
+
+
+class LateUnlockUnit(unittest.TestCase):
+    """The unit's shape. Why it has no other key: the unit's own header, and D3 of
+    the plan."""
+
+    DIR = REPO / "local/prod/systemd"
+
+    def keys(self, name: str) -> list[tuple[str, str]]:
+        lines = (self.DIR / name).read_text(encoding="utf-8").splitlines()
+        return [tuple(x.split("=", 1)) for x in lines if "=" in x and not x.startswith("#")]
+
+    def test_only_the_device_pulls_it_in_and_it_pulls_in_nothing(self) -> None:
+        keys = self.keys("qontinui-prod-late-unlock.service")
+        self.assertEqual([v for k, v in keys if k == "WantedBy"], [r"dev-mapper-qontinui\x2dprod.device"])
+        self.assertEqual({k for k, _ in keys}, {"Description", "After", "ConditionPathExists", "Type", "ExecStart",
+                                                "WantedBy"})
+        self.assertIn(("Type", "oneshot"), keys)
+
+    def test_it_starts_only_enabled_units(self) -> None:
+        run = dict(self.keys("qontinui-prod-late-unlock.service"))["ExecStart"]
+        self.assertRegex(run, r'if systemctl is-enabled --quiet "\$\$u"; then systemctl start --no-block "\$\$u"; fi')
+
+    def test_nothing_hangs_a_want_on_the_mount(self) -> None:
+        for p in self.DIR.rglob("*"):
+            if p.is_file():
+                self.assertNotIn("data-prod.mount.d", p.as_posix())
+                self.assertNotRegex(p.read_text(encoding="utf-8"), r"(?m)^(WantedBy|RequiredBy|UpheldBy)=.*data-prod\.mount")
 
 
 if __name__ == "__main__":

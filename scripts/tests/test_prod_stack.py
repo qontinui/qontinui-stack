@@ -314,15 +314,16 @@ class Units(unittest.TestCase):
         pulls = [v for k, vs in pairs if k in ("Requires", "BindsTo", "Wants", "Requisite", "PartOf", "Upholds")
                  for v in vs]
         self.assertNotIn("postgresql@16-qontinui.service", pulls, lines)
-        self.assertIn("data-prod.mount", pulls, lines)
+        self.assertNotIn("data-prod.mount", pulls, lines)
+        self.assertIn("AssertPathIsMountPoint=/data/prod", lines)
         self.assertIn("postgresql@16-qontinui.service", [v for k, vs in pairs if k == "After" for v in vs], lines)
 
     def test_the_dump_timer_is_hourly_and_never_mounts_the_volume(self) -> None:
         t = (PROD / "systemd" / "qontinui-prod-logical-dump.timer").read_text(encoding="utf-8")
         self.assertEqual(re.findall(r"(?m)^OnCalendar=(.*)$", t), ["*-*-* *:30:00 UTC"])
         u = (PROD / "systemd" / "qontinui-prod-logical-dump.service").read_text(encoding="utf-8")
-        self.assertRegex(u, r"(?m)^Requisite=.*\bdata-prod\.mount\b")
-        self.assertNotRegex(u, r"(?m)^(Requires|Wants|BindsTo|Upholds)=.*\bdata-prod\.mount\b")
+        # Requisite= too: started on an unmounted volume it was measured mounting it.
+        self.assertNotRegex(u, r"(?m)^(Requires|Requisite|Wants|BindsTo|Upholds)=.*\bdata-prod\.mount\b")
         self.assertNotRegex(u, r"(?m)^RequiresMountsFor=")
 
     def test_a_hung_dump_ends_before_the_next_hours_run(self) -> None:
