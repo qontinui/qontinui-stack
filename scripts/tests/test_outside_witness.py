@@ -23,6 +23,7 @@ import io
 import json
 import re
 import tempfile
+import time
 import unittest
 from pathlib import Path, PurePosixPath
 from unittest import mock
@@ -253,9 +254,65 @@ class Delay(unittest.TestCase):
 
 
 class Drill(unittest.TestCase):
+    def setUp(self) -> None:
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.home = Path(td.name) / "installed"
+
+    def _check(self) -> tuple[int, str]:
+        m = _load()
+        m.home = lambda: self.home
+        m.run_cmd = lambda *a, **k: (0, "Running")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            return m.main(["check"]), out.getvalue()
+
+    def test_check_fails_until_a_notification_is_accepted(self) -> None:
+        self.home.mkdir()
+        (self.home / "outside_witness.py").write_text(SCRIPT.read_text(encoding="utf-8"), encoding="utf-8")
+        W.record(self.home, {"slot": time.time(), "done": time.time(), "coord": "up"}, time.time())
+        rc, out = self._check()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("never tried", out)
+        self._drill("refused: exit 3")
+        rc, out = self._check()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("refused: exit 3", out)
+        self._drill("accepted")
+        self.assertEqual(self._check()[0], 0)
+
+    def test_an_unreadable_outcome_is_unknown_and_fails_check(self) -> None:
+        self.home.mkdir()
+        (self.home / "outside_witness.py").write_text(SCRIPT.read_text(encoding="utf-8"), encoding="utf-8")
+        W.record(self.home, {"slot": time.time(), "done": time.time(), "coord": "up"}, time.time())
+        for text in ("not json", "[]", "{}"):
+            (self.home / "notify.json").write_text(text, encoding="utf-8")
+            rc, out = self._check()
+            self.assertEqual(rc, 1, out)
+            self.assertIn("notify  unknown", out)
+
+    def test_a_drill_whose_outcome_cannot_be_kept_still_reports_it(self) -> None:
+        self.home.mkdir()
+        (self.home / "notify.json").mkdir()     # the write onto it is refused
+        self.assertEqual(self._drill("accepted")[0], 0)
+
+    def test_a_drill_where_nothing_is_installed_creates_nothing(self) -> None:
+        self._drill("accepted")
+        self.assertFalse(self.home.exists())
+
+    def test_the_loop_keeps_a_refused_notification_for_check(self) -> None:
+        self.home.mkdir()
+        held: dict = {}
+        for i in range(3):
+            W.tick(self.home, T0 + 60 * i, _args(), held, clock=lambda i=i: T0 + 60 * i,
+                   prober=lambda u: {"coord": "down"}, notifier=lambda *a: "refused: exit 3")
+        kept = json.loads((self.home / "notify.json").read_text(encoding="utf-8"))
+        self.assertEqual((kept["outcome"], kept["drill"]), ("down: refused: exit 3", False))
+
     def _drill(self, answer: str, coord: str = "down") -> tuple[int, list]:
         """The real drill on a clock that only sleep() moves."""
         m = _load()
+        m.home = lambda: self.home
         t = [float(T0)]
         sent: list = []
         m.time = type("T", (), {"time": staticmethod(lambda: t[0]),
