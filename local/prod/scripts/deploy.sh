@@ -85,6 +85,13 @@
 # for web the same for qontinui-prod-migrator. Dangling images and build cache
 # older than 72 h are pruned. All of it is best-effort: it never changes the
 # exit code, and an image a container still uses is never removed.
+#
+# WS AUTH CARRIERS. Replacing web's container discards its log, and with it the
+# per-connect `ws_auth_carrier` events that say whether any client still puts a
+# token in a WebSocket URL. So before web moves, their counts are appended to
+# /data/prod/logs/ws-auth-carrier.jsonl (ws_auth_carrier_tally.py). Best-effort,
+# bounded at 60 s: it never changes the exit code. What the old container logs
+# after that point, and what a rolled-back container logged, is not counted.
 set -euo pipefail
 set -E   # the ERR trap below also covers functions
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -131,6 +138,15 @@ healthy() {
   return 1
 }
 log() { printf '%s %s %s %s -> %s %s\n' "$(date -u +%FT%TZ)" "$svc" "$1" "${prev:-none}" "$tag" "${2:-}" >> "$LOGDIR/deploys.log"; }
+
+# keep_carrier_tally: append the running web container's ws_auth_carrier counts.
+# Nothing is appended unless the whole log was read.
+keep_carrier_tally() {
+  local line
+  line="$(timeout -k 5 60 docker logs -t qontinui-prod-web 2>&1 \
+    | python3 "$here/ws_auth_carrier_tally.py" "${prev:-unknown}" 2>>"$LOGDIR/deploy-web.out")" || return 1
+  printf '%s\n' "$line" >> "$LOGDIR/ws-auth-carrier.jsonl"
+}
 
 # rollback <reason>: put the previous tag back and exit 3 (healthy) or 1.
 # Runs with every signal ignored and errexit off: it must finish.
@@ -242,6 +258,7 @@ if [ "$svc" = web ]; then
     log migrate-failed; echo "deploy: migration failed; web not changed" >&2 || true; exit 1
   fi
   phase=migrated
+  keep_carrier_tally || echo "deploy: ws_auth_carrier counts not kept (reason in $LOGDIR/deploy-web.out)" >&2 || true
   # A job cancelled during the migration is caught here, before web moves.
   echo "deploy: migration done; switching $svc to $tag" || reader_gone
 fi
