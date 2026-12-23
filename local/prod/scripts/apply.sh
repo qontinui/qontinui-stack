@@ -53,7 +53,8 @@
 #      restarts (systemd/, deploy-runner/, backup/) -- is NAMED (exit 8). The
 #      two logical-dump units are the exception: install.sh's copy and
 #      daemon-reload are all they need, so after step 6 each is dropped from
-#      that list when unit_live proves the host runs the commit's file.
+#      that list when unit_live proves the host runs the commit's file (and
+#      has it enabled: nothing on this path enables a unit).
 #   5. install.sh from the clone, then both --expect-commit rows must be OK.
 #   6. Each changed service in turn, under the deploy lock: coord and web via
 #      deploy.sh on their CURRENT tag (web also runs `alembic upgrade head`, as
@@ -305,17 +306,22 @@ PY
 }
 
 # unit_live <unit file of the commit>: 0 only when systemd has loaded exactly
-# that file with no drop-in over it, and for a timer also runs its calendar.
+# that file with no drop-in over it, every WantedBy= of the file has its link
+# (install.sh only enables under --enable), and a timer also runs its calendar.
 # Otherwise 1, with the reason on stdout; an unreadable answer is a reason.
 # LoadState is asked because NeedDaemonReload also reads "no" for a file systemd
 # read and refused (bad-setting).
 unit_live() {
-  local u="${1##*/}" v want got p
+  local u="${1##*/}" v want got p t wants
   cmp -s "$1" "$UNITDIR/$u" || { echo "$UNITDIR/$u differs from the commit's file"; return 1; }
   for p in LoadState=loaded NeedDaemonReload=no DropInPaths= ActiveState=active; do
     case "$p:$u" in ActiveState*.service) continue ;; esac   # a oneshot: inactive between runs
     v="$(systemctl show -p "${p%%=*}" --value "$u" 2>/dev/null)" || v=UNKNOWN
     [ "$v" = "${p#*=}" ] || { echo "${p%%=*} reads '$v'"; return 1; }
+  done
+  read -ra wants <<<"$(sed -n 's/^WantedBy=//p' "$1" | tr '\n' ' ')"
+  for t in "${wants[@]+"${wants[@]}"}"; do
+    [ -L "$UNITDIR/$t.wants/$u" ] || { echo "not enabled: no $t.wants/$u link"; return 1; }
   done
   case "$u" in *.timer) ;; *) return 0 ;; esac
   v="$(systemctl show -p TimersCalendar --value "$u" 2>/dev/null)" || v=UNKNOWN

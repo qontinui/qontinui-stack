@@ -911,16 +911,23 @@ class StackLaneUnits(unittest.TestCase):
         (t / "repo/local/prod/docker-compose.yml").write_text("services: {}\n")
         self.git("init", "-q", "-b", "main")
         self.unit(self.SVC, "[Service]\nExecStart=/old\n")
-        self.unit(self.TIMER, f"[Timer]\nOnCalendar={self.OLD_CAL}\n")
+        self.unit(self.TIMER, self.timer(self.OLD_CAL))
         self.unit("prod.slice", "[Slice]\n")
         self.old = self.commit()
         (t / "opt" / "INSTALLED_FROM").write_text(self.old + "\n")
         (t / "data" / "stack-applied").write_text(self.old + "\n")
         shutil.copytree(t / "repo/local/prod/systemd", t / "units", dirs_exist_ok=True)
+        (t / "units" / "timers.target.wants").mkdir()
+        self.link = t / "units" / "timers.target.wants" / self.TIMER
+        self.link.symlink_to(t / "units" / self.TIMER)
 
     def git(self, *args: str) -> str:
         cmd = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-C", str(self.t / "repo"), *args]
         return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout.strip()
+
+    @staticmethod
+    def timer(calendar: str, wanted_by: str = "timers.target") -> str:
+        return f"[Timer]\nOnCalendar={calendar}\n[Install]\nWantedBy={wanted_by}\n"
 
     def unit(self, name: str, text: str) -> None:
         (self.t / "repo/local/prod/systemd" / name).write_text(text)
@@ -932,7 +939,7 @@ class StackLaneUnits(unittest.TestCase):
 
     def change_both(self) -> str:
         self.unit(self.SVC, "[Service]\nExecStart=/new\n")
-        self.unit(self.TIMER, f"[Timer]\nOnCalendar={self.NEW_CAL}\n")
+        self.unit(self.TIMER, self.timer(self.NEW_CAL))
         return self.commit()
 
     def says(self, unit: str, prop: str, value: str) -> None:
@@ -966,6 +973,14 @@ class StackLaneUnits(unittest.TestCase):
     def test_inactive_timer_stays_pending(self) -> None:
         self.says(self.TIMER, "ActiveState", "inactive")
         self.assert_pending(self.change_both(), self.TIMER)
+
+    def test_a_disabled_timer_stays_pending(self) -> None:
+        self.link.unlink()
+        self.assert_pending(self.change_both(), self.TIMER)
+
+    def test_a_new_wanted_by_stays_pending(self) -> None:
+        self.unit(self.TIMER, self.timer(self.OLD_CAL, "timers.target\nWantedBy=multi-user.target"))
+        self.assert_pending(self.commit(), self.TIMER)
 
     def test_old_loaded_calendar_stays_pending(self) -> None:
         self.says(self.TIMER, "TimersCalendar", f"{{ OnCalendar={self.OLD_CAL} ; next_elapse=Thu 2026-12-24 03:30:00 UTC }}")
