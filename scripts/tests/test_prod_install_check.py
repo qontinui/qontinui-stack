@@ -143,6 +143,18 @@ class ExpectCommit(unittest.TestCase):
         self.assertEqual(res.returncode, 2)
         self.assertIn("--expect-commit is a --check option", res.stderr)
 
+    def test_help_prints_the_whole_header(self) -> None:
+        script = self.clone / "local/prod/install.sh"
+        res = subprocess.run(["bash", str(script), "--help"], capture_output=True, encoding="utf-8",
+                             timeout=60, check=False)
+        header = []
+        for line in script.read_text(encoding="utf-8").splitlines()[1:]:
+            if not line.startswith("#"):
+                break
+            header.append(line)
+        self.assertEqual(res.stdout.splitlines(), header)
+        self.assertIn("# Exit codes:", res.stdout)
+
 
 class InstallerStamp(unittest.TestCase):
     """install_all writes the stamp into the tree it swaps in (read as text:

@@ -36,6 +36,12 @@
 #   install.sh --uninstall [--dry-run] remove the units and /opt/qontinui-prod;
 #                                     never touches /data/prod, the volume or data
 #
+# Boot unlock: the install (with or without --enable) and --prepare-volume both
+# install the package systemd-cryptsetup when its crypttab generator is missing,
+# and write the volume's /etc/crypttab line, replacing only the line an earlier
+# version of this script wrote. --check's keyfile row needs root, like the
+# runner rows.
+#
 # Exit codes: 0 ok; 1 --check found a failure; 2 usage/precondition refused
 # (including an --expect-commit this clone cannot resolve).
 set -euo pipefail
@@ -81,7 +87,7 @@ while [ $# -gt 0 ]; do
     --expect-commit) [ -n "${2:-}" ] || { echo "install.sh: --expect-commit needs a sha" >&2; exit 2; }; EXPECT="$2"; shift ;;
     --uninstall) MODE=uninstall ;;
     --prepare-volume) MODE=volume; if [ "${2:-}" ] && [ "${2#-}" = "$2" ]; then VOL_GB="$2"; shift; fi ;;
-    -h|--help) sed -n '2,40p' "$0"; exit 0 ;;
+    -h|--help) sed -n -e '1d' -e '/^#/!q' -e p "$0"; exit 0 ;;
     *) echo "install.sh: unknown argument $1" >&2; exit 2 ;;
   esac
   shift
