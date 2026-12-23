@@ -462,6 +462,8 @@ def cmd_install(a) -> int:
             print(f"REFUSED: no {pythonw}; without it every reading would open a console window. Nothing written.")
             return 2
     write_atomic(script, Path(__file__).read_text(encoding="utf-8"))
+    if a.notify == "off":       # an old refusal is about an alarm no longer armed
+        (d / "notify.json").unlink(missing_ok=True)
     if WINDOWS:
         powershell(f"Stop-ScheduledTask -TaskName '{TASK}' -ErrorAction SilentlyContinue")
         rc, out = powershell(render_task(pythonw, script, loop_args(a)))

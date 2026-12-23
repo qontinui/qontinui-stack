@@ -102,6 +102,16 @@ class EntryPoints(unittest.TestCase):
         self.assertIn("systemctl --user restart qontinui-outside-witness.service ", ran)
         self.assertIn('outside_witness.py" "run"', text)
 
+    def test_install_with_notify_off_forgets_an_old_refusal(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            kept = Path(td, "qontinui", "outside-witness", "notify.json")
+            kept.parent.mkdir(parents=True)
+            kept.write_text("{}")
+            self.assertEqual(self._main(["install"], td, windows=False)[0], 0)
+            self.assertTrue(kept.exists())
+            self.assertEqual(self._main(["install", "--notify", "off"], td, windows=False)[0], 0)
+            self.assertFalse(kept.exists())
+
     def test_install_on_the_rack_changes_nothing(self) -> None:
         for windows in (False, True):
             with tempfile.TemporaryDirectory() as td:
