@@ -140,6 +140,7 @@ class BindsAndDelivery(unittest.TestCase):
             self.assertIn("Slice=substrate-probes.slice", body, unit)
 
 
+@unittest.skipIf(os.name == "nt", "install.sh runs on Linux; `bash` here may be WSL's")
 class ProberOutlivesTheTarget(unittest.TestCase):
     """The base's watcher stops substrate.target many times a day. Gatus and its
     heartbeat must not be tied to it; what needs VictoriaMetrics must be."""
@@ -288,6 +289,7 @@ class DeadMan(unittest.TestCase):
             v = json.loads((Path(td) / "out" / "verdict.json").read_text()) if r.returncode == 0 else {}
             return r.returncode, v
 
+    @unittest.skipIf(os.name == "nt", "the step runs on a Linux runner; `bash` here may be WSL's")
     def test_never_fails_and_never_reads_silence_as_up(self) -> None:
         def at(delta: int) -> str:
             t = _dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(seconds=delta)
@@ -306,6 +308,7 @@ class DeadMan(unittest.TestCase):
             self.assertEqual(v["coord"], "down", hb)
             self.assertEqual(v["heartbeat"], want, hb)
 
+    @unittest.skipIf(os.name == "nt", "the step runs on a Linux runner; `bash` here may be WSL's")
     def test_a_queued_run_judges_the_heartbeat_at_its_creation(self) -> None:
         # Run 51215672600: created 01:10Z, ran 02:21Z, and called a heartbeat that
         # was 8 minutes old at creation "stale" by an hour and a quarter.
