@@ -849,6 +849,7 @@ if [ "${1:-}" = --check ]; then
   exit 0
 fi
 git -C "$R" rev-parse HEAD > "$T/opt/INSTALLED_FROM"
+mkdir -p "$T/opt/local/prod" && cp -r "$R/local/prod/deploy-runner" "$T/opt/local/prod/"
 [ -e "$T/keep_units" ] || cp "$R"/local/prod/systemd/* "$T/units/"
 """
 
@@ -885,26 +886,30 @@ class StackLaneUnits(unittest.TestCase):
     TIMER = "qontinui-prod-logical-dump.timer"
     OLD_CAL = "*-*-* 03:30:00 UTC"
     NEW_CAL = "*-*-* *:30:00 UTC"
+    RUNNER_DIR = "local/prod/deploy-runner"
 
     write = staticmethod(DeployBehaviour.write)
 
     def setUp(self) -> None:
         self.t = t = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, t, ignore_errors=True)
-        for d in ("bin", "opt", "units", "ctl", "data", "repo/local/prod/systemd"):
+        for d in ("bin", "opt", "units", "ctl", "data", "lib", "repo/local/prod/systemd", f"repo/{self.RUNNER_DIR}"):
             (t / d).mkdir(parents=True)
+        self.runner_copy = t / "lib" / "install-deploy-runner.sh"
         src = APPLY.read_text(encoding="utf-8")
         for old, new in (("\nPATH=/usr/local/sbin:", f"\nPATH={t}/bin:/usr/local/sbin:"),
                          ("\nOPT=/opt/qontinui-prod\n", f"\nOPT={t}/opt\n"),
                          ("\nLOCK=/run/qontinui-stack-apply.lock\n", f"\nLOCK={t}/apply.lock\n"),
                          ("\nDEPLOY_LOCK=/run/qontinui-prod-deploy.lock\n", f"\nDEPLOY_LOCK={t}/deploy.lock\n"),
                          ("\nUNITDIR=/etc/systemd/system\n", f"\nUNITDIR={t}/units\n"),
+                         ("\nRUNNER_LIB=/usr/local/lib/qontinui-prod-deploy\n", f"\nRUNNER_LIB={t}/lib\n"),
                          ("\nREMOTE=https://github.com/qontinui/qontinui-stack.git\n", f"\nREMOTE={t}/repo\n")):
             self.assertEqual(src.count(old), 1, old)
             src = src.replace(old, new)
         self.write(t / "apply.sh", src.replace("/data/prod/", f"{t}/data/"))
         self.write(t / "bin" / "id", "#!/bin/sh\necho 0\n")
         self.write(t / "bin" / "docker", "#!/bin/sh\necho '{\"services\": {}}'\n")
+        self.write(t / "bin" / "chown", f"#!/bin/sh\n[ ! -e {t}/ctl/no_chown ] || exit 1\necho \"$1\" >> {t}/chowned\n")
         self.write(t / "bin" / "systemctl", SYSTEMCTL_STUB.replace("__T__", str(t)))
         (t / "data" / "SERVING").touch()
         self.write(t / "repo/local/prod/install.sh", STACK_INSTALL_STUB.replace("__T__", str(t)))
@@ -913,7 +918,10 @@ class StackLaneUnits(unittest.TestCase):
         self.unit(self.SVC, "[Service]\nExecStart=/old\n")
         self.unit(self.TIMER, self.timer(self.OLD_CAL))
         self.unit("prod.slice", "[Slice]\n")
+        self.installer("old")
+        self.hook("old")
         self.old = self.commit()
+        shutil.copy(t / "repo" / self.RUNNER_DIR / "install-deploy-runner.sh", self.runner_copy)
         (t / "opt" / "INSTALLED_FROM").write_text(self.old + "\n")
         (t / "data" / "stack-applied").write_text(self.old + "\n")
         shutil.copytree(t / "repo/local/prod/systemd", t / "units", dirs_exist_ok=True)
@@ -932,6 +940,20 @@ class StackLaneUnits(unittest.TestCase):
     def unit(self, name: str, text: str) -> None:
         (self.t / "repo/local/prod/systemd" / name).write_text(text)
 
+    def installer(self, version: str) -> None:
+        """A stub installer whose --check, like the real one, compares the runner
+        units' copy with itself; $T/ctl/check_rc makes another row fail."""
+        self.write(self.t / "repo" / self.RUNNER_DIR / "install-deploy-runner.sh", f"""#!/usr/bin/env bash
+# {version}
+[ "$*" = --check ] || exit 99
+echo "OK   some row"; echo "DRIFT a row that does not fail"
+cmp -s "$0" {self.t}/lib/install-deploy-runner.sh || {{ echo "FAIL the copy differs"; exit 1; }}
+if [ -e {self.t}/ctl/check_rc ]; then echo "FAIL another row"; exit "$(cat {self.t}/ctl/check_rc)"; fi
+""")
+
+    def hook(self, text: str) -> None:
+        (self.t / "repo" / self.RUNNER_DIR / "job-started.sh").write_text(text + "\n")
+
     def commit(self) -> str:
         self.git("add", "-A")
         self.git("commit", "-q", "-m", "x")
@@ -945,17 +967,19 @@ class StackLaneUnits(unittest.TestCase):
     def says(self, unit: str, prop: str, value: str) -> None:
         (self.t / "ctl" / f"{unit}.{prop}").write_text(value + "\n")
 
-    def assert_applied(self, sha: str) -> None:
+    def assert_applied(self, sha: str) -> str:
         r = subprocess.run([BASH, str(self.t / "apply.sh"), sha], capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual((self.t / "data" / "stack-applied").read_text().strip(), sha)
         self.assertFalse((self.t / "data" / "stack-pending").exists())
+        return r.stdout
 
-    def assert_pending(self, sha: str, *units: str) -> None:
+    def assert_pending(self, sha: str, *units: str, under: str = "local/prod/systemd") -> str:
         r = subprocess.run([BASH, str(self.t / "apply.sh"), sha], capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 8, r.stdout + r.stderr)
-        self.assertIn("\nPENDING " + " ".join("host:local/prod/systemd/" + u for u in units) + "\n", r.stdout)
+        self.assertIn("\nPENDING " + " ".join(f"host:{under}/{u}" for u in units) + "\n", r.stdout)
         self.assertEqual((self.t / "data" / "stack-applied").read_text().strip(), self.old)
+        return r.stdout
 
     def test_both_units_live_completes_the_deploy(self) -> None:
         self.assert_applied(self.change_both())
@@ -1056,6 +1080,77 @@ class StackLaneUnits(unittest.TestCase):
         (self.t / "ctl" / f"{self.TIMER}.ActiveState").unlink()
         (self.t / "repo" / "README.md").write_text("later\n")
         self.assert_applied(self.commit())
+
+    # deploy-runner/install-deploy-runner.sh: plan 2026-12-17-ccfg-scheduled-lints-
+    # ui-bridge-version-and-runner-size-class-red, Phase 4.
+
+    def test_an_installer_change_reaches_the_copy_the_units_run(self) -> None:
+        self.installer("new")
+        out = self.assert_applied(self.commit())
+        self.assertIn("INFO   DRIFT a row that does not fail\n", out)
+        self.assertNotIn("some row", out)
+        self.assertIn("# new\n", self.runner_copy.read_text())
+        self.assertEqual(self.runner_copy.stat().st_mode & 0o777, 0o755)
+        self.assertEqual((self.t / "chowned").read_text(), "root:root\n")
+        self.assertEqual([p.name for p in (self.t / "lib").iterdir()], [self.runner_copy.name])
+
+    def test_an_installer_whose_check_fails_stays_pending_and_is_put_back(self) -> None:
+        self.installer("new")
+        sha = self.commit()
+        for rc in (1, 3, 4):   # a FAIL row, UNKNOWN, not installed
+            with self.subTest(rc):
+                (self.t / "ctl" / "check_rc").write_text(f"{rc}\n")
+                out = self.assert_pending(sha, "install-deploy-runner.sh", under=self.RUNNER_DIR)
+                self.assertIn(f"--check exits {rc}\n", out)
+                self.assertIn("FAIL another row", out)
+                self.assertNotIn("OK   some row", out)
+                self.assertIn("# old\n", self.runner_copy.read_text())
+                self.assertEqual(self.runner_copy.stat().st_mode & 0o777, 0o755)
+
+    def test_a_copy_that_cannot_be_replaced_stays_pending_and_whole(self) -> None:
+        (self.t / "ctl" / "no_chown").touch()
+        self.installer("new")
+        out = self.assert_pending(self.commit(), "install-deploy-runner.sh", under=self.RUNNER_DIR)
+        self.assertIn("could not be replaced\n", out)
+        self.assertIn("# old\n", self.runner_copy.read_text())
+        self.assertEqual([p.name for p in (self.t / "lib").iterdir()], [self.runner_copy.name])
+
+    def test_a_copy_that_cannot_be_put_back_is_said(self) -> None:
+        self.installer("new")
+        with (self.t / "repo" / self.RUNNER_DIR / "install-deploy-runner.sh").open("a") as f:
+            f.write(f"touch {self.t}/ctl/no_chown; exit 1\n")
+        out = self.assert_pending(self.commit(), "install-deploy-runner.sh", under=self.RUNNER_DIR)
+        self.assertIn("could NOT be put back", out)
+
+    def test_the_installers_check_is_bounded(self) -> None:
+        self.assertIn('out="$(timeout -k 10 300 "$src" --check 2>&1)"', APPLY.read_text(encoding="utf-8"))
+
+    def test_a_host_without_the_copy_is_not_given_one(self) -> None:
+        self.runner_copy.unlink()
+        self.installer("new")
+        self.assert_pending(self.commit(), "install-deploy-runner.sh", under=self.RUNNER_DIR)
+        self.assertFalse(self.runner_copy.exists())
+
+    def test_a_symlinked_copy_is_not_followed(self) -> None:
+        target = self.t / "elsewhere"
+        self.runner_copy.rename(target)
+        self.runner_copy.symlink_to(target)
+        self.installer("new")
+        self.assert_pending(self.commit(), "install-deploy-runner.sh", under=self.RUNNER_DIR)
+        self.assertIn("# old\n", target.read_text())
+
+    def test_a_hook_change_stays_pending(self) -> None:
+        self.hook("new")
+        self.assert_pending(self.commit(), "job-started.sh", under=self.RUNNER_DIR)
+
+    def test_a_carried_installer_is_dropped_once_its_check_passes(self) -> None:
+        (self.t / "ctl" / "check_rc").write_text("1\n")
+        self.installer("new")
+        self.assert_pending(self.commit(), "install-deploy-runner.sh", under=self.RUNNER_DIR)
+        (self.t / "ctl" / "check_rc").unlink()
+        (self.t / "repo" / "README.md").write_text("later\n")
+        self.assert_applied(self.commit())
+        self.assertIn("# new\n", self.runner_copy.read_text())
 
 
 if __name__ == "__main__":
