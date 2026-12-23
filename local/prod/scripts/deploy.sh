@@ -90,8 +90,10 @@
 # per-connect `ws_auth_carrier` events that say whether any client still puts a
 # token in a WebSocket URL. So before web moves, their counts are appended to
 # /data/prod/logs/ws-auth-carrier.jsonl (ws_auth_carrier_tally.py). Best-effort,
-# bounded at 60 s: it never changes the exit code. What the old container logs
-# after that point, and what a rolled-back container logged, is not counted.
+# bounded at about 65 s: it never changes the exit code. What the old container
+# logs after that point, and what a rolled-back container logged, is not counted.
+# A deploy that leaves the container in place counts it again next time: lines
+# with the same `container` are cumulative, so read only the last of them.
 set -euo pipefail
 set -E   # the ERR trap below also covers functions
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -142,9 +144,17 @@ log() { printf '%s %s %s %s -> %s %s\n' "$(date -u +%FT%TZ)" "$svc" "$1" "${prev
 # keep_carrier_tally: append the running web container's ws_auth_carrier counts.
 # Nothing is appended unless the whole log was read.
 keep_carrier_tally() {
-  local line
-  line="$(timeout -k 5 60 docker logs -t qontinui-prod-web 2>&1 \
-    | python3 "$here/ws_auth_carrier_tally.py" "${prev:-unknown}" 2>>"$LOGDIR/deploy-web.out")" || return 1
+  local cid line rc=0
+  cid="$(docker inspect -f '{{.Id}}' qontinui-prod-web 2>/dev/null)" || rc=$?
+  if [ "$rc" = 0 ]; then
+    line="$(timeout -k 5 60 docker logs -t "$cid" 2>&1 \
+      | python3 "$here/ws_auth_carrier_tally.py" "${prev:-unknown}" "${cid:0:12}" 2>>"$LOGDIR/deploy-web.out")" || rc=$?
+  fi
+  if [ "$rc" != 0 ]; then
+    # Never docker's own output: it can hold log lines.
+    echo "deploy: ws_auth_carrier tally failed, exit $rc (124 or 137: docker logs ran past 60 s)" >>"$LOGDIR/deploy-web.out"
+    return 1
+  fi
   printf '%s\n' "$line" >> "$LOGDIR/ws-auth-carrier.jsonl"
 }
 
