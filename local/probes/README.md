@@ -51,7 +51,7 @@ units as usual and reads `unknown` (exit 4), not a fault, for the stopped ones.
 ```bash
 python3 local/probes/outside/outside_witness.py probe       # one reading, nothing written
 python3 local/probes/outside/outside_witness.py install     # refuses on nilan and nawa
-python3 local/probes/outside/outside_witness.py check
+python3 local/probes/outside/outside_witness.py check       # fails while the last notification tried was not accepted
 python3 local/probes/outside/outside_witness.py drill       # the notification path, against
                                                             # a name that never answers
 python3 local/probes/outside/outside_witness.py reading     # delays over the last 7 days
