@@ -41,7 +41,7 @@ STUBS = {
     "docker": "echo 172.30.0.0/24",
     # Only the check's read-only call may reach it.
     "cryptsetup": """[ "$*" = "open --test-passphrase --key-file $T/luks.key $T/prod.luks" ] || exit 99
-[ "$(cat $T/luks.key)" = right ]""",
+case "$(cat $T/luks.key)" in right) ;; busy) exit 5 ;; *) exit 2 ;; esac""",
     "dpkg-query": f"[ ! -e $T/no_version ] && echo '{VERSION}'",
     # $T/apt_fail holds how many install calls still have to fail.
     "apt-get": r"""echo "$DEBIAN_FRONTEND $*" >> $T/apt.log
@@ -143,6 +143,19 @@ class BootUnlock(unittest.TestCase):
         self.generator()
         self.assert_installed(self.run_it())
         self.assertEqual(self.apt_calls(), [])
+
+    # ---- the keyfile, in the lines apply.sh prints ----------------------------
+    def test_the_last_lines_say_whether_the_keyfile_opens_the_volume(self) -> None:
+        self.generator()
+        key = self.t / "luks.key"
+        for text, says in (("right\n", "boot unlock: OK"), ("wrong\n", "boot unlock: FAIL"), ("busy\n", "boot unlock: UNKNOWN"), (None, "boot unlock: FAIL")):
+            with self.subTest(key=text):
+                key.unlink(missing_ok=True)
+                if text:
+                    key.write_text(text)
+                r = self.run_it()
+                self.assert_installed(r)
+                self.assertIn(says, "\n".join(r.stdout.splitlines()[-3:]))
 
     def test_an_absent_generator_is_installed_once_at_systemds_version(self) -> None:
         self.assert_installed(self.run_it())
@@ -248,6 +261,13 @@ class BootUnlock(unittest.TestCase):
         self.crypttab(self.old)
         self.check_fails_only(0, "does not have the line")
 
+    def test_check_fails_on_a_second_line_for_the_volume(self) -> None:
+        self.healthy()
+        for lines in ((self.old, self.new), (self.new, self.old)):
+            with self.subTest(lines=lines):
+                self.crypttab(*lines)
+                self.check_fails_only(0, "does not have the line")
+
     def test_check_fails_without_the_generator(self) -> None:
         self.healthy()
         self.ctl("load", "loaded")
@@ -279,6 +299,11 @@ class BootUnlock(unittest.TestCase):
         self.check_fails_only(4, "is missing or does not open")
         (self.t / "luks.key").unlink()
         self.check_fails_only(4, "is missing or does not open")
+
+    def test_check_says_unknown_when_cryptsetup_fails_for_another_reason(self) -> None:
+        self.healthy()
+        (self.t / "luks.key").write_text("busy\n")
+        self.check_fails_only(4, "luks.key: UNKNOWN")
 
     @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root reads every file")
     def test_check_says_unknown_on_an_unreadable_keyfile(self) -> None:

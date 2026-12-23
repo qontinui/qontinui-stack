@@ -322,7 +322,9 @@ unit_live() {
   v="$(systemctl show -p TimersCalendar --value "$u" 2>/dev/null)" || v=UNKNOWN
   want="$(sed -n 's/^OnCalendar=//p' "$1" | sort)"
   got="$(printf '%s\n' "$v" | sed -n 's/^{ OnCalendar=\(.*\) ; next_elapse=.*/\1/p' | sort)"
-  [ -n "$want" ] && [ "$got" = "$want" ] || { echo "the loaded calendar reads '${v:-UNKNOWN}', the file says '$want'"; return 1; }
+  if [ -z "$want" ] || [ "$got" != "$want" ]; then
+    echo "the loaded calendar reads '${v:-UNKNOWN}', the file says '$want'"; return 1
+  fi
 }
 
 # recreate <svc>: put <svc> on /opt's current compose and prove it healthy.
