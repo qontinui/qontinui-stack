@@ -18,6 +18,7 @@ other check runs.
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -25,6 +26,8 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+# On Windows a bare "bash" starts WSL's, which cannot read these paths; PATH's can.
+BASH = shutil.which("bash") or "bash"
 GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"]
 
 
@@ -37,6 +40,7 @@ class ExpectCommit(unittest.TestCase):
         shutil.copytree(REPO / "object-store", self.clone / "object-store", symlinks=True)
         # The repo's own ignore rules, so bytecode the working tree carries is not committed.
         shutil.copy(REPO / ".gitignore", self.clone / ".gitignore")
+        shutil.copy(REPO / ".gitattributes", self.clone / ".gitattributes")  # LF, as the real checkout
         (self.clone / "local/prod/scripts/__pycache__").mkdir(exist_ok=True)
         (self.clone / "local/prod/scripts/__pycache__/envfile.cpython-313.pyc").write_bytes(b"\0pyc")
         self.git("init", "-q", "-b", "main")
@@ -64,7 +68,7 @@ class ExpectCommit(unittest.TestCase):
 
     def check(self, *args: str) -> subprocess.CompletedProcess:
         env = dict(os.environ, QONTINUI_PROD_OPT=str(self.opt))
-        return subprocess.run(["bash", str(self.clone / "local/prod/install.sh"), "--check", *args],
+        return subprocess.run([BASH, str(self.clone / "local/prod/install.sh"), "--check", *args],
                               capture_output=True, text=True, timeout=300, env=env, check=False)
 
     def lines(self, res: subprocess.CompletedProcess, prefix: str) -> list[str]:
@@ -137,7 +141,7 @@ class ExpectCommit(unittest.TestCase):
         self.assertIn(f"OK   {self.opt} was installed from {self.sha}", res.stdout, res.stdout + res.stderr)
 
     def test_expect_commit_is_a_check_option(self) -> None:
-        res = subprocess.run(["bash", str(self.clone / "local/prod/install.sh"), "--dry-run",
+        res = subprocess.run([BASH, str(self.clone / "local/prod/install.sh"), "--dry-run",
                               "--expect-commit", self.sha], capture_output=True, text=True, timeout=60,
                              check=False)
         self.assertEqual(res.returncode, 2)
@@ -145,7 +149,7 @@ class ExpectCommit(unittest.TestCase):
 
     def test_help_prints_the_whole_header(self) -> None:
         script = self.clone / "local/prod/install.sh"
-        res = subprocess.run(["bash", str(script), "--help"], capture_output=True, encoding="utf-8",
+        res = subprocess.run([BASH, str(script), "--help"], capture_output=True, encoding="utf-8",
                              timeout=60, check=False)
         header = []
         for line in script.read_text(encoding="utf-8").splitlines()[1:]:
@@ -190,9 +194,10 @@ class InstallerStamp(unittest.TestCase):
             subprocess.run([*GIT, "-C", tmp, "init", "-q"], check=True)
             subprocess.run([*GIT, "-C", tmp, "add", "-A"], check=True)
             subprocess.run([*GIT, "-C", tmp, "commit", "-qm", "x"], check=True)
-            script = "\n".join(["set -euo pipefail", f"REPO={tmp}", *prelude, "installed_from() {" + fn + "\n}",
+            script = "\n".join(["set -euo pipefail", f"REPO={shlex.quote(Path(tmp).as_posix())}", *prelude,
+                                "installed_from() {" + fn + "\n}",
                                 "installed_from"])
-            run = lambda: subprocess.run(["bash", "-c", script], capture_output=True, text=True,  # noqa: E731
+            run = lambda: subprocess.run([BASH, "-c", script], capture_output=True, text=True,  # noqa: E731
                                          timeout=60, check=False).stdout.strip()
             self.assertFalse(run().endswith("dirty"), "a clean tree reads dirty")
             pyc = repo / "local/prod/__pycache__"
