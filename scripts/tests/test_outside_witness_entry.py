@@ -46,7 +46,7 @@ class EntryPoints(unittest.TestCase):
         python = Path(td, "python.exe")
         python.with_name("pythonw.exe").write_text("")
         module = sys.modules[main.__module__]
-        env = {"LOCALAPPDATA": td, "XDG_DATA_HOME": td, "XDG_CONFIG_HOME": td, "DISPLAY": ":0"}
+        env = {"LOCALAPPDATA": td, "XDG_DATA_HOME": td, "XDG_CONFIG_HOME": td}
         with mock.patch.dict(os.environ, env), \
                 mock.patch.object(module, "WINDOWS", os.name == "nt" if windows is None else windows), \
                 mock.patch.object(time, "sleep", sleep), \
@@ -62,16 +62,25 @@ class EntryPoints(unittest.TestCase):
             except KeyboardInterrupt as e:
                 return e, ran
 
-    def test_three_dead_minutes_raise_the_alarm(self) -> None:
+    def _run(self, td: str, readings: int) -> list:
+        """The loop, killed after so many readings; it has no other end."""
         minutes: list = []
 
         def sleep(s: float) -> None:
             minutes.append(s)
-            if len(minutes) > 3:
-                raise KeyboardInterrupt      # the loop has no other end
+            if len(minutes) > readings:
+                raise KeyboardInterrupt
 
+        return self._main(["run", "--state", td, "--no-publish"], td, sleep)[1]
+
+    def test_a_restart_in_an_outage_keeps_the_count(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            _, ran = self._main(["run", "--state", td, "--no-publish"], td, sleep)
+            self.assertEqual(self._run(td, 2), [])
+            self.assertEqual(len(self._run(td, 1)), 1)
+
+    def test_three_dead_minutes_raise_the_alarm(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ran = self._run(td, 3)
             rows = [json.loads(x) for f in sorted(Path(td).glob("verdicts-*.jsonl")) for x in f.read_text().splitlines()]
         self.assertEqual([r["coord"] for r in rows], ["down"] * 3)
         self.assertEqual(len(ran), 1, "one notification, on the third")

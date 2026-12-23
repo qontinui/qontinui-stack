@@ -65,7 +65,7 @@ jobs:
           # healthy heartbeat reads stale (runs 51215672600 and 51235301503,
           # 2026-12-23). So its age is taken at creation. When that time cannot be
           # read, an old heartbeat is UNKNOWN: queueing and a dead rack look alike.
-          created=$(gh api "repos/${GITHUB_REPOSITORY:-}/actions/runs/${GITHUB_RUN_ID:-}" --jq .created_at 2>/dev/null || true)
+          created=$(timeout -k 5 20 gh api "repos/${GITHUB_REPOSITORY:-}/actions/runs/${GITHUB_RUN_ID:-}" --jq .created_at 2>/dev/null || true)
           created_ts=$(date -u -d "$created" +%s 2>/dev/null || true)
           [ -n "$created" ] || created_ts=""
           queued=""; [ -z "$created_ts" ] || queued=$((now - created_ts))

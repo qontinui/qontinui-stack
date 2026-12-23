@@ -25,6 +25,7 @@ import re
 import tempfile
 import unittest
 from pathlib import Path, PurePosixPath
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parents[2] / "local" / "probes" / "outside" / "outside_witness.py"
 
@@ -75,17 +76,20 @@ class Loop(unittest.TestCase):
         self.addCleanup(td.cleanup)
         self.d = Path(td.name)
         self.sent: list[str] = []
+        self.bodies: list[str] = []
+        self.held: dict = {}
         self.answer = "accepted"
         self.now = float(T0)
 
     def _notify(self, title: str, body: str) -> str:
         self.sent.append(title)
+        self.bodies.append(body)
         return self.answer
 
     def _go(self, *verdicts: str, gap: float = 60, **kw) -> list[dict]:
         rows = []
         for v in verdicts:
-            rows.append(W.tick(self.d, self.now, _args(**kw), clock=lambda: self.now + 1,
+            rows.append(W.tick(self.d, self.now, _args(**kw), self.held, clock=lambda: self.now + 1,
                                prober=lambda url, v=v: {"coord": v, "http": 0}, notifier=self._notify,
                                publisher=lambda *a: "sent"))
             self.now += gap
@@ -111,6 +115,49 @@ class Loop(unittest.TestCase):
         self.now += 3600
         self._go("down")
         self.assertEqual(self.sent, [])
+
+    def test_a_sleep_is_not_counted_as_outage(self) -> None:
+        self._go("down")
+        self.now += 8 * 3600
+        self._go("down", "down", "down")
+        self.assertIn("for 2 min", self.bodies[-1])
+
+    def test_a_disk_that_refuses_writes_does_not_silence_the_alarm(self) -> None:
+        real = W.record, W.write_atomic
+        def full(*a):
+            raise OSError("No space left on device")
+        W.record = W.write_atomic = full
+        try:
+            rows = self._go("down", "down", "down", "down")
+        finally:
+            W.record, W.write_atomic = real
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual({x.split(":")[0] for x in rows[-1]["faults"]}, {"record", "state"})
+
+    def test_a_refused_state_file_is_reported_and_leaves_nothing_behind(self) -> None:
+        real = W.os.replace
+        W.os.replace = mock.Mock(side_effect=PermissionError("locked"))
+        try:
+            self._go("down", "down")
+        finally:
+            W.os.replace = real
+        self.assertEqual(list(self.d.glob(".new-*")), [])
+        log = [json.loads(x) for f in self.d.glob("verdicts-*.jsonl") for x in f.read_text().splitlines()]
+        self.assertIn("state: PermissionError", log[1]["faults"][0], "a lasting refusal reaches the log")
+        self._go("down")
+        self.assertIn("state: PermissionError", W.load_state(self.d)["faults"][0], "a brief one reaches `check`")
+        self._go("down")
+        self.assertEqual(W.load_state(self.d)["faults"], [])
+
+    def test_a_publisher_that_raises_costs_only_the_publish(self) -> None:
+        def broken(*a):
+            raise ValueError("boom")
+        for i in range(3):
+            row = W.tick(self.d, self.now + 60 * i, _args(publish=True), self.held, clock=lambda i=i: self.now + 60 * i,
+                         prober=lambda u: {"coord": "down"}, notifier=self._notify, publisher=broken)
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("publish: ValueError", row["faults"][0])
+        self.assertIn("streak", W.load_state(self.d))
 
     def test_a_refused_notification_is_recorded_and_tried_again(self) -> None:
         self.answer = "refused: exit 3 notifications are DisabledForUser"
@@ -138,7 +185,7 @@ class Loop(unittest.TestCase):
             return "sent"
         for i, v in enumerate(["up"] * 7 + ["down"] * 2):
             t = T0 + 60 * i
-            W.tick(self.d, t, _args(publish=True, notify="off"), clock=lambda t=t: t + 1,
+            W.tick(self.d, t, _args(publish=True, notify="off"), self.held, clock=lambda t=t: t + 1,
                    prober=lambda url, v=v: {"coord": v}, publisher=pub)
         self.assertEqual(calls, [(0, "up"), (5, "up"), (7, "down")])
 
@@ -177,6 +224,20 @@ class Delay(unittest.TestCase):
             self._record(Path(td), range(10))
             self.assertGreater(W.delays(Path(td), T0 + 86400, 7)["p90"], 3600)
 
+    def test_a_dark_start_of_the_window_counts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            self._record(Path(td), range(10))                      # installed eight days ago
+            self._record(Path(td), range(8 * 1440 - 60, 8 * 1440))  # dark until an hour ago
+            q = W.delays(Path(td), T0 + 8 * 86400, 7)
+        self.assertEqual(q["slots"], 7 * 1440)
+        self.assertGreater(q["p90"], 86400)
+
+    def test_one_bad_byte_costs_one_line(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            self._record(Path(td), range(5))
+            next(Path(td).glob("verdicts-*.jsonl")).open("ab").write(b"\xff\n")
+            self.assertEqual(W.delays(Path(td), T0 + 300, 7)["own"], 5)
+
     def test_no_record_is_unknown(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             self.assertEqual(W.delays(Path(td), T0, 7), {"slots": 0})
@@ -200,7 +261,7 @@ class Drill(unittest.TestCase):
         m.time = type("T", (), {"time": staticmethod(lambda: t[0]),
                                 "sleep": staticmethod(lambda s: t.__setitem__(0, t[0] + s))})
         real = m.tick
-        m.tick = lambda d, slot, a: real(d, slot, a, clock=m.time.time,
+        m.tick = lambda d, slot, a, held: real(d, slot, a, held, clock=m.time.time,
                                          prober=lambda u: (self.assertEqual(u, m.DRILL_URL), {"coord": coord})[1],
                                          notifier=lambda ti, b: (sent.append(ti), answer)[1],
                                          publisher=lambda *a: self.fail("a drill was published"))
@@ -214,7 +275,7 @@ class Drill(unittest.TestCase):
 
     def test_a_refused_or_unexercised_drill_does_not_pass(self) -> None:
         self.assertEqual(self._drill("refused: exit 3")[0], 1)
-        self.assertEqual(self._drill("unavailable: no desktop session")[0], 1)
+        self.assertEqual(self._drill("unavailable: no notify-send on this machine")[0], 1)
         self.assertEqual(self._drill("accepted", coord="unknown"), (4, []))
 
     def test_the_alarm_is_due_within_five_minutes(self) -> None:

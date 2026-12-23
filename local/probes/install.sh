@@ -69,7 +69,8 @@
 #
 # EXIT: 0 ok | 1 --check found drift / something down | 2 refused (nothing
 #   written) | 3 install PARTIALLY applied (run --check, fix, re-run) |
-#   4 --check UNKNOWN (systemctl --user gave no answer) | 64 usage.
+#   4 --check UNKNOWN (something could not be read, or
+#   substrate.target is stopped and what stops with it was not judged) | 64 usage.
 set -u
 
 MARK='# managed-by: qontinui-stack/local/probes/install.sh'
@@ -490,7 +491,8 @@ do_check() {
     case "$st" in
       '') say "tie  unknown  $u"; unknown=1 ;;
       *substrate.target*) say "tie  STILL-ON-TARGET  $u stops or starts with substrate.target (re-run --install)"; bad=1 ;;
-      *) say "tie  ok  $u outlives substrate.target" ;;
+      *WantedBy=*default.target*) say "tie  ok  $u outlives substrate.target" ;;
+      *) say "tie  NOT-ENABLED  $u would not start at the next boot (re-run --install)"; bad=1 ;;
     esac
   done
   # A timer that fires a oneshot which fails is still `active`: read the

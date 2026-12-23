@@ -166,7 +166,7 @@ sc() {{
   case "$*" in
     'is-active substrate.target') echo "$TARGET" ;;
     'cat substrate-vmetrics.service') [ "$VM_INSTALLED" = 1 ] ;;
-    'show -p PartOf'*) printf 'PartOf=%s\nWantedBy=default.target\n' "$TIE" ;;
+    'show -p PartOf'*) printf 'PartOf=%s\nWantedBy=%s\n' "$TIE" "$WANTED" ;;
     'show -p ActiveState'*timer) printf 'ActiveState=active\nSubState=waiting\n' ;;
     'show -p ActiveState'*) printf 'ActiveState=%s\nSubState=running\n' "$GATUS" ;;
     'show -p Result'*) echo success ;;
@@ -178,7 +178,7 @@ health_code() {{ case "$1" in *8428*|*8880*) echo "$VM" ;; *) echo 200 ;; esac; 
 """
         with tempfile.TemporaryDirectory() as td:
             e = {"PATH": os.environ.get("PATH", ""), "TD": Path(td).as_posix(), "TARGET": "inactive", "VM": "000",
-                 "VM_INSTALLED": "1", "TIE": "", "GATUS": "active", **env}
+                 "VM_INSTALLED": "1", "TIE": "", "GATUS": "active", "WANTED": "default.target", **env}
             script = Path(td) / "t.sh"
             script.write_text(prelude + body, newline="\n")
             return subprocess.run(["bash", str(script)], env=e, capture_output=True, text=True, timeout=120, check=False)
@@ -232,6 +232,9 @@ health_code() {{ case "$1" in *8428*|*8880*) echo "$VM" ;; *) echo 200 ;; esac; 
         self.assertIn("rc=1", r.stdout, "a stopped prober is a fault whatever the target does")
         r = self._sh('do_install 0 >/dev/null 2>&1; TIE=substrate.target; do_check; echo "rc=$?"')
         self.assertIn("STILL-ON-TARGET  substrate-gatus.service", r.stdout)
+        self.assertIn("rc=1", r.stdout)
+        r = self._sh(installed, WANTED="")
+        self.assertIn("NOT-ENABLED  substrate-gatus.service", r.stdout, "it runs now but not after a reboot")
         self.assertIn("rc=1", r.stdout)
         r = self._sh(installed, TARGET="active", VM="200")
         self.assertIn("rc=0", r.stdout, r.stdout + r.stderr)

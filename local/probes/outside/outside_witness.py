@@ -148,6 +148,8 @@ def step(state: dict, verdict: str, now: float, interval: float = INTERVAL_SECS)
     s = dict(state)
     if now - s.get("last_at", now) > 5 * interval:
         s["streak"] = 0      # the machine slept: readings either side are not in a row
+        if not s.get("notified_at"):
+            s["down_since"] = None      # nor is the sleep part of the outage
     s["last_at"] = now
     if verdict == "up":
         due = "up" if s.get("notified_at") else None
@@ -198,8 +200,8 @@ def notify(title: str, body: str, run=run_cmd) -> str:
     else:
         if not shutil.which("notify-send"):
             return "unavailable: no notify-send on this machine"
-        if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
-            return "unavailable: no desktop session"
+        # No look at DISPLAY: a user service starts before the desktop sets it, and
+        # notify-send needs only the session bus. Its exit code is the answer.
         rc, out = run(["notify-send", "-u", "critical", "-a", "qontinui", "--", title, body], 30)
     return "accepted" if rc == 0 else f"refused: exit {rc} {out[-200:]}"
 
@@ -209,9 +211,13 @@ def notify(title: str, body: str, run=run_cmd) -> str:
 def write_atomic(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".new-")
-    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write(text)
-    os.replace(tmp, path)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    except OSError:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 def load_state(d: Path) -> dict:
@@ -237,22 +243,26 @@ def delays(d: Path, now: float, days: float, interval: float = INTERVAL_SECS) ->
 
     A minute with no verdict of its own waits for a later one, so a stopped
     witness lengthens the p90 instead of vanishing from it. Minutes before the
-    first verdict on record are not counted: it was not installed yet.
+    first verdict on record, whichever day that was, are not counted: it was not
+    installed yet.
     """
     since = now - days * 86400
     rows = []
     for f in sorted(d.glob("verdicts-*.jsonl")):
-        for line in f.read_text(encoding="utf-8").splitlines():
+        for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
             try:
                 r = json.loads(line)
                 rows.append((float(r["slot"]), float(r["done"]), r["coord"]))
             except (ValueError, KeyError, TypeError):
                 continue
-    rows = sorted(r for r in rows if r[0] >= since)
     if not rows:
         return {"slots": 0}
-    own = {r[0] for r in rows}
-    waits, i, slot = [], 0, rows[0][0]
+    rows.sort()
+    start = rows[0][0]
+    if start < since:       # on record before the window: the window counts in full
+        start += math.ceil((since - start) / interval) * interval
+    own = {r[0] for r in rows if r[0] >= start}
+    waits, i, slot = [], 0, start
     while slot <= now - interval:
         while i < len(rows) and rows[i][0] < slot:
             i += 1
@@ -261,7 +271,7 @@ def delays(d: Path, now: float, days: float, interval: float = INTERVAL_SECS) ->
     if not waits:
         return {"slots": 0, "last_done": rows[-1][1]}
     w = sorted(waits)
-    return {"slots": len(w), "own": sum(1 for r in own if r <= now - interval), "since": rows[0][0],
+    return {"slots": len(w), "own": sum(1 for r in own if r <= now - interval), "since": start,
             "p90": w[max(0, math.ceil(0.9 * len(w)) - 1)], "max": w[-1], "last_done": rows[-1][1],
             "last": rows[-1][2]}
 
@@ -278,11 +288,17 @@ def publish(d: Path, repo: str, reading: dict, state: dict, now: float) -> str:
 
 # ---- the loop ----------------------------------------------------------------
 
-def tick(d: Path, slot: float, a, clock=time.time, prober=probe, notifier=notify, publisher=publish) -> dict:
-    """One scheduled reading: probe, count, notify if due, record, publish if due."""
+def tick(d: Path, slot: float, a, held: dict, clock=time.time, prober=probe, notifier=notify,
+         publisher=publish) -> dict:
+    """One scheduled reading: probe, count, notify if due, record, publish if due.
+
+    `held` is the state between readings and is updated as soon as the alarm has
+    been decided. The file is only for a restart, so a full disk, an unreadable
+    log or a failed publish can cost a record but never the count.
+    """
     reading = prober(a.url)
     done = clock()
-    before = load_state(d)
+    before = dict(held)
     state, due = step(before, reading["coord"], done, a.interval)
     row = {"slot": slot, "done": round(done, 2), "at": iso(done), **reading, "streak": state["streak"] if "streak" in state else 0}
     if due and a.notify != "off":
@@ -293,28 +309,47 @@ def tick(d: Path, slot: float, a, clock=time.time, prober=probe, notifier=notify
             state["notified_at"] = None      # the outage is over; do not nag about its end
     elif due == "up":
         state["notified_at"] = None
-    record(d, row, done)
-    if a.publish and (done - before.get("published_at", 0) >= PUBLISH_SECS - 1 or before.get("coord") != reading["coord"]):
-        why = publisher(d, a.repo, reading, state, done)
-        state["publish"] = why
-        if why == "sent":
-            state["published_at"] = done
     state["coord"] = reading["coord"]
-    write_atomic(d / "state.json", json.dumps(state) + "\n")
+    held.clear()
+    held.update(state)
+    # A state file that was refused last time could not say so itself.
+    faults = held.pop("unsaved", [])
+    if faults:
+        row["faults"] = list(faults)
+
+    def attempt(what: str, fn) -> None:
+        try:
+            fn()
+        except Exception as e:  # noqa: BLE001 -- see the docstring
+            faults.append(f"{what}: {type(e).__name__}: {e}"[:200])
+
+    attempt("record", lambda: record(d, row, done))
+    if a.publish and (done - before.get("published_at", 0) >= PUBLISH_SECS - 1 or before.get("coord") != reading["coord"]):
+        held["publish"] = "failed: it raised"
+        attempt("publish", lambda: held.update(publish=publisher(d, a.repo, reading, state, done)))
+        if held["publish"] == "sent":
+            held["published_at"] = done
+    held["faults"], known = list(faults), len(faults)
+    attempt("state", lambda: write_atomic(d / "state.json", json.dumps(held) + "\n"))
+    if faults[known:]:
+        held["unsaved"] = faults[known:]
+    if faults:
+        row["faults"] = faults
     return row
 
 
 def cmd_run(a) -> int:
     d = Path(a.state) if a.state else home()
+    held = load_state(d)
     while True:
         slot = (time.time() // a.interval + 1) * a.interval
         time.sleep(max(0.0, slot - time.time()))
         try:
-            row = tick(d, slot, a)
+            row = tick(d, slot, a, held)
         except Exception as e:  # noqa: BLE001 -- one bad minute must not end the witness
             print(f"reading at {iso(slot)} failed: {type(e).__name__}: {e}", file=sys.stderr)
             continue
-        if row["coord"] != "up" or "notify" in row:
+        if row["coord"] != "up" or "notify" in row or "faults" in row:
             print(json.dumps(row), flush=True)
 
 
@@ -328,9 +363,9 @@ def cmd_drill(a) -> int:
     """The same tick as production, in a private directory, never published."""
     a.url, a.drill, a.publish, a.notify = DRILL_URL, True, False, "auto"
     with tempfile.TemporaryDirectory(prefix="outside-witness-drill-") as td:
-        start = time.time()
-        for i in range(ALERT_AFTER + 1):
-            row = tick(Path(td), time.time(), a)
+        start, held = time.time(), {}
+        for _ in range(ALERT_AFTER + 1):
+            row = tick(Path(td), time.time(), a, held)
             print(json.dumps(row), flush=True)
             if row.get("notify"):
                 took = time.time() - start
@@ -458,6 +493,9 @@ def cmd_check(a) -> int:
         print(f"verdict  fresh  {age:.0f} s old")
     s = load_state(d)
     print(f"publish  {s.get('publish', 'not yet attempted, or off')}")
+    for x in s.get("faults") or []:
+        print(f"fault  {x}")
+        bad = True
     return 1 if bad or not running else 0
 
 
