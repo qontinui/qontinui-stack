@@ -132,11 +132,11 @@ resource "aws_iam_user_policy" "web" {
 
 # ─── web: provider-reported spend ───────────────────────────────────────
 #
-# The web module's task_spend_secrets and task_cost_explorer grants, verbatim.
+# The web module's task_spend_secrets and task_cost_explorer grants, same permissions.
 # The teardown dropped them with the task role, so every spend credential read
 # answered AccessDenied (error:store_forbidden). A MANAGED policy, not more
-# inline statements: an IAM user's inline policies are capped at 2,048
-# characters in total. Plan 2026-12-07-provider-reported-spend-collection-successor.
+# inline statements, to stay clear of the 2,048-character total cap on an IAM
+# user's inline policies. Plan 2026-12-07-provider-reported-spend-collection-successor.
 
 data "aws_caller_identity" "current" {}
 
