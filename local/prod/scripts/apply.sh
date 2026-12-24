@@ -341,7 +341,7 @@ installer_live() {
   { [ -f "$dst" ] && [ ! -L "$dst" ]; } || { echo "$dst is missing or not a regular file"; return 1; }
   cp "$dst" "$old" || { echo "$dst could not be saved"; return 1; }
   put_installer "$src" "$dst" || { echo "$dst could not be replaced"; return 1; }
-  out="$(timeout -k 10 "$RUNNER_CHECK_TIMEOUT" "$src" --check 2>&1)"; rc=$?
+  bounded "$RUNNER_CHECK_TIMEOUT" "$src" --check; rc=$?; out="$(cat "$tmp/bounded.out")"
   said="install-deploy-runner.sh --check exits $rc"
   if [ "$rc" = 0 ]; then said="$(guards_pass "$dst")"; rc=$?; fi
   if [ "$rc" = 0 ]; then echo "$dst replaced; its --check exits 0, and $said"
@@ -360,15 +360,24 @@ installer_live() {
 # really lacks is a FAIL row of --check, so after a --check that passed any other
 # exit is the copy's fault. Run with the units' PATH and LANG and nothing else.
 guards_pass() {
-  local h svc out rc names=()
+  local h svc rc names=()
   for h in "$RUNNER_LIB"/job-started-*.sh; do
     [ -e "$h" ] || continue
     svc="${h##*/job-started-}"; svc="${svc%.sh}"; names+=("$svc")
-    out="$(cd / && timeout -k 10 "$RUNNER_GUARD_TIMEOUT" env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin LANG=C.UTF-8 "$1" --verify-guard "$svc" 2>&1)"; rc=$?
-    [ "$rc" = 0 ] || { echo "$1 --verify-guard $svc exits $rc: $(tail -n 1 <<<"$out")"; return 1; }
+    bounded "$RUNNER_GUARD_TIMEOUT" env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin LANG=C.UTF-8 "$1" --verify-guard "$svc"; rc=$?
+    [ "$rc" = 0 ] || { echo "$1 --verify-guard $svc exits $rc: $(tail -n 1 "$tmp/bounded.out")"; return 1; }
   done
   [ "${#names[@]}" -gt 0 ] || { echo "no job-started-<svc>.sh in $RUNNER_LIB, so no --verify-guard could be tried"; return 1; }
   echo "--verify-guard passes for ${names[*]}"
+}
+# bounded <seconds> <command...>: run it from / with that limit, its output in
+# $tmp/bounded.out. A file, not $(...): a child that outlives the kill would hold
+# the pipe open and the wait would have no limit. The signals this script ignores
+# are put back to their defaults first, because a child inherits an ignored one:
+# uutils' timeout (Ubuntu 26.04) then cannot end what it runs with TERM.
+bounded() {
+  local limit=$1; shift
+  ( trap - INT TERM HUP PIPE; cd / && exec timeout -k 10 "$limit" "$@" ) >"$tmp/bounded.out" 2>&1
 }
 put_installer() {   # put_installer <source> <target>: root 0755, by rename
   local t
