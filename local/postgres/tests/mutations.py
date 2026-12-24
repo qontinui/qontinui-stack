@@ -344,6 +344,32 @@ MUTATIONS = {
         "",
         ["test_installer.PgBackRestVersionTest"],
     ),
+    # 2026-12-24: the shell reads `enabled = True` as off while the renderer reads it as on.
+    "enabled-read-case-sensitively": (
+        "install.sh",
+        'PGB_ENABLED="${PGB_ENABLED,,}"\n',
+        "",
+        ["test_installer.PgBackRestReposTest.test_12b_enabled_is_read_in_any_case",
+         "test_installer.PgBackRestVersionTest.test_06b_the_install_asks_for_the_upgrade"],
+    ),
+    # 2026-12-24: a configparser.py in the current directory runs as root.
+    "conf-get-imports-from-cwd": (
+        "install.sh",
+        'python3 -I - "$CONFIG"',
+        'python3 - "$CONFIG"',
+        ["test_installer.ImportPathTest.test_01_a_staging_install_imports_nothing_from_the_current_directory",
+         "test_installer.ImportPathTest.test_03_every_inline_python_is_isolated"],
+    ),
+    # 2026-12-24: the pgBackRest upgrade is applied unsimulated.
+    "pgbackrest-upgrade-unchecked": (
+        "install.sh",
+        '  if [ "$DRY" = 0 ]; then refuse_server_upgrade "upgrading pgbackrest to $min or newer"'
+        ' "Missing packages may already have been installed; no configuration was changed."'
+        ' --only-upgrade pgbackrest; fi\n',
+        "",
+        ["test_installer.PgBackRestVersionTest.test_06c_an_upgrade_that_would_touch_a_running_server_is_refused",
+         "test_installer.PgBackRestVersionTest.test_06d_a_failed_simulation_is_unknown"],
+    ),
     # Phase 1: a stanza with a newline reaches archive_command and the units.
     "stanza-unvalidated": (
         "lib/qpg/hostcfg.py",
@@ -661,7 +687,8 @@ MUTATIONS = {
     ),
     "server-upgrade-unchecked": (
         "install.sh",
-        '  if [ "$DRY" = 0 ]; then refuse_server_upgrade "${pkgs[@]}"; fi\n',
+        '  if [ "$DRY" = 0 ]; then refuse_server_upgrade "installing the missing packages"'
+        ' "Nothing was installed." --no-upgrade "${pkgs[@]}"; fi\n',
         "",
         ["test_installer.RestartGuardTest.test_06_a_package_plan_that_upgrades_the_server_is_refused"],
     ),
