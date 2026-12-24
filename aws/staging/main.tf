@@ -71,7 +71,8 @@ module "operator_pager" {
 
 # ─── Production on Nilan (off AWS) ──────────────────────────────────────
 # IAM users for coord and web running on Nilan: only the Cognito, SES and SNS
-# actions their ECS task roles held, since those services stay in AWS. No
+# actions their ECS task roles held, plus web's spend vault and Cost Explorer
+# grants, since those services stay in AWS. No
 # access keys here (they would land in state): see local/prod/scripts/iam-keys.sh.
 # Plan 2026-12-15-production-moves-off-aws-onto-nilan-by-dump-and-restore (D9).
 

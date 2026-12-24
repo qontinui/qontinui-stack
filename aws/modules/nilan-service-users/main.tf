@@ -3,8 +3,8 @@
 # Plan: qontinui-dev-notes plans/2026-12-15-production-moves-off-aws-onto-nilan-by-dump-and-restore.md (D9).
 #
 # coord and web leave ECS, so their TASK ROLES stop applying. What they still
-# call in AWS is what stays in AWS: Cognito, SES and the operator pager's SNS
-# topic. Each gets one IAM user holding exactly the actions its task role
+# call in AWS is what stays in AWS: Cognito, SES, the operator pager's SNS
+# topic, and (web) the spend credential vault and Cost Explorer. Each gets one IAM user holding the actions its task role
 # granted on those three, read 2026-12-15 from qontinui-staging-coord-task and
 # qontinui-staging-web-task; everything else those roles granted (S3, ECS, ECR,
 # CloudWatch, Logs, RDS, ELB, Route 53, IAM reads, ssmmessages) observes or
@@ -82,7 +82,7 @@ resource "aws_iam_user_policy" "coord" {
 resource "aws_iam_user" "web" {
   name = "${local.name}-web"
   path = "/service/"
-  tags = { Purpose = "web on Nilan: Cognito admin + SES send - plan 2026-12-15" }
+  tags = { Purpose = "web on Nilan: Cognito + SES + spend vault - plan 2026-12-15" }
 }
 
 # The web module's task_cognito_linking and task_ses_send grants, verbatim.
@@ -156,8 +156,8 @@ data "aws_iam_policy_document" "web_spend" {
     ]
   }
 
-  # Cost Explorer defines no resource types, so "*" is the only form IAM
-  # accepts. The backend serves this arm only to SPEND_AWS_TASK_ROLE_TENANT_ID.
+  # "*" as the old task role had it; the single read action bounds it. The
+  # backend serves this arm only to SPEND_AWS_TASK_ROLE_TENANT_ID.
   statement {
     sid       = "CostExplorerReadOwnAccountSpend"
     actions   = ["ce:GetCostAndUsage"]
