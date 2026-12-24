@@ -301,7 +301,7 @@ class Caddy(unittest.TestCase):
         block = re.search(r"request>uri multi_regexp \{\n(.*?)\n\s*\}", CADDY, re.S)
         self.assertIsNotNone(block)
         rules = re.findall(r'regexp "([^"]+)" "([^"]+)"', block.group(1))
-        self.assertEqual(len(rules), 2)
+        self.assertEqual(len(rules), 4)
         for pattern, replacement in rules:
             uri = re.sub(pattern, replacement.replace("${1}", r"\g<1>"), uri)
         return uri
@@ -310,7 +310,9 @@ class Caddy(unittest.TestCase):
         for uri, logged in (
             ("/api/v1/devices/push-devices/ExponentPushToken%5BSECRET%5D", "/api/v1/devices/push-devices/REDACTED"),
             ("/api/v1/devices/push-devices/ExponentPushToken[SECRET]?a=1", "/api/v1/devices/push-devices/REDACTED?a=1"),
+            ("/api/v1/devices/push-devices/ab/SECRET", "/api/v1/devices/push-devices/REDACTED"),
             ("/api/v1/pair-codes/SECRET/redeem", "/api/v1/pair-codes/REDACTED/redeem"),
+            ("/api/v1/pair-codes//SECRET/redeem", "/api/v1/pair-codes//REDACTED/redeem"),
         ):
             self.assertEqual(self._logged_uri(uri), logged)
 
@@ -323,8 +325,11 @@ class Caddy(unittest.TestCase):
             self.assertEqual(self._logged_uri(f"/ws?a=1&{name}=SECRET&b=2"), f"/ws?a=1&{name}=REDACTED&b=2")
             self.assertEqual(self._logged_uri(f"/ws?{name}=SECRET"), f"/ws?{name}=REDACTED")
 
+        self.assertEqual(self._logged_uri("/ws?%74oken=SECRET&b=2"), "/ws?%74oken=REDACTED&b=2")
+        self.assertEqual(self._logged_uri("/ws?a=1;token=SECRET"), "/ws?a=1;token=REDACTED")
+
     def test_the_error_log_keeps_what_is_not_a_credential(self) -> None:
-        for uri in ("/api/v1/devices/push-devices", "/api/v1/pair-codes", "/x?token_id=7&zipcode=1", "/coord/health"):
+        for uri in ("/api/v1/devices/push-devices", "/api/v1/pair-codes", "/x?token_id=7&zipcode=1&q=50%25", "/coord/health"):
             self.assertEqual(self._logged_uri(uri), uri)
 
     def test_admin_api_off(self) -> None:

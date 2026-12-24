@@ -18,8 +18,8 @@
 	# Authorization and Cookie itself. A field takes one filter, so one
 	# multi_regexp masks both places a uri carries a credential:
 	#   - query values, by exact name in any case: the one query bearer coord and
-	#     web accept today (token) plus the usual OAuth / signed-URL names. A name
-	#     sent percent-encoded is not matched.
+	#     web accept today (token) plus the usual OAuth / signed-URL names. Any
+	#     value whose name is percent-encoded is masked too, whatever it spells.
 	#   - path segments: web's POST /pair-codes/{code}/redeem and
 	#     DELETE /push-devices/{push_token}, the only two routes behind this edge
 	#     that take a credential in the path.
@@ -30,8 +30,10 @@
 		format filter {
 			wrap json
 			request>uri multi_regexp {
-				regexp "(?i)([?&](?:token|access_token|id_token|refresh_token|code|client_secret|signature|sig|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|AWSAccessKeyId|api_key|password)=)[^&#]*" "${1}REDACTED"
-				regexp "(?i)(/(?:pair-codes|push-devices)/)[^/?#]+" "${1}REDACTED"
+				regexp "(?i)([?&;](?:token|access_token|id_token|refresh_token|code|client_secret|signature|sig|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|AWSAccessKeyId|api_key|password)=)[^&#]*" "${1}REDACTED"
+				regexp "([?&;][^=&;#]*%[^=&;#]*=)[^&#]*" "${1}REDACTED"
+				regexp "(?i)(/pair-codes/+)[^/?#]+" "${1}REDACTED"
+				regexp "(?i)(/push-devices/+)[^?#]+" "${1}REDACTED"
 			}
 			request>headers>Sec-Websocket-Protocol delete
 			request>headers>X-Metrics-Token delete
