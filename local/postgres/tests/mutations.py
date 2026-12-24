@@ -521,7 +521,7 @@ MUTATIONS = {
         "install.sh",
         '  if [ "$ALLOW_RESTART" = 0 ]; then\n',
         '  if false; then\n',
-        ["test_installer.RestartGuardTest"],
+        ["test_installer.RestartGuardTest.test_02_pending_without_the_flag_is_reported_not_applied"],
     ),
     "pending-unread-is-none": (
         "install.sh",
@@ -585,9 +585,33 @@ MUTATIONS = {
     ),
     "port-not-tried": (
         "install.sh",
-        "0 if port == live else int(port)",
-        "0",
+        "        if ours & {",
+        "        if True or ours & {",
         ["test_installer.RestartGuardTest.test_10_a_new_port_that_is_taken_is_refused"],
+    ),
+    "port-tried-only-when-it-changes": (
+        "install.sh",
+        "        if ours & {",
+        "        if port == live or ours & {",
+        ["test_installer.RestartGuardTest.test_10b_the_same_port_on_another_address"],
+    ),
+    "own-wildcard-not-seen": (
+        "install.sh",
+        "        if ours & {",
+        "        if ip in ours or set() & {",
+        ["test_installer.RestartGuardTest.test_10c_a_server_that_listens_everywhere_holds_its_own_port"],
+    ),
+    "hba-errors-ignored": (
+        "install.sh",
+        '  [ -z "$hba" ] || die',
+        '  true || die',
+        ["test_installer.RestartGuardTest.test_10d_an_invalid_pg_hba_is_refused"],
+    ),
+    "hba-unread-is-valid": (
+        "install.sh",
+        '    || die "could not read pg_hba_file_rules',
+        '    || hba="" || die "could not read pg_hba_file_rules',
+        ["test_installer.RestartGuardTest.test_05_an_unanswered_question_is_never_a_go_ahead"],
     ),
     "address-not-tried": (
         "install.sh",

@@ -11,6 +11,7 @@ import configparser
 import os
 import re
 import shutil
+import socket
 import subprocess
 import tempfile
 import textwrap
@@ -725,6 +726,7 @@ class RestartGuardTest(unittest.TestCase):
             "running cluster": "runuser *SHOW config_file*",
             "pending settings": "runuser *pending_restart*",
             "subscriptions": "runuser *pg_subscription*",
+            "pg_hba.conf": "runuser *string_agg*pg_hba_file_rules*",
             "online clusters": "pg_lsclusters --no-header 16",
             "package plan": "apt-get install -s*",
         }
@@ -777,9 +779,11 @@ class RestartGuardTest(unittest.TestCase):
     def other_cluster(self, port: str, address: str = "localhost"):
         other = ["16", "qpgother"]
         self.addCleanup(subprocess.run, ["pg_dropcluster", "--stop", *other], capture_output=True)
-        subprocess.run(["pg_createcluster", *other, "-d", f"{self.BASE}/16/qpgother", "-p", port,
-                        "-o", f"listen_addresses={address}", "--start"],
+        subprocess.run(["pg_createcluster", *other, "-d", f"{self.BASE}/16/qpgother", "-p", port],
                        check=True, capture_output=True)
+        with open("/etc/postgresql/16/qpgother/postgresql.conf", "a", encoding="utf-8") as fh:
+            fh.write(f"listen_addresses = '{address}'\n")
+        subprocess.run(["pg_ctlcluster", *other, "start"], check=True, capture_output=True)
 
     def assert_refused_either_way(self, message: str):
         for args in ((), ("--allow-restart",)):
@@ -795,6 +799,35 @@ class RestartGuardTest(unittest.TestCase):
         # The other cluster is on another address, but it owns the port's unix socket.
         self.reconfigure("tailnet_address", "127.0.0.2", port="5998")
         self.assert_refused_either_way("port 5998: another server answers")
+
+    def test_10b_the_same_port_on_another_address(self):
+        # Only the address changes, so the port is not the running server's there.
+        self.reconfigure("tailnet_address", "127.0.0.2")
+        with socket.create_server(("127.0.0.2", int(self.PORT))):
+            self.assert_refused_either_way(f"tailnet_address 127.0.0.2, port {self.PORT}: ")
+        res = self.install()
+        self.assert_not_restarted(res, 3)
+        self.assertIn(f"need a cluster restart: listen_addresses, {self.PRELOAD}\n", res.stderr)
+
+    def test_10c_a_server_that_listens_everywhere_holds_its_own_port(self):
+        wide = os.path.join(os.path.dirname(self.CONF_D), "60-wide.conf")
+        self.addCleanup(lambda: os.path.exists(wide) and os.unlink(wide))
+        with open(wide, "w", encoding="utf-8") as fh:
+            fh.write("listen_addresses = '*'\n")
+        os.chmod(wide, 0o644)
+        subprocess.run(["pg_ctlcluster", "16", self.NAME, "restart", "-m", "fast"], check=True)
+        self.before = self.started()
+        os.unlink(wide)
+        self.assert_not_restarted(self.install(), 3)
+
+    def test_10d_an_invalid_pg_hba_is_refused(self):
+        # A name with a space renders as one word too many in the application role's rule.
+        self.reconfigure("database", "post gres")
+        for args in ((), ("--allow-restart",)):
+            with self.subTest(args=args):
+                res = self.install(*args)
+                self.assert_not_restarted(res, 2)
+                self.assertRegex(res.stderr, rf"pg_hba\.conf is invalid.*/16/{self.NAME}/pg_hba\.conf line \d+: ")
 
     def test_11_a_configuration_that_would_not_start_is_refused(self):
         other_crt = os.path.join(self.BASE, "other.crt")
@@ -829,7 +862,7 @@ class RestartGuardTest(unittest.TestCase):
     def test_13_an_answer_from_another_cluster_is_unknown(self):
         # A pid file that names another cluster's port: that cluster's "no
         # subscription" must not allow a restart of this one.
-        self.other_cluster("5998")
+        self.other_cluster("5998", "127.0.0.3")  # the address this config names stays free
         pid = f"{self.DATA}/postmaster.pid"
         with open(pid, encoding="utf-8") as fh:
             kept = fh.read()
