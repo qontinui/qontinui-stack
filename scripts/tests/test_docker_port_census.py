@@ -1759,8 +1759,10 @@ def test_peak_working_set_does_not_grow_with_conn_lines(tmp_path):
     # Today's data: 2.4 M lines, most of them conn lines. Holding each parsed
     # record until every file is read made the peak grow with the line count
     # (measured 2026-12-15 on these rows: +497 MB from 20 k to 80 k under 5.1,
-    # +481 MB under pwsh 7). Aggregated as they are read, 4x the
-    # lines must cost well under 64 MB more.
+    # +481 MB under pwsh 7). Aggregated as they are read, 4x the lines cost
+    # little, but the peak also depends on when .NET collects garbage: hosted CI
+    # machines measured +77 MB and +81 MB with nothing wrong. The limit sits
+    # between that noise and the regression.
     small = tmp_path / "small"
     large = tmp_path / "large"
     _census_with_conns(small, 20_000)
@@ -1768,4 +1770,4 @@ def test_peak_working_set_does_not_grow_with_conn_lines(tmp_path):
     p_small = _peak_working_set(small)
     p_large = _peak_working_set(large)
     growth = p_large - p_small
-    assert growth < 64 * 1024 * 1024, f"peak {p_small} -> {p_large}: grew {growth} bytes"
+    assert growth < 192 * 1024 * 1024, f"peak {p_small} -> {p_large}: grew {growth} bytes"
