@@ -1,6 +1,6 @@
 """install.sh in its staging (--root) and --dry-run modes; --check's D4 and A4 assertions.
 
-No database and no root are needed: --root renders every managed file under a
+No database and no root are needed, except by RestartGuardTest: --root renders every managed file under a
 temporary directory and skips packages, the cluster and systemd, and --check
 judges that tree. Each tampering below must make --check fail.
 """
@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import textwrap
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -548,6 +549,307 @@ class PgBackRestReposTest(unittest.TestCase):
         self.assertIn("cannot list the managed files", res.stderr)
         self.assertTrue(os.path.exists(os.path.join(self.root, "etc/systemd/system/qontinui-pg-backup-full-repo1.timer")))
         self.assertTrue(os.path.exists(os.path.join(self.root, "opt/qontinui-pg")))
+
+
+@unittest.skipUnless(
+    shutil.which("pg_createcluster") and shutil.which("runuser") and getattr(os, "geteuid", lambda: 1)() == 0,
+    "needs root and postgresql-common (the tools container)")
+class RestartGuardTest(unittest.TestCase):
+    """install.sh on a running cluster: no restart unless --allow-restart says so.
+
+    Everything is real (the installer, PostgreSQL 16, runuser, the check) except
+    what a container lacks: stubs stand in for systemctl (it drives
+    pg_ctlcluster), for apt-get and dpkg-query (the packages are in the image)
+    and for lsblk (no LUKS). What is asserted is the server's own start time.
+    """
+
+    NAME, PORT = "qpgguard", "5999"
+    BASE = "/srv/qpg-guard"
+    DATA = f"{BASE}/16/{NAME}"
+    UNIT = f"postgresql@16-{NAME}"
+    CONF_D = f"/etc/postgresql/16/{NAME}/conf.d/50-qontinui.conf"
+    OWNED = ("/etc/qontinui-pg", "/opt/qontinui-pg", "/var/lib/qontinui-pg")
+    PRELOAD = "shared_preload_libraries"
+    STUBS = {
+        "systemctl": f"""
+            echo "systemctl $*" >> "$QPG_LOG"
+            up() {{ pg_lsclusters --no-header 16 {NAME} | grep -q online; }}
+            case "$*" in
+              "enable --now {UNIT}.service") up || pg_ctlcluster 16 {NAME} start ;;
+              "reload {UNIT}.service") pg_ctlcluster 16 {NAME} reload ;;
+              "restart {UNIT}.service") pg_ctlcluster 16 {NAME} restart -m fast ;;
+            esac
+            """,
+        "apt-get": """
+            echo "apt-get $*" >> "$QPG_LOG"
+            case " $* " in *" -s "*) cat "$QPG_PLAN" ;; esac
+            """,
+        "dpkg-query": "echo 0.8.6-1\n",
+        # The real ones, for the two whose failure install.sh must survive.
+        "runuser": 'exec /usr/sbin/runuser "$@"\n',
+        "pg_lsclusters": 'exec /usr/bin/pg_lsclusters "$@"\n',
+        "lsblk": "echo crypt\n",
+    }
+
+    @classmethod
+    def setUpClass(cls):
+        for path in cls.OWNED:
+            if os.path.exists(path):
+                raise unittest.SkipTest(f"{path} exists: not a throwaway container")
+        cls.addClassCleanup(cls.clean)
+        os.makedirs(cls.BASE)
+        cls.bin = os.path.join(cls.BASE, "bin")
+        os.mkdir(cls.bin)
+        for name, body in cls.STUBS.items():
+            path = os.path.join(cls.bin, name)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(f'#!/bin/bash\n[[ -n "$QPG_FAIL" && "{name} $*" == $QPG_FAIL ]] && exit 9\n' + textwrap.dedent(body))
+            os.chmod(path, 0o755)
+        cls.log = os.path.join(cls.BASE, "calls.log")
+        cls.plan = os.path.join(cls.BASE, "plan")
+        crt, key = os.path.join(cls.BASE, "server.crt"), os.path.join(cls.BASE, "server.key")
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=guard",
+                        "-out", crt, "-keyout", key], check=True, capture_output=True)
+        shutil.chown(key, "postgres", "postgres")
+        cls.values = {
+            ("cluster", "name"): cls.NAME,
+            ("cluster", "data_directory"): cls.DATA,
+            ("cluster", "tailnet_address"): "127.0.0.1",
+            ("cluster", "tailnet_cidrs"): "127.0.0.0/8",
+            ("cluster", "port"): cls.PORT,
+            ("cluster", "database"): "postgres",
+            ("cluster", "ssl_cert_file"): crt,
+            ("cluster", "ssl_key_file"): key,
+            ("subscriber", "admin_dsn"): f"host=/var/run/postgresql port={cls.PORT} dbname=postgres user=postgres",
+            ("pgbackrest", "enabled"): "false",
+        }
+        cls.conf = os.path.join(cls.BASE, "qontinui-pg.conf")
+        make_config(cls.conf, cls.values)
+        cls.first = cls.install()
+
+    @classmethod
+    def clean(cls):
+        subprocess.run(["pg_dropcluster", "--stop", "16", cls.NAME], capture_output=True)
+        subprocess.run("rm -f /etc/systemd/system/qontinui-pg-* /usr/local/bin/qontinui-pg "
+                       "/etc/postgresql-common/createcluster.d/50-qontinui.conf", shell=True, check=True)
+        for path in (cls.BASE, f"/etc/postgresql/16/{cls.NAME}", *cls.OWNED):
+            shutil.rmtree(path, ignore_errors=True)
+
+    @classmethod
+    def install(cls, *args: str, plan: str = "", fail: str = "") -> subprocess.CompletedProcess:
+        """Run install.sh; ``cls.calls`` is what it asked of systemctl and apt-get.
+
+        ``fail`` is a glob: a stubbed command line that matches it exits 9.
+        """
+        with open(cls.plan, "w", encoding="utf-8") as fh:
+            fh.write(plan)
+        open(cls.log, "w", encoding="utf-8").close()
+        env = dict(os.environ, PATH=f"{cls.bin}:{os.environ['PATH']}", QPG_LOG=cls.log, QPG_PLAN=cls.plan,
+                   QPG_FAIL=fail)
+        res = subprocess.run(["bash", INSTALL, "--config", cls.conf, *args],
+                             capture_output=True, text=True, timeout=120, env=env)
+        with open(cls.log, encoding="utf-8") as fh:
+            cls.calls = fh.read().splitlines()
+        return res
+
+    def sql(self, statement: str) -> str:
+        res = subprocess.run(["runuser", "-u", "postgres", "--", "psql", "-X", "-qtA", "-v", "ON_ERROR_STOP=1",
+                              "-p", self.PORT, "-d", "postgres", "-c", statement],
+                             capture_output=True, text=True, timeout=30)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return res.stdout.strip()
+
+    def started(self) -> str:
+        return self.sql("SELECT pg_postmaster_start_time()")
+
+    def setUp(self):
+        """Nilan's state: the server runs without the preload, and the next install renders it."""
+        self.assertEqual(self.first.returncode, 0, self.first.stdout + self.first.stderr)
+        with open(self.CONF_D, encoding="utf-8") as fh:
+            lines = [line for line in fh if not line.startswith(self.PRELOAD)]
+        with open(self.CONF_D, "w", encoding="utf-8") as fh:
+            fh.writelines(lines)
+        subprocess.run(["pg_ctlcluster", "16", self.NAME, "restart", "-m", "fast"], check=True)
+        self.assertEqual(self.sql(f"SHOW {self.PRELOAD}"), "")
+        self.before = self.started()
+
+    def assert_not_restarted(self, res: subprocess.CompletedProcess, code: int):
+        self.assertEqual(res.returncode, code, res.stdout + res.stderr)
+        self.assertEqual(self.started(), self.before, "the server was restarted")
+        self.assertEqual([c for c in self.calls if c.startswith(("systemctl restart", "systemctl stop"))], [])
+
+    def test_01_first_install_needs_no_flag(self):
+        self.assertIn("no setting waits for a cluster restart", self.first.stdout)
+        self.assertNotIn("FAIL", self.first.stdout)
+
+    def test_02_pending_without_the_flag_is_reported_not_applied(self):
+        res = self.install("--enable-services")
+        self.assert_not_restarted(res, 3)
+        self.assertIn("installed, NOT live", res.stderr)
+        self.assertIn(f"need a cluster restart: {self.PRELOAD}\n", res.stderr)
+        self.assertIn("--allow-restart", res.stderr)
+        self.assertEqual(self.sql(f"SHOW {self.PRELOAD}"), "")
+        # The rest of the run still happened: the units, and the check, which fails.
+        self.assertIn("systemctl enable --now qontinui-pg-watchdog.timer", self.calls)
+        self.assertIn(f"FAIL no setting waits for a cluster restart [{self.PRELOAD}]", res.stdout)
+        check = self.install("--check")
+        self.assertEqual(check.returncode, 1, check.stdout + check.stderr)
+        self.assertIn(f"FAIL no setting waits for a cluster restart [{self.PRELOAD}]", check.stdout)
+        self.assertIn("FAIL shared_preload_libraries includes pg_stat_statements", check.stdout)
+
+    def test_03_the_flag_restarts_once_and_ends_live(self):
+        res = self.install("--allow-restart")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(self.calls.count(f"systemctl restart {self.UNIT}.service"), 1)
+        self.assertNotEqual(self.started(), self.before)
+        self.assertEqual(self.sql(f"SHOW {self.PRELOAD}"), "pg_stat_statements")
+        # Nothing is pending now, so the flag alone restarts nothing.
+        self.before = self.started()
+        self.assert_not_restarted(self.install("--allow-restart"), 0)
+
+    def test_04_a_subscription_is_refused_with_or_without_the_flag(self):
+        self.sql("CREATE SUBSCRIPTION guard CONNECTION 'dbname=none' PUBLICATION none WITH (connect = false)")
+        try:
+            for args in ((), ("--allow-restart",)):
+                with self.subTest(args=args):
+                    res = self.install(*args)
+                    self.assert_not_restarted(res, 2)
+                    self.assertIn("holds 1 subscription(s)", res.stderr)
+                    self.assertIn(self.PRELOAD, res.stderr)
+        finally:
+            self.sql("ALTER SUBSCRIPTION guard SET (slot_name = NONE)")
+            self.sql("DROP SUBSCRIPTION guard")
+
+    def test_05_an_unanswered_question_is_never_a_go_ahead(self):
+        questions = {
+            "running cluster": "runuser *SHOW config_file*",
+            "pending settings": "runuser *pending_restart*",
+            "subscriptions": "runuser *pg_subscription*",
+            "online clusters": "pg_lsclusters --no-header 16",
+            "package plan": "apt-get install -s*",
+        }
+        for name, fail in questions.items():
+            for args in ((), ("--allow-restart",)):
+                with self.subTest(question=name, args=args):
+                    res = self.install(*args, fail=fail)
+                    self.assert_not_restarted(res, 2)
+                    self.assertRegex(res.stderr, "UNKNOWN")
+
+    def test_06_a_package_plan_that_upgrades_the_server_is_refused(self):
+        plans = {
+            "upgrade": "Inst postgresql-16 [16.15-1.pgdg12+1] (16.16-1.pgdg12+1 PGDG:12 [amd64])\n",
+            "removal": "Remv postgresql-16 [16.15-1.pgdg12+1]\n",
+            "purge": "Purg postgresql-16 [16.15-1.pgdg12+1]\n",
+        }
+        for name, plan in plans.items():
+            for args in ((), ("--allow-restart",)):
+                with self.subTest(plan=name, args=args):
+                    res = self.install(*args, plan=plan)
+                    self.assert_not_restarted(res, 2)
+                    self.assertIn("Nothing was installed", res.stderr)
+                    self.assertEqual([c for c in self.calls if c.startswith("apt-get install") and " -s " not in c], [])
+
+    def test_07_other_packages_are_installed_without_upgrades(self):
+        self.install(plan="Inst postgresql-16-pgvector (0.8.6-1 PGDG:12 [amd64])\n")
+        real = [c for c in self.calls if c.startswith("apt-get install") and " -s " not in c]
+        self.assertEqual(len(real), 1, self.calls)
+        self.assertIn("--no-upgrade", real[0])
+
+    def test_08_a_stopped_cluster_has_nothing_to_lose(self):
+        subprocess.run(["pg_ctlcluster", "16", self.NAME, "stop", "-m", "fast"], check=True)
+        res = self.install(plan="Inst postgresql-16 [16.15-1] (16.16-1 PGDG:12 [amd64])\n")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(self.sql(f"SHOW {self.PRELOAD}"), "pg_stat_statements")
+
+    def reconfigure(self, key: str, value: str, **more: str):
+        """Change [cluster] values for this test; the old config is rendered back after it."""
+        make_config(self.conf, {**self.values, **{("cluster", k): v for k, v in {key: value, **more}.items()}})
+        self.addCleanup(self.install)
+        self.addCleanup(make_config, self.conf, self.values)
+
+    def test_09_a_new_port_is_a_pending_setting(self):
+        # The config names the new port while the server still listens on the old one.
+        self.reconfigure("port", "5998")
+        res = self.install()
+        self.assert_not_restarted(res, 3)
+        self.assertIn(f"need a cluster restart: port, {self.PRELOAD}\n", res.stderr)
+
+    def other_cluster(self, port: str, address: str = "localhost"):
+        other = ["16", "qpgother"]
+        self.addCleanup(subprocess.run, ["pg_dropcluster", "--stop", *other], capture_output=True)
+        subprocess.run(["pg_createcluster", *other, "-d", f"{self.BASE}/16/qpgother", "-p", port,
+                        "-o", f"listen_addresses={address}", "--start"],
+                       check=True, capture_output=True)
+
+    def assert_refused_either_way(self, message: str):
+        for args in ((), ("--allow-restart",)):
+            with self.subTest(args=args):
+                res = self.install(*args)
+                self.assert_not_restarted(res, 2)
+                self.assertIn(message, res.stderr)
+
+    def test_10_a_new_port_that_is_taken_is_refused(self):
+        self.other_cluster("5998")
+        self.reconfigure("port", "5998")
+        self.assert_refused_either_way("tailnet_address 127.0.0.1, port 5998: ")
+        # The other cluster is on another address, but it owns the port's unix socket.
+        self.reconfigure("tailnet_address", "127.0.0.2", port="5998")
+        self.assert_refused_either_way("port 5998: another server answers")
+
+    def test_11_a_configuration_that_would_not_start_is_refused(self):
+        other_crt = os.path.join(self.BASE, "other.crt")
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=other",
+                        "-out", other_crt, "-keyout", "/dev/null"], check=True, capture_output=True)
+        for key, value, message in (
+            ("ssl_cert_file", "/nonexistent/server.crt", "ssl_cert_file /nonexistent/server.crt"),
+            ("ssl_cert_file", other_crt, f"ssl_cert_file {other_crt}"),
+            ("tailnet_address", "192.0.2.1", "tailnet_address 192.0.2.1"),
+            ("tailnet_address", "127.0.0.1, 192.0.2.1", "tailnet_address 192.0.2.1"),
+        ):
+            with self.subTest(key=key, value=value):
+                self.reconfigure(key, value)
+                self.assert_refused_either_way(message)
+        make_config(self.conf, self.values)
+        key = self.values[("cluster", "ssl_key_file")]
+        self.addCleanup(os.chmod, key, 0o600)
+        os.chmod(key, 0o644)
+        self.assert_refused_either_way(f"ssl_key_file {key} has mode 0644")
+        os.chmod(key, 0o600)
+        bad = os.path.join(os.path.dirname(self.CONF_D), "60-bad.conf")
+        self.addCleanup(os.unlink, bad)
+        with open(bad, "w", encoding="utf-8") as fh:
+            fh.write("max_connections = many\n")
+        os.chmod(bad, 0o644)
+        self.assert_refused_either_way("refuses the new configuration")
+
+    def test_12_dry_run_says_what_a_restart_would_depend_on(self):
+        self.assertIn("name it, restart nothing, exit 3", self.install("--dry-run").stdout)
+        self.assertIn("restart the cluster if a setting needs it", self.install("--dry-run", "--allow-restart").stdout)
+
+    def test_13_an_answer_from_another_cluster_is_unknown(self):
+        # A pid file that names another cluster's port: that cluster's "no
+        # subscription" must not allow a restart of this one.
+        self.other_cluster("5998")
+        pid = f"{self.DATA}/postmaster.pid"
+        with open(pid, encoding="utf-8") as fh:
+            kept = fh.read()
+
+        def put(text: str):
+            with open(pid, "w", encoding="utf-8") as fh:
+                fh.write(text)
+
+        self.reconfigure("port", "5998")
+        self.addCleanup(put, kept)
+        put(kept.replace(f"\n{self.PORT}\n", "\n5998\n"))
+        res = self.install("--allow-restart")
+        self.assert_not_restarted(res, 2)
+        self.assertIn("qpgother", res.stderr)
+        self.assertIn("UNKNOWN", res.stderr)
+
+    def test_14_a_failed_restart_is_not_a_refusal(self):
+        res = self.install("--allow-restart", fail="systemctl restart *")
+        self.assert_not_restarted(res, 4)
+        self.assertIn("may be DOWN", res.stderr)
 
 
 if __name__ == "__main__":

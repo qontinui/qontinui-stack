@@ -114,6 +114,9 @@ class Psql:
         out = self._run(prefix + sql.rstrip().rstrip(";") + ";\n")
         result = []
         for row in csv.reader(io.StringIO(out)):
+            # psql writes a one-column empty string as a blank line, which the csv
+            # module reads as a row of no columns.
+            row = row or [""]
             result.append([None if v == NULL else v for v in row])
         return result
 

@@ -46,7 +46,7 @@
 #
 # USAGE
 #   install.sh [--config FILE] [--dry-run] [--root DIR] [--allow-unencrypted]
-#              [--enable-services]
+#              [--enable-services] [--allow-restart]
 #   install.sh --check [--config FILE] [--root DIR]
 #   install.sh --uninstall [--config FILE] [--dry-run] [--root DIR]
 #
@@ -55,13 +55,25 @@
 #   --dry-run       print every action; change nothing; no root needed
 #   --root DIR      write every file under DIR instead of / and skip packages,
 #                   the cluster and systemd (a staging tree; CI uses it)
+#   --allow-restart  restart the running cluster when a changed setting needs
+#                   it. Without this flag install.sh never restarts a running
+#                   cluster: it names the settings and exits 3. A cluster that
+#                   holds a subscription is refused with or without the flag.
 #   --allow-placeholders  accept REPLACE_ME values (only with --root/--dry-run)
 #
 # Every managed file starts with the marker line
 #   # managed-by: qontinui-stack/local/postgres/install.sh
 # which is how --uninstall recognises its own files.
 #
-# Exit codes: 0 ok; 1 --check found a failure; 2 usage/precondition refused.
+# The server package is never upgraded while a cluster is online, because that
+# upgrade stops every running 16 cluster. If installing a missing package would
+# pull it in, install.sh refuses (exit 2), with or without --allow-restart.
+# Upgrade the server with apt, in a planned window.
+#
+# Exit codes: 0 ok; 1 --check found a failure; 2 usage/precondition refused;
+# 3 installed, but NOT live: settings wait for a cluster restart (named in the
+# last lines; the check still ran, and its own result is printed there);
+# 4 --allow-restart was given and the restart FAILED: the server may be DOWN.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -73,6 +85,7 @@ ROOT=""
 ALLOW_UNENCRYPTED=0
 ENABLE_SERVICES=0
 ALLOW_PLACEHOLDERS=0
+ALLOW_RESTART=0
 
 die() { echo "install.sh: $*" >&2; exit 2; }
 say() { echo "==> $*"; }
@@ -87,6 +100,7 @@ while [ $# -gt 0 ]; do
     --allow-unencrypted) ALLOW_UNENCRYPTED=1 ;;
     --enable-services) ENABLE_SERVICES=1 ;;
     --allow-placeholders) ALLOW_PLACEHOLDERS=1 ;;
+    --allow-restart) ALLOW_RESTART=1 ;;
     -h|--help) sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown argument: $1" ;;
   esac
@@ -291,14 +305,35 @@ install_packages() {
     printf '%s\n# Installing postgresql-%s must not create the default "main" cluster.\ncreate_main_cluster = false\n' \
       "$MARKER" "$PG_VERSION" > /etc/postgresql-common/createcluster.d/50-qontinui.conf
   fi
+  # needrestart's apt hook restarts services whose libraries changed (by itself on
+  # Ubuntu), the running cluster included.
+  export NEEDRESTART_SUSPEND=1
   if ! ls /etc/apt/sources.list.d/pgdg.* >/dev/null 2>&1; then
     run apt-get update -qq
-    run apt-get install -y -qq postgresql-common ca-certificates
+    run apt-get install -y -qq --no-upgrade postgresql-common ca-certificates
     run /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
   fi
   run apt-get update -qq
-  run apt-get install -y -qq "postgresql-$PG_VERSION" "postgresql-$PG_VERSION-pgvector" \
-    "postgresql-client-$PG_VERSION" pgbackrest python3 curl
+  local pkgs=("postgresql-$PG_VERSION" "postgresql-$PG_VERSION-pgvector"
+    "postgresql-client-$PG_VERSION" pgbackrest python3 curl)
+  if [ "$DRY" = 0 ]; then refuse_server_upgrade "${pkgs[@]}"; fi
+  run apt-get install -y -qq --no-upgrade "${pkgs[@]}"
+}
+
+# postgresql-N's prerm stops every running N cluster, so upgrading the server is
+# a restart nobody asked for. --no-upgrade leaves installed packages alone, but a
+# MISSING package can still depend on a newer server and pull the upgrade in: ask
+# apt first. A cluster that is not online, and a first install, have nothing to lose.
+refuse_server_upgrade() {
+  command -v pg_lsclusters >/dev/null 2>&1 || return 0
+  local clusters plan server="postgresql-$PG_VERSION"
+  clusters="$(pg_lsclusters --no-header "$PG_VERSION")" || die "pg_lsclusters failed, so whether a cluster is running is UNKNOWN. Nothing was installed."
+  grep -q online <<<"$clusters" || return 0
+  plan="$(apt-get install -s --no-upgrade "$@")" || die "apt-get could not simulate the package install (error above), so whether it would restart the running cluster is UNKNOWN. Nothing was installed."
+  if grep -qE "^(Inst $server \\[|(Remv|Purg) $server )" <<<"$plan"; then
+    grep -E "^(Inst|Remv|Purg) $server " <<<"$plan" >&2
+    die "installing the missing packages would upgrade or remove $server, which stops the running cluster. Nothing was installed. Upgrade it with apt in a planned window, then re-run."
+  fi
 }
 
 create_cluster() {
@@ -384,6 +419,98 @@ PY
   done <<<"$repos"
 }
 
+# Names of the settings that wait for a restart nobody allowed; see do_install.
+RESTART_PENDING=""
+
+cluster_conf() { echo "/etc/postgresql/$PG_VERSION/$CLUSTER/postgresql.conf"; }
+
+# One query to the server running in $DATA_DIR, on the port and socket directory
+# it is using now (lines 4 and 5 of its postmaster.pid).
+live_sql() {
+  local port sock
+  port="$(sed -n 4p "$DATA_DIR/postmaster.pid")" || return 1
+  sock="$(sed -n 5p "$DATA_DIR/postmaster.pid")" || return 1
+  if [ -z "$port" ] || [ -z "$sock" ]; then echo "no port or socket in $DATA_DIR/postmaster.pid" >&2; return 1; fi
+  runuser -u postgres -- psql -X -qtA -h "$sock" -p "$port" -d postgres -c "$1"
+}
+
+# Settings the running server holds back until a restart. A restart is an outage
+# for everything connected, so it happens only under --allow-restart, and a read
+# that fails is UNKNOWN: never "nothing pending", and never a reason to restart.
+apply_pending_restart() {
+  local unit="postgresql@$PG_VERSION-$CLUSTER" pending subs answered
+  local unknown="so whether settings wait for a cluster restart is UNKNOWN. Nothing was restarted. The files are installed, but do not read them as live."
+  # Ask the cluster that $unit would restart, and prove it was the one that
+  # answered: the port in the config may be new (the server still listens on the
+  # old one) and may even belong to another cluster.
+  answered="$(live_sql "SHOW config_file")" || die "could not ask the running cluster in $DATA_DIR (error above), $unknown"
+  [ "$answered" = "$(cluster_conf)" ] || die "the server running in $DATA_DIR reads '$answered', not $(cluster_conf), $unknown"
+  pending="$(live_sql "SELECT string_agg(name, ', ' ORDER BY name) FROM pg_settings WHERE pending_restart")" \
+    || die "could not read pg_settings (error above), $unknown"
+  [ -n "$pending" ] || return 0
+  subs="$(live_sql "SELECT count(*) FROM pg_subscription")" || subs=UNKNOWN
+  if [ "$subs" != 0 ]; then
+    # A restart stops apply; an unbounded stop invalidates the publisher's
+    # slot (D11). Never restart a subscriber unattended.
+    die "these settings need a cluster restart: $pending. But pg_subscription holds ${subs} subscription(s) (or could not be read), so --allow-restart does not apply. Restart it yourself in a planned window: systemctl restart $unit"
+  fi
+  if [ "$ALLOW_RESTART" = 0 ]; then
+    say "settings pending restart ($pending): NOT restarting the cluster without --allow-restart"
+    RESTART_PENDING="$pending"
+    return 0
+  fi
+  say "settings pending restart ($pending): restarting the cluster (--allow-restart; it holds no subscription)"
+  if ! systemctl restart "$unit.service"; then
+    echo "install.sh: the restart of $unit FAILED and the server may be DOWN. Read: journalctl -u $unit, and the newest log in $DATA_DIR/log" >&2
+    exit 4
+  fi
+}
+
+# A running server survives a reload of a broken configuration (it keeps the old
+# values), and the next restart then takes it down. Try what the rendered settings
+# can break: that postgres accepts the files, that the certificate matches the
+# key and the key's mode is one postgres takes, and that the address and port are
+# free (the port of the server already running in $DATA_DIR counts as free). Other
+# causes remain, such as a preload library that does not load: a restart that
+# fails exits 4.
+refuse_unstartable_config() {
+  local installed="Nothing was reloaded or restarted, but the new files are installed: the server would not come back from a restart or a reboot. Fix it, then re-run."
+  runuser -u postgres -- "/usr/lib/postgresql/$PG_VERSION/bin/postgres" -C port -c "config_file=$(cluster_conf)" >/dev/null \
+    || die "postgres refuses the new configuration (error above). $installed"
+  runuser -u postgres -- python3 -I - "$(conf_get cluster ssl_cert_file '')" "$(conf_get cluster ssl_key_file '')" \
+    "$(conf_get cluster tailnet_address '')" "$PORT" "$DATA_DIR/postmaster.pid" <<'PY' || die "the server would not start with the new configuration (error above). $installed"
+import os, socket, ssl, sys
+cert, key, addr, port, pidfile = sys.argv[1:]
+try:
+    ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(cert, key, password="")
+except (OSError, ValueError) as exc:
+    sys.exit(f"ssl_cert_file {cert} with ssl_key_file {key}: {exc}")
+st = os.stat(key)
+if st.st_mode & (0o037 if st.st_uid == 0 else 0o077):
+    sys.exit(f"ssl_key_file {key} has mode {st.st_mode & 0o777:04o}: postgres takes 0600, or 0640 when root owns it")
+try:
+    with open(pidfile, encoding="utf-8") as fh:
+        lines = fh.read().splitlines()
+    os.kill(int(lines[0]), 0)
+    live = lines[3]
+except (OSError, ValueError, IndexError):
+    live = None  # not running: the port must be free
+for one in (a.strip() for a in addr.split(",")):
+    try:
+        family, kind, _, _, where = socket.getaddrinfo(one, 0 if port == live else int(port), type=socket.SOCK_STREAM)[0]
+        with socket.socket(family, kind) as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind(where)
+            s.listen(1)
+    except OSError as exc:
+        sys.exit(f"tailnet_address {one}, port {port}: {exc}")
+if port != live:  # a cluster on another address still owns the port's unix socket
+    with socket.socket(socket.AF_UNIX) as s:
+        if s.connect_ex(f"/var/run/postgresql/.s.PGSQL.{port}") == 0:
+            sys.exit(f"port {port}: another server answers on /var/run/postgresql/.s.PGSQL.{port}")
+PY
+}
+
 systemd_apply() {
   if [ -n "$ROOT" ]; then echo "SKIP systemd (--root)"; return; fi
   run systemctl daemon-reload
@@ -393,27 +520,18 @@ systemd_apply() {
     local key; key="$(conf_get cluster ssl_key_file '')"
     runuser -u postgres -- test -r "$key" \
       || die "ssl_key_file '$key' is not readable by postgres: chown postgres and chmod 0600 it (or 0640 root:ssl-cert), then re-run"
+    refuse_unstartable_config
   fi
   run systemctl enable --now "postgresql@$PG_VERSION-$CLUSTER.service"
-  # pg_hba/conf.d changes: a reload picks up pg_hba; listen_addresses, ssl
-  # and wal_level need a restart, done only when the running values differ.
+  # A reload picks up pg_hba and most settings; shared_preload_libraries,
+  # listen_addresses, wal_level, archive_mode and the like need a restart.
   run systemctl reload "postgresql@$PG_VERSION-$CLUSTER.service"
   if [ "$DRY" = 0 ]; then
-    local pending
-    pending="$(runuser -u postgres -- psql -X -qtA -p "$PORT" -c \
-      "SELECT count(*) FROM pg_settings WHERE pending_restart" 2>/dev/null || echo 0)"
-    if [ "${pending:-0}" != 0 ]; then
-      local subs
-      subs="$(runuser -u postgres -- psql -X -qtA -p "$PORT" -d postgres -c \
-        "SELECT count(*) FROM pg_subscription" 2>/dev/null || echo UNKNOWN)"
-      if [ "$subs" != 0 ]; then
-        # A restart stops apply; an unbounded stop invalidates the publisher's
-        # slot (D11). Never restart a subscriber unattended.
-        die "settings need a cluster restart, but pg_subscription holds ${subs} subscription(s) (or could not be read). Restart it yourself in a planned window: systemctl restart postgresql@$PG_VERSION-$CLUSTER"
-      fi
-      say "settings pending restart: restarting the cluster (it holds no subscription)"
-      systemctl restart "postgresql@$PG_VERSION-$CLUSTER.service"
-    fi
+    apply_pending_restart
+  elif [ "$ALLOW_RESTART" = 1 ]; then
+    echo "+ (dry-run) restart the cluster if a setting needs it and it holds no subscription (--allow-restart)"
+  else
+    echo "+ (dry-run) if a setting needs a cluster restart: name it, restart nothing, exit 3"
   fi
   if [ "$ENABLE_SERVICES" = 1 ]; then
     for u in "${UNIT_NAMES[@]}"; do run systemctl enable --now "qontinui-pg-$u"; done
@@ -439,7 +557,17 @@ do_install() {
   systemd_apply
   if [ "$DRY" = 1 ]; then say "dry run: nothing was changed"; return 0; fi
   say "check"
-  do_check
+  if [ -z "$RESTART_PENDING" ]; then do_check; return; fi
+  local rc=0
+  do_check || rc=$?
+  {
+    echo "install.sh: installed, NOT live (the check above returned $rc)."
+    echo "These settings need a cluster restart: $RESTART_PENDING"
+    echo "The server still runs with the old values. A restart drops every connection. In a planned window, either"
+    echo "  re-run this command with --allow-restart, or"
+    echo "  systemctl restart postgresql@$PG_VERSION-$CLUSTER, then install.sh --check"
+  } >&2
+  return 3
 }
 
 # ----------------------------------------------------------------- uninstall
