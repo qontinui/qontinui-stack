@@ -15,32 +15,23 @@
 	# request's uri and headers. coord's /ws and web's WebSocket routes take
 	# their bearer as ?token=, so without this filter the prod edge log held
 	# live device JWTs and Cognito ID tokens (finding d1971170). Caddy redacts
-	# Authorization and Cookie itself. The query names are exact (Caddy has no
-	# wildcard and matches case-sensitively, hence Token / TOKEN): the one query
-	# bearer coord and web accept today (token) plus the usual OAuth / signed-URL
-	# names. A new query bearer must be added here. The headers are the
+	# Authorization and Cookie itself. A field takes one filter, so one
+	# multi_regexp masks both places a uri carries a credential:
+	#   - query values, by exact name in any case: the one query bearer coord and
+	#     web accept today (token) plus the usual OAuth / signed-URL names. A name
+	#     sent percent-encoded is not matched.
+	#   - path segments: web's POST /pair-codes/{code}/redeem and
+	#     DELETE /push-devices/{push_token}, the only two routes behind this edge
+	#     that take a credential in the path.
+	# A new query bearer or path credential must be added here. The headers are the
 	# credential headers coord and web read, plus Sec-WebSocket-Protocol (a
 	# subprotocol bearer) and Referer (a page URL may carry a token).
 	log default {
 		format filter {
 			wrap json
-			request>uri query {
-				replace token REDACTED
-				replace Token REDACTED
-				replace TOKEN REDACTED
-				replace access_token REDACTED
-				replace id_token REDACTED
-				replace refresh_token REDACTED
-				replace code REDACTED
-				replace client_secret REDACTED
-				replace signature REDACTED
-				replace sig REDACTED
-				replace X-Amz-Signature REDACTED
-				replace X-Amz-Credential REDACTED
-				replace X-Amz-Security-Token REDACTED
-				replace AWSAccessKeyId REDACTED
-				replace api_key REDACTED
-				replace password REDACTED
+			request>uri multi_regexp {
+				regexp "(?i)([?&](?:token|access_token|id_token|refresh_token|code|client_secret|signature|sig|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|AWSAccessKeyId|api_key|password)=)[^&#]*" "${1}REDACTED"
+				regexp "(?i)(/(?:pair-codes|push-devices)/)[^/?#]+" "${1}REDACTED"
 			}
 			request>headers>Sec-Websocket-Protocol delete
 			request>headers>X-Metrics-Token delete
