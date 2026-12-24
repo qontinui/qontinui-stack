@@ -61,7 +61,7 @@ one credential chain for both.
 | `scripts/move-pem-env-to-files.sh` | Nilan (deploy.sh, install.sh) | moves coord's three PEM private keys from `coord.env` into `secrets/coord-keys/` (compose file secrets); `--check` |
 | `scripts/set-compose-env.sh` | Nilan | upserts the image tags, or the tunnel token, in `compose.env` |
 | `scripts/set-pg-password.sh` | Nilan | sets the local `qontinui_user` password from `/data/prod/secrets/generated.json` |
-| `scripts/logical-dump.sh` | Nilan (timer) | one `pg_dump` a night of the non-coord schemas (due at 03:30 UTC, retried hourly until it succeeds), 14 kept |
+| `scripts/logical-dump.sh` | Nilan (timer) | one `pg_dump` a night of every schema except `coord`, so a new schema is included without an edit (due at 03:30 UTC, retried hourly until it succeeds), 14 kept |
 | `scripts/apply.sh` | Nilan | applies a landed commit of this repo: install, recreate every changed coord / web / edge service, verify, put the previous commit back on failure (`deploy-stack.yml` runs it) |
 | `deploy-runner/install-deploy-runner.sh` | Nilan | the three production-deploy GitHub Actions runners (coord, web, stack); `--check`, `--uninstall` |
 
