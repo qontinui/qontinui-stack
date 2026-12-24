@@ -70,7 +70,10 @@
 # pull it in, install.sh refuses (exit 2), with or without --allow-restart.
 # Upgrade the server with apt, in a planned window.
 #
-# Exit codes: 0 ok; 1 --check found a failure; 2 usage/precondition refused;
+# Exit codes: 0 ok; 1 --check found a failure;
+# 2 refused or UNKNOWN: bad usage, a precondition, or an answer it could not get.
+# NOT always "nothing changed": it can come after packages, the new files or a
+# reload. The message says what was left in place;
 # 3 installed, but NOT live: settings wait for a cluster restart (named in the
 # last lines; the check still ran, and its own result is printed there);
 # 4 --allow-restart was given and the restart FAILED: the server may be DOWN.
@@ -438,7 +441,7 @@ live_sql() {
 # for everything connected, so it happens only under --allow-restart, and a read
 # that fails is UNKNOWN: never "nothing pending", and never a reason to restart.
 apply_pending_restart() {
-  local unit="postgresql@$PG_VERSION-$CLUSTER" pending subs answered
+  local unit="postgresql@$PG_VERSION-$CLUSTER" pending subs answered hba
   local unknown="so whether settings wait for a cluster restart is UNKNOWN. Nothing was restarted. The files are installed, but do not read them as live."
   # Ask the cluster that $unit would restart, and prove it was the one that
   # answered: the port in the config may be new (the server still listens on the
@@ -448,6 +451,12 @@ apply_pending_restart() {
   pending="$(live_sql "SELECT string_agg(name, ', ' ORDER BY name) FROM pg_settings WHERE pending_restart")" \
     || die "could not read pg_settings (error above), $unknown"
   [ -n "$pending" ] || return 0
+  # An invalid pg_hba.conf keeps the server down after a restart, a reload only
+  # logs it, and `postgres -C` does not read it. Asked before anything below
+  # restarts the cluster or tells somebody to.
+  hba="$(live_sql "SELECT string_agg(format('%s line %s: %s', file_name, line_number, error), '; ' ORDER BY rule_number, file_name, line_number) FROM pg_hba_file_rules WHERE error IS NOT NULL")" \
+    || die "could not read pg_hba_file_rules (error above), so whether the server would start again is UNKNOWN. Nothing was restarted. These settings need a cluster restart: $pending"
+  [ -z "$hba" ] || die "pg_hba.conf is invalid, so the server would not come back from a restart or a reboot: $hba. Nothing was restarted, and the server keeps the rules it had. Fix it, then re-run. These settings need a cluster restart: $pending"
   subs="$(live_sql "SELECT count(*) FROM pg_subscription")" || subs=UNKNOWN
   if [ "$subs" != 0 ]; then
     # A restart stops apply; an unbounded stop invalidates the publisher's
@@ -469,17 +478,17 @@ apply_pending_restart() {
 # A running server survives a reload of a broken configuration (it keeps the old
 # values), and the next restart then takes it down. Try what the rendered settings
 # can break: that postgres accepts the files, that the certificate matches the
-# key and the key's mode is one postgres takes, and that the address and port are
-# free (the port of the server already running in $DATA_DIR counts as free). Other
-# causes remain, such as a preload library that does not load: a restart that
-# fails exits 4.
+# key and the key's mode is one postgres takes, and that the port is free on each
+# address (one that the server running in $DATA_DIR listens on itself counts as
+# free). pg_hba.conf is apply_pending_restart's to ask about. Other causes remain,
+# such as a preload library that does not load: a restart that fails exits 4.
 refuse_unstartable_config() {
   local installed="Nothing was reloaded or restarted, but the new files are installed: the server would not come back from a restart or a reboot. Fix it, then re-run."
   runuser -u postgres -- "/usr/lib/postgresql/$PG_VERSION/bin/postgres" -C port -c "config_file=$(cluster_conf)" >/dev/null \
     || die "postgres refuses the new configuration (error above). $installed"
   runuser -u postgres -- python3 -I - "$(conf_get cluster ssl_cert_file '')" "$(conf_get cluster ssl_key_file '')" \
     "$(conf_get cluster tailnet_address '')" "$PORT" "$DATA_DIR/postmaster.pid" <<'PY' || die "the server would not start with the new configuration (error above). $installed"
-import os, socket, ssl, sys
+import ipaddress, os, re, socket, ssl, struct, sys
 cert, key, addr, port, pidfile = sys.argv[1:]
 try:
     ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(cert, key, password="")
@@ -491,13 +500,41 @@ if st.st_mode & (0o037 if st.st_uid == 0 else 0o077):
 try:
     with open(pidfile, encoding="utf-8") as fh:
         lines = fh.read().splitlines()
-    os.kill(int(lines[0]), 0)
+    pid = int(lines[0])
+    os.kill(pid, 0)
     live = lines[3]
 except (OSError, ValueError, IndexError):
-    live = None  # not running: the port must be free
+    pid = live = None  # not running: the port must be free
+def listening(pid, port):
+    '''The addresses process `pid` itself listens on at `port`. What cannot be read
+    is left out, so its address is tried for real and refused.'''
+    inodes, found = set(), set()
+    try:
+        for fd in os.listdir(f"/proc/{pid}/fd"):
+            try:
+                inodes.update(re.findall(r"^socket:\[(\d+)\]$", os.readlink(f"/proc/{pid}/fd/{fd}")))
+            except OSError:
+                pass  # closed meanwhile
+        for table in ("tcp", "tcp6"):
+            if not os.path.exists(f"/proc/{pid}/net/{table}"):
+                continue  # no IPv6 on this host
+            with open(f"/proc/{pid}/net/{table}", encoding="ascii") as fh:
+                for row in (line.split() for line in fh.readlines()[1:]):
+                    where, _, at = row[1].partition(":")
+                    if row[3] == "0A" and row[9] in inodes and int(at, 16) == int(port):  # 0A: LISTEN
+                        raw = bytes.fromhex(where)  # 32-bit words in host byte order
+                        words = struct.unpack(f"={len(raw) // 4}I", raw)
+                        found.add(ipaddress.ip_address(struct.pack(f">{len(words)}I", *words)))
+    except OSError as exc:
+        print(f"which addresses the running server listens on is not readable: {exc}", file=sys.stderr)
+    return found
+ours = listening(pid, port) if pid else set()
 for one in (a.strip() for a in addr.split(",")):
     try:
-        family, kind, _, _, where = socket.getaddrinfo(one, 0 if port == live else int(port), type=socket.SOCK_STREAM)[0]
+        family, kind, _, _, where = socket.getaddrinfo(one, int(port), type=socket.SOCK_STREAM)[0]
+        ip = ipaddress.ip_address(where[0].partition("%")[0])
+        if ours & {ip, ipaddress.ip_address("0.0.0.0" if ip.version == 4 else "::")}:
+            where = (where[0], 0, *where[2:])  # the server's own port: only the address is tried
         with socket.socket(family, kind) as s:
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             s.bind(where)
