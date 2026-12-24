@@ -8,12 +8,22 @@ route and how the bearer arrived (query, header, subprotocol, cookie or none). T
 in the container's own log, which goes when the container is replaced, so
 deploy.sh appends this line to /data/prod/logs/ws-auth-carrier.jsonl first.
 
+    cat /data/prod/logs/ws-auth-carrier.jsonl | ws_auth_carrier_tally.py --report DAYS
+
+The second form reads those lines back (add the running container's line, made
+by the first form, to the input) and says, for the last DAYS days, when each
+route last saw each carrier and which time no line covers. It takes the latest
+sighting from every line, because a log that rotated between two tallies of one
+container no longer holds what the earlier line saw.
+
 `from` and `to` are the first and last timestamps the log still held. A count
 says nothing about time outside them: a gap between one line's `to` and the next
 line's `from` is UNKNOWN, not zero. Lines with the same `container` are
-cumulative counts of one log: read the last, never their sum. Only the route, the carrier and times are
+cumulative counts of one log: never add them up. Only the route, the carrier
+and times are
 written, never any other part of a log line. Exit 1, printing nothing, when the
-input has no timestamped line. Standard library only.
+input has no timestamped line, or, for --report, no readable record. Standard
+library only.
 """
 
 from __future__ import annotations
@@ -22,6 +32,7 @@ import json
 import re
 import sys
 from collections.abc import Iterable
+from datetime import datetime, timedelta, timezone
 
 STAMP_RE = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+Z$")
 
@@ -62,14 +73,68 @@ def tally(lines: Iterable[str], tag: str, container: str) -> dict | None:
     }
 
 
+def stamp_of(when: datetime) -> str:
+    return when.strftime("%Y-%m-%dT%H:%M:%S.000000000Z")
+
+
+def report(lines: Iterable[str], days: int, now: datetime) -> dict | None:
+    since, until = stamp_of(now - timedelta(days=days)), stamp_of(now)
+    spans: list[tuple[str, str]] = []
+    routes: dict[str, dict[str, str]] = {}
+    unreadable = 0
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+            span = (str(record["from"]), str(record["to"]))
+            rows = [(str(c["route"]), str(c["carrier"]), str(c["last"])) for c in record["carriers"]]
+        except (ValueError, KeyError, TypeError):
+            unreadable += 1
+            continue
+        spans.append(span)
+        for route, carrier, last in rows:
+            seen = routes.setdefault(route, {})
+            seen[carrier] = max(last, seen.get(carrier, last))
+    if not spans:
+        return None
+    uncovered, reached = [], since
+    for start, end in sorted(spans):
+        if start > reached and reached < until:
+            uncovered.append([reached, min(start, until)])
+        reached = max(reached, end)
+    if reached < until:
+        uncovered.append([reached, until])
+    return {
+        "since": since,
+        "until": until,
+        "uncovered": uncovered,
+        "unreadable_lines": unreadable,
+        "routes": [
+            {"route": r, "query_in_window": routes[r].get("query", "") >= since, "last": routes[r]}
+            for r in sorted(routes)
+        ],
+    }
+
+
 def main(argv: list[str]) -> int:
-    if len(argv) != 3:
-        print("usage: ws_auth_carrier_tally.py TAG CONTAINER < timestamped-log", file=sys.stderr)
+    reading = len(argv) == 3 and argv[1] == "--report"
+    if len(argv) != 3 or (reading and not argv[2].isdigit()):
+        print(
+            "usage: ws_auth_carrier_tally.py TAG CONTAINER < timestamped-log\n"
+            "       ws_auth_carrier_tally.py --report DAYS < ws-auth-carrier.jsonl",
+            file=sys.stderr,
+        )
         return 2
     sys.stdin.reconfigure(encoding="utf-8", errors="replace")
-    out = tally(sys.stdin, argv[1], argv[2])
+    if reading:
+        out = report(sys.stdin, int(argv[2]), datetime.now(timezone.utc))
+        missing = "no readable record"
+    else:
+        out = tally(sys.stdin, argv[1], argv[2])
+        missing = "no timestamped log line"
     if out is None:
-        print("ws_auth_carrier_tally: no timestamped log line", file=sys.stderr)
+        print(f"ws_auth_carrier_tally: {missing}", file=sys.stderr)
         return 1
     print(json.dumps(out))
     return 0

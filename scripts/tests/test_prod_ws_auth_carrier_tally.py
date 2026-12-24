@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 
 SCRIPTS = pathlib.Path(__file__).resolve().parents[2] / "local" / "prod" / "scripts"
 _spec = importlib.util.spec_from_file_location(
@@ -65,6 +66,68 @@ class Tally(unittest.TestCase):
 
     def test_no_timestamped_line_is_unknown_not_zero(self) -> None:
         self.assertIsNone(mod.tally(["Error: No such container\n"], "abc", "c1"))
+
+
+def record(start: str, end: str, *rows: tuple[str, str, str]) -> str:
+    z = ":00.000000000Z"
+    carriers = [{"route": r, "carrier": c, "n": 1, "last": last + z} for r, c, last in rows]
+    return json.dumps({"container": "c1", "from": start + z, "to": end + z, "carriers": carriers}) + "\n"
+
+
+class Report(unittest.TestCase):
+    NOW = datetime(2026, 12, 30, 0, 0, tzinfo=timezone.utc)
+
+    def test_a_sighting_a_rotated_log_dropped_is_still_reported(self) -> None:
+        out = mod.report(
+            [
+                record("2026-12-22T00:00", "2026-12-25T00:00", ("/a", "query", "2026-12-24T00:00")),
+                record("2026-12-24T12:00", "2026-12-30T00:00", ("/a", "header", "2026-12-29T00:00")),
+            ],
+            7,
+            self.NOW,
+        )
+        self.assertTrue(out["routes"][0]["query_in_window"])
+        self.assertEqual(out["uncovered"], [])
+
+    def test_uncovered_time_and_unreadable_lines_are_named(self) -> None:
+        out = mod.report(
+            [
+                record("2026-12-24T00:00", "2026-12-25T00:00", ("/a", "query", "2026-12-24T00:00")),
+                '{"from": "cut off\n',
+                record("2026-12-26T00:00", "2026-12-29T00:00", ("/b", "query", "2026-12-26T00:00")),
+            ],
+            5,
+            self.NOW,
+        )
+        self.assertEqual(
+            [[a[:10], b[:10]] for a, b in out["uncovered"]],
+            [["2026-12-25", "2026-12-26"], ["2026-12-29", "2026-12-30"]],
+        )
+        self.assertEqual(out["unreadable_lines"], 1)
+        self.assertEqual(
+            [(r["route"], r["query_in_window"]) for r in out["routes"]],
+            [("/a", False), ("/b", True)],
+        )
+
+    def test_no_record_is_unknown_not_zero(self) -> None:
+        self.assertIsNone(mod.report(["\n", "not json\n"], 7, self.NOW))
+
+    def test_the_command_line_reads_what_the_tally_wrote(self) -> None:
+        script = str(SCRIPTS / "ws_auth_carrier_tally.py")
+
+        def run(args: list[str], text: str) -> str:
+            return subprocess.run(
+                [sys.executable, script, *args],
+                input=text,
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=30,
+            ).stdout
+
+        line = run(["tag", "c1"], ev(1, "/a", "query"))
+        out = json.loads(run(["--report", "100000"], line))
+        self.assertTrue(out["routes"][0]["query_in_window"])
 
 
 class DeployCallsIt(unittest.TestCase):
