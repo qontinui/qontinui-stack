@@ -31,7 +31,7 @@ for svc in coord web; do
     || die "IAM user $user does not exist: apply module.nilan_service_users first"
   existing="$(aws iam list-access-keys --user-name "$user" --query 'AccessKeyMetadata[].AccessKeyId' --output text)"
   held="$(ssh -o BatchMode=yes "$PROD_HOST" "sudo jq -r .AccessKey.AccessKeyId $PROD_SECRETS/iam-$svc.json 2>/dev/null" || true)"
-  if [ "$rotate" = 0 ] && [ -n "$held" ] && printf '%s\n' "$existing" | tr '\t' '\n' | grep -qx "$held"; then
+  if [ "$rotate" = 0 ] && [ -n "$held" ] && grep -qx "$held" < <(printf '%s\n' "$existing" | tr '\t' '\n'); then
     say "$user: Nilan already holds live key $held; nothing to do"
     continue
   fi
@@ -40,9 +40,9 @@ for svc in coord web; do
   aws iam create-access-key --user-name "$user" --output json \
     | ssh -o BatchMode=yes "$PROD_HOST" "sudo install -d -m 0700 $PROD_SECRETS && sudo install -m 0600 /dev/stdin $PROD_SECRETS/iam-$svc.json"
   new="$(ssh -o BatchMode=yes "$PROD_HOST" "sudo jq -r .AccessKey.AccessKeyId $PROD_SECRETS/iam-$svc.json")"
-  printf '%s\n' "$existing" | tr '\t' '\n' | grep -qx "$new" && die "$user: key on Nilan is not the new one"
-  aws iam list-access-keys --user-name "$user" --query 'AccessKeyMetadata[].AccessKeyId' --output text \
-    | tr '\t' '\n' | grep -qx "$new" || die "$user: new key $new not listed by IAM"
+  grep -qx "$new" < <(printf '%s\n' "$existing" | tr '\t' '\n') && die "$user: key on Nilan is not the new one"
+  grep -qx "$new" < <(aws iam list-access-keys --user-name "$user" --query 'AccessKeyMetadata[].AccessKeyId' --output text \
+    | tr '\t' '\n') || die "$user: new key $new not listed by IAM"
   say "$user: new key $new is on Nilan and listed by IAM"
   if [ "$rotate" = 1 ] && [ -n "$existing" ]; then
     say "$user: OLD key(s) to delete once the new key is in the env files and the stack restarted: $existing"
