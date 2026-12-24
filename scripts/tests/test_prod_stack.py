@@ -296,6 +296,37 @@ class Caddy(unittest.TestCase):
         self.assertIn("web:8000", CADDY)
         self.assertIn("coord:9870", CADDY)
 
+    def _logged_uri(self, uri: str) -> str:
+        """What the edge's log filter leaves of ``uri``, by the Caddyfile's own patterns."""
+        block = re.search(r"request>uri multi_regexp \{\n(.*?)\n\s*\}", CADDY, re.S)
+        self.assertIsNotNone(block)
+        rules = re.findall(r'regexp "([^"]+)" "([^"]+)"', block.group(1))
+        self.assertEqual(len(rules), 2)
+        for pattern, replacement in rules:
+            uri = re.sub(pattern, replacement.replace("${1}", r"\g<1>"), uri)
+        return uri
+
+    def test_the_error_log_masks_path_credentials(self) -> None:
+        for uri, logged in (
+            ("/api/v1/devices/push-devices/ExponentPushToken%5BSECRET%5D", "/api/v1/devices/push-devices/REDACTED"),
+            ("/api/v1/devices/push-devices/ExponentPushToken[SECRET]?a=1", "/api/v1/devices/push-devices/REDACTED?a=1"),
+            ("/api/v1/pair-codes/SECRET/redeem", "/api/v1/pair-codes/REDACTED/redeem"),
+        ):
+            self.assertEqual(self._logged_uri(uri), logged)
+
+    def test_the_error_log_masks_query_credentials(self) -> None:
+        names = (
+            "token Token TOKEN access_token id_token refresh_token code client_secret signature sig "
+            "X-Amz-Signature X-Amz-Credential X-Amz-Security-Token AWSAccessKeyId api_key password"
+        )
+        for name in names.split():
+            self.assertEqual(self._logged_uri(f"/ws?a=1&{name}=SECRET&b=2"), f"/ws?a=1&{name}=REDACTED&b=2")
+            self.assertEqual(self._logged_uri(f"/ws?{name}=SECRET"), f"/ws?{name}=REDACTED")
+
+    def test_the_error_log_keeps_what_is_not_a_credential(self) -> None:
+        for uri in ("/api/v1/devices/push-devices", "/api/v1/pair-codes", "/x?token_id=7&zipcode=1", "/coord/health"):
+            self.assertEqual(self._logged_uri(uri), uri)
+
     def test_admin_api_off(self) -> None:
         self.assertRegex(CADDY, r"(?m)^\s*admin off\s*$")
 
