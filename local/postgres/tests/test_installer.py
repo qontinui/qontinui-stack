@@ -55,8 +55,8 @@ def make_config(path: str, overrides: dict | None = None) -> None:
     os.chmod(path, 0o640)
 
 
-def sh(*args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["bash", INSTALL, *args], capture_output=True, text=True, timeout=120)
+def sh(*args: str, cwd: str | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(["bash", INSTALL, *args], capture_output=True, text=True, timeout=120, cwd=cwd)
 
 
 class InstallerTest(unittest.TestCase):
@@ -490,6 +490,19 @@ class PgBackRestReposTest(unittest.TestCase):
                             "keys are lower-case")
         self.assert_refused({("pgbackrest.repo1", "S3-Key"): "x"}, "keys are lower-case")
         self.assert_refused({("pgbackrest.repo1", "sftp-host"): "10.0.0.1\nrepo1-cipher-type=none"}, "one line")
+
+    def test_12b_enabled_is_read_in_any_case(self):
+        # The renderer's getboolean ignores case, so the shell must too: else the
+        # units render while the passphrases are never generated.
+        for value in ("True", "YES", "On"):
+            with self.subTest(enabled=value):
+                shutil.rmtree(self.root, ignore_errors=True)
+                res = self.install({("pgbackrest", "enabled"): value})
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                for name in ("qontinui-repo1-cipher.conf", "qontinui-repo2-cipher.conf"):
+                    self.assertTrue(os.path.isfile(self.conf_d(name)), f"{name} was not written")
+                check = sh("--check", "--root", self.root)
+                self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
 
     def test_13_a_secrets_file_postgres_cannot_read_fails_check(self):
         self.assertEqual(self.install().returncode, 0)
@@ -944,23 +957,31 @@ class PgBackRestVersionTest(unittest.TestCase):
         self.assertEqual([ok for ok, msg in on_host if "need 2.60.2" in msg], [False], on_host)
         self.assertEqual([msg for _, msg in in_tree if "need 2.60.2" in msg], [])
 
-    def require(self, before: str, after: str, timers: str = "(t.timer)", dry: str = "0", apt_rc: int = 0):
+    def require(self, before: str, after: str, timers: str = "(t.timer)", dry: str = "0", apt_rc: int = 0,
+                plan: str = "", sim_rc: int = 0, cwd: str | None = None):
         """install.sh's require_pgbackrest with a fake package database: the
-        installed version is ``before``, and an upgrade makes it ``after``."""
+        installed version is ``before``, and an upgrade makes it ``after``. A
+        cluster is online; ``apt-get -s`` prints ``plan`` and exits ``sim_rc``."""
         with open(INSTALL, encoding="utf-8") as fh:
             text = fh.read()
         funcs = "".join(re.search(rf"^{name}\(\) \{{.*?^\}}\n", text, re.M | re.S).group(0)
-                        for name in ("run", "pgbackrest_ok", "require_pgbackrest"))
+                        for name in ("run", "refuse_server_upgrade", "pgbackrest_ok", "require_pgbackrest"))
         ver, log = os.path.join(self.tmp, "ver"), os.path.join(self.tmp, "log")
         with open(ver, "w", encoding="utf-8") as fh:
             fh.write(before)
         open(log, "w", encoding="utf-8").close()
-        script = (f"set -euo pipefail\nHERE={SRC} DRY={dry} BACKUP_TIMERS={timers}\n"
+        planned = os.path.join(self.tmp, "plan")
+        with open(planned, "w", encoding="utf-8") as fh:
+            fh.write(plan)
+        script = (f"set -euo pipefail\nHERE={SRC} DRY={dry} BACKUP_TIMERS={timers} PG_VERSION=16\n"
                   'die() { echo "$*" >&2; exit 2; }\n'
                   f"dpkg-query() {{ cat {ver}; }}\n"
-                  f'apt-get() {{ echo "$*" >> {log}; printf %s "{after}" > {ver}; return {apt_rc}; }}\n'
+                  'pg_lsclusters() { echo "16 main 5432 online postgres /data /log"; }\n'
+                  f'apt-get() {{ echo "$*" >> {log}\n'
+                  f'  case " $* " in *" -s "*) cat {planned}; return {sim_rc} ;; esac\n'
+                  f'  printf %s "{after}" > {ver}; return {apt_rc}; }}\n'
                   f"{funcs}\nrequire_pgbackrest\n")
-        res = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60)
+        res = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60, cwd=cwd)
         with open(log, encoding="utf-8") as fh:
             return res, fh.read().splitlines()
 
@@ -968,7 +989,7 @@ class PgBackRestVersionTest(unittest.TestCase):
         old, new = "2.60.1-1.pgdg13+1", "2.60.2-1.pgdg13+1"
         res, calls = self.require(old, new)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(calls, ["install -y -qq --only-upgrade pgbackrest"])
+        self.assertEqual(calls, ["install -s --only-upgrade pgbackrest", "install -y -qq --only-upgrade pgbackrest"])
         self.assertEqual(self.require(new, new)[1], [])
 
     def test_05_install_refuses_when_no_newer_version_arrives(self):
@@ -989,13 +1010,45 @@ class PgBackRestVersionTest(unittest.TestCase):
         if not shutil.which("apt-get") or os.path.exists("/etc/qontinui-pg"):
             self.skipTest("needs a Debian host with no local/postgres install (the tools container)")
         conf = os.path.join(self.tmp, "c.conf")
-        make_config(conf)
-        for version, want in (("2.60.1-1.pgdg13+1", True), ("2.60.2-1.pgdg13+1", False)):
-            path = self.fake("dpkg-query", f"printf %s '{version}'")
-            with mock.patch.dict(os.environ, PATH=path):
-                res = sh("--dry-run", "--config", conf)
-            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-            self.assertEqual("--only-upgrade pgbackrest" in res.stdout, want, res.stdout)
+        for enabled, version, want in (("true", "2.60.1-1.pgdg13+1", True), ("true", "2.60.2-1.pgdg13+1", False),
+                                       ("True", "2.60.1-1.pgdg13+1", True)):
+            with self.subTest(enabled=enabled, version=version):
+                make_config(conf, {("pgbackrest", "enabled"): enabled})
+                path = self.fake("dpkg-query", f"printf %s '{version}'")
+                with mock.patch.dict(os.environ, PATH=path):
+                    res = sh("--dry-run", "--config", conf)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertEqual("--only-upgrade pgbackrest" in res.stdout, want, res.stdout)
+
+    def test_06c_an_upgrade_that_would_touch_a_running_server_is_refused(self):
+        old, new = "2.60.1-1.pgdg13+1", "2.60.2-1.pgdg13+1"
+        plans = {
+            "upgrade": "Inst postgresql-16 [16.15-1.pgdg12+1] (16.16-1.pgdg12+1 PGDG:12 [amd64])",
+            "removal": "Remv postgresql-16 [16.15-1.pgdg12+1]",
+            "purge": "Purg postgresql-16 [16.15-1.pgdg12+1]",
+        }
+        for name, plan in plans.items():
+            with self.subTest(plan=name):
+                res, calls = self.require(old, new, plan=plan)
+                self.assertEqual(res.returncode, 2, res.stderr)
+                self.assertIn("upgrading pgbackrest to 2.60.2 or newer would upgrade or remove postgresql-16", res.stderr)
+                self.assertIn("Missing packages may already have been installed", res.stderr)
+                self.assertNotIn("Nothing was installed", res.stderr)
+                self.assertEqual(calls, ["install -s --only-upgrade pgbackrest"])
+
+    def test_06d_a_failed_simulation_is_unknown(self):
+        old, new = "2.60.1-1.pgdg13+1", "2.60.2-1.pgdg13+1"
+        res, calls = self.require(old, new, sim_rc=100)
+        self.assertEqual(res.returncode, 2, res.stderr)
+        self.assertIn("could not simulate upgrading pgbackrest to 2.60.2 or newer", res.stderr)
+        self.assertIn("UNKNOWN", res.stderr)
+        self.assertEqual(calls, ["install -s --only-upgrade pgbackrest"])
+
+    def test_06e_a_plan_that_leaves_the_server_alone_proceeds(self):
+        old, new = "2.60.1-1.pgdg13+1", "2.60.2-1.pgdg13+1"
+        res, calls = self.require(old, new, plan="Inst pgbackrest [2.60.1-1] (2.60.2-1 PGDG:13 [amd64])")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(calls, ["install -s --only-upgrade pgbackrest", "install -y -qq --only-upgrade pgbackrest"])
 
     def test_07_the_docs_say_what_a_drop_costs(self):
         with open(os.path.join(SRC, "README.md"), encoding="utf-8") as fh:
@@ -1004,6 +1057,47 @@ class PgBackRestVersionTest(unittest.TestCase):
         self.assertNotIn("healthy repositories already hold those segments", readme)
         with open(EXAMPLE, encoding="utf-8") as fh:
             self.assertIn("a gap in every repository", fh.read())
+
+
+class ImportPathTest(unittest.TestCase):
+    """install.sh runs as root from wherever the operator stands, and python3
+    puts the current directory first on the import path for - and -c."""
+
+    PLANTED = ("configparser", "secrets", "dataclasses")
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="qpg-cwd-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.cwd = os.path.join(self.tmp, "cwd")
+        os.mkdir(self.cwd)
+        for name in self.PLANTED:
+            with open(os.path.join(self.cwd, f"{name}.py"), "w", encoding="utf-8") as fh:
+                fh.write(f"open({os.path.join(self.tmp, 'imported-' + name)!r}, 'w').close()\n")
+
+    def assert_nothing_planted_ran(self, res: subprocess.CompletedProcess):
+        self.assertEqual([n for n in os.listdir(self.tmp) if n.startswith("imported-")], [], res.stderr)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+    def test_01_a_staging_install_imports_nothing_from_the_current_directory(self):
+        conf, root = os.path.join(self.tmp, "c.conf"), os.path.join(self.tmp, "root")
+        make_config(conf)
+        self.assert_nothing_planted_ran(sh("--root", root, "--config", conf, cwd=self.cwd))
+        self.assert_nothing_planted_ran(sh("--check", "--root", root, cwd=self.cwd))
+
+    def test_02_the_version_floor_imports_nothing_from_the_current_directory(self):
+        new = "2.60.2-1.pgdg13+1"
+        harness = PgBackRestVersionTest("require")
+        harness.tmp = self.tmp
+        res, _ = harness.require(new, new, cwd=self.cwd)
+        self.assert_nothing_planted_ran(res)
+
+    def test_03_every_inline_python_is_isolated(self):
+        # Covers the sites no test here reaches (--check on a live host) and new ones.
+        with open(INSTALL, encoding="utf-8") as fh:
+            code = "".join(line for line in fh if not line.lstrip().startswith("#"))
+        flags = re.findall(r"\bpython3[ \t]+(-\S*)", code)
+        self.assertGreaterEqual(len(flags), 6, flags)
+        self.assertEqual(set(flags), {"-I"})
 
 
 if __name__ == "__main__":
