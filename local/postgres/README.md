@@ -16,7 +16,7 @@ the lead.
 
 | Piece | Plan | What it does |
 |---|---|---|
-| `install.sh` | D4, D15, D16 | Installs PGDG `postgresql-16`, `postgresql-16-pgvector` (0.8.x) and `pgbackrest` as native packages. Creates the cluster on the LUKS volume (it refuses any other volume). Renders `postgresql.conf` and `pg_hba.conf`. The server listens on the tailnet address and the unix socket only. The application role may log in without TLS, but only from the tailnet, because coord connects `NoTls`. Every other client must use `hostssl`. The installer also renders pgBackRest (one repository per enabled `[pgbackrest.repoN]` section, every one encrypted with its own passphrase, 35 days, `archive-async` with `archive-push-queue-max=20GiB`; see **pgBackRest repositories** below) and the systemd units. It has three modes: `--check`, `--uninstall`, and safe `--dry-run`/`--root` modes. |
+| `install.sh` | D4, D15, D16 | Installs PGDG `postgresql-16`, `postgresql-16-pgvector` (0.8.x) and `pgbackrest` as native packages. Creates the cluster on the LUKS volume (it refuses any other volume). Renders `postgresql.conf` and `pg_hba.conf`. The server listens on the tailnet address and the unix socket only. The application role may log in without TLS, but only from the tailnet, because coord connects `NoTls`. Every other client must use `hostssl`. The installer also renders pgBackRest (one repository per enabled `[pgbackrest.repoN]` section, every one encrypted with its own passphrase, 35 days, `archive-async` with `archive-push-queue-max=20GiB`; see **pgBackRest repositories** below) and the systemd units. It has three modes: `--check`, `--uninstall`, and safe `--dry-run`/`--root` modes. It never restarts a running cluster by itself; see **Restarts** below. |
 | `qontinui-pg follower` | D7, A2–A4, B2 | The schema follower (`lib/qpg/follower.py`, see its docstring). It uses a stall marker on `public.alembic_version`: a `BEFORE INSERT OR UPDATE`, `ENABLE REPLICA`, `SECURITY DEFINER` trigger owned by `qontinui_follower`. The follower finds the migration transaction by its xid. With the subscription disabled, it replays the migration locally as `qontinui_user` while a replay-log trigger records every row the replay inserts. It deletes those rows again by typed key, locally, and re-enables the subscription. Apply then carries the migration's own DML with production's values, in commit order. The replay path reads no table data from the publisher; only the operator-run `copy-columns` remedy does, one table at a time. This replaces the plan's SKIP-then-repair (D7 steps 3–4). It fails closed: it halts on the shapes it can detect, and it refuses to run at all until `[follower] acknowledge_known_gaps = true` (see **Known gaps** below). It refuses a move into an unpublished schema (A3). The coord lane (A2) sits behind `coord_lane = true`, and `phase8_complete = true` forbids it (A4). |
 | `qontinui-pg seqsync` | D6 | Copies sequence positions with a margin per sequence: 3× the largest 5-minute advance in 24 h, never under 1,000. `--final` raises the floor to 10,000. A sequence that reads NULL without privilege is an error. The command never moves a value backwards. `--reverse` copies to RDS for D8, and `--from-data` sets sequences from local data after a restore. |
 | `qontinui-pg watchdog` | D11, A2 item 6, A6 | Checks the slot's `wal_status` and retained WAL (alert at 2 GB), inactive tablesync slots (`pg_<subid>_sync_<relid>_<sysid>`) left on the publisher by a subscriber that died mid-copy, with each one's retained WAL (reported, never dropped: `DROP SUBSCRIPTION` does not remove them; this subscription's own slot for a table still syncing is INFO with its WAL, so retention is never invisible), the apply lag, the follower, the host's free space (alert under 30 GB), and the archiver. It reads the publisher's catalog for published tables that have no replica identity. When configured, it also checks the reverse subscription. A signal it cannot read counts as an alert. Notices are logged. They are posted to coord's `/coord/agent-findings` only with `[notify] enabled = true`. |
@@ -81,6 +81,7 @@ its tests RED. Every container is removed on exit. CI runs the same script
 | D11 watchdog alert on an inactive orphaned tablesync slot, which it never drops; look-alike names are not matched; this subscription's own still-syncing slot is INFO with its WAL | `test_ops.WatchdogTest` | `watchdog-no-orphan-sync-slots`, `orphan-pattern-unescaped`, `orphan-no-syncing-exclusion` |
 | D9 timer's default lookahead is lane D's 14 days | `test_ops.PartitionsTest` | `partition-lookahead-3` |
 | Phase 3 partition parity: equal counts over different child names are a difference; an unreadable side exits 2 (UNKNOWN), not 1 | `test_ops.PartitionParityTest` | `partition-parity-by-count`, `parity-unknown-is-difference` |
+| Installer restart guard, run for real against a live cluster (only the package and systemd commands are stubs): a pending setting never restarts the server without `--allow-restart` and exits 3; a subscription, an unreadable answer, a server that is not this cluster, a port or address that is not free, a certificate that does not match its key, a key with too open a mode, and files postgres refuses are refused even with the flag; a failed restart exits 4; a package plan that upgrades the server is refused; a first install needs no flag | `test_installer.RestartGuardTest` | `restart-without-flag`, `pending-unread-is-none`, `restart-a-subscriber`, `pending-exits-zero`, `server-upgrade-unchecked`, `packages-upgraded`, `stopped-cluster-refused`, `empty-setting-unreadable`, `subscriptions-unread-is-none`, `clusters-unread-is-none`, `simulation-failed-is-clear`, `asks-the-configured-port`, `answer-not-identified`, `config-not-tried`, `certificate-not-tried`, `key-mode-not-checked`, `port-not-tried`, `port-socket-not-tried`, `address-not-tried`, `failed-restart-reads-as-refused`, `check-ignores-pending-restart` |
 | Installer `--root`/`--dry-run`/`--uninstall`, and `--check` for D4 (both pg_hba arms), pgBackRest and A4 | `test_installer.InstallerTest` | `hba-check-accepts-any-non-tls`, `no-a4-guard` |
 | pgBackRest repositories: two SFTP repos rendered and a disabled S3 one not; a passphrase per repo, never printed; placeholders, secrets, managed keys and weakened host-key checking refused; the old layout's repo2 passphrase carried over; `--check` fails on an unencrypted repo, a missing, wide or postgres-unreadable secrets file, an S3 repo without its keys, and a disabled repo's leftover secret | `test_installer.PgBackRestReposTest` | `repo-unencrypted`, `disabled-repo-rendered`, `check-ignores-stray-repo`, `check-ignores-cipher-file`, `secret-mode-not-group-readable` |
 
@@ -195,6 +196,27 @@ This is not run by anything in this tree. Each command is idempotent.
    child NAMES, never counts (D9). Run it again after the first day boundary,
    when both sides' maintenance has created and dropped a child.
 
+## Restarts
+
+The host serves production, so `install.sh` does not restart a running cluster
+unless it is told to. A first install needs no flag: the cluster starts for the
+first time with the rendered settings.
+
+| Situation | What `install.sh` does | Exit |
+|---|---|---|
+| A changed setting needs a restart, no `--allow-restart` | Installs everything, reloads, runs the check, names the settings. The server keeps the old values. | 3 |
+| The same, with `--allow-restart` | Restarts the cluster, then runs the check. | the check's |
+| The same, and the cluster holds a subscription (or the count cannot be read) | Refuses to restart, with or without the flag. | 2 |
+| The running cluster cannot be asked, or another server answers | Treats it as unknown and restarts nothing, with or without the flag. | 2 |
+| The server would not start again: postgres refuses the files, the certificate or key is unreadable, they do not match or the key's mode is too open, or `tailnet_address` or the port is not free | Stops before the reload, with or without the flag. The new files are already installed, so fix them before the next reboot. Other causes are possible, such as a preload library that does not load. | 2 |
+| `--allow-restart` was given and the restart failed | Stops. The server may be down. | 4 |
+| A missing package would upgrade or remove the server while a cluster is online | Installs nothing, with or without the flag. Upgrade with apt in a planned window. | 2 |
+
+`install.sh` does not ask apt for upgrades, because a `postgresql-16` upgrade
+stops the running cluster. It also suspends needrestart, whose apt hook can
+restart the cluster. Exit 3 is not "installed and
+live": `install.sh --check` fails until the restart has happened.
+
 ## Configuration
 
 Copy `qontinui-pg.conf.example` to `/etc/qontinui-pg/qontinui-pg.conf` with
@@ -206,7 +228,7 @@ back here. Passwords live only in `/var/lib/qontinui-pg/pgpass` (mode 0600, owne
 ## pgBackRest repositories (D15; D7 of plan 2026-12-15-production-moves-off-aws-onto-nilan-by-dump-and-restore)
 
 `[pgbackrest] enabled = true` turns on `archive_mode` (a **restart** of the
-cluster, not a reload) and renders `/etc/pgbackrest/pgbackrest.conf` from one
+cluster, not a reload; see **Restarts** above) and renders `/etc/pgbackrest/pgbackrest.conf` from one
 `[pgbackrest.repo1]` .. `[pgbackrest.repo4]` section per repository:
 
 - `enabled`, `type` (posix, sftp, s3, azure, gcs, cifs) and `path` are

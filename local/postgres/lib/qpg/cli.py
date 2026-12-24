@@ -181,6 +181,8 @@ def cmd_host(args, cfg) -> int:
         # The rendered file can name the library while the running server has
         # not loaded it (no restart yet, or postgresql.auto.conf overriding it).
         results.append(hostcfg.check_preload(admin.scalar("SHOW shared_preload_libraries")))
+        pending = ", ".join(r[0] for r in admin.rows("SELECT name FROM pg_settings WHERE pending_restart ORDER BY name"))
+        results.append((not pending, f"no setting waits for a cluster restart [{pending}]"))
         return _print_checks(results)
     # check
     return _print_checks(hostcfg.check_files(cfg, args.root, allow_placeholders=args.allow_placeholders))
