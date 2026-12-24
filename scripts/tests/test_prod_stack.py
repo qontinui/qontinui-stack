@@ -341,8 +341,9 @@ DUMP_STUBS = {
     "id": "#!/bin/sh\necho 0\n",
     "install": '#!/bin/sh\nfor d; do :; done\nmkdir -p "$d"\n',
     "runuser": '#!/bin/sh\nshift 3\nexec "$@"\n',
-    # Writes part of the file before it fails, as a dump cut short does.
-    "pg_dump": '#!/bin/sh\necho called >> "$T/pg_dump.calls"\nfor f; do :; done\necho DUMP > "$f"\n[ ! -e "$T/cluster_down" ]\n',
+    # Records its arguments, one line per call. Writes part of the file before it
+    # fails, as a dump cut short does.
+    "pg_dump": '#!/bin/sh\necho "$*" >> "$T/pg_dump.calls"\nfor f; do :; done\necho DUMP > "$f"\n[ ! -e "$T/cluster_down" ]\n',
     "pg_restore": '#!/bin/sh\n[ "$1" = -l ] && [ ! -e "$T/unlistable" ] && cat "$2"\n',
 }
 
@@ -415,6 +416,16 @@ class LogicalDump(unittest.TestCase):
     def test_a_dump_before_the_slot_is_not(self) -> None:
         self.have("20261222T033512Z")
         self.assert_dumps("20261223T043000Z")
+
+    def test_it_dumps_every_schema_except_coord(self) -> None:
+        """Naming the schemas to include left design_refs out of every dump (plan
+        2026-12-23-the-logical-dump-names-its-schemas-so-a-new-schema-is-silently-left-out)."""
+        now = "20261223T120000Z"
+        self.assert_dumps(now)
+        # The whole command: any other flag that selects or drops objects fails here too.
+        part = self.out / f"qontinui_db-noncoord-{now}.dump.part"
+        self.assertEqual((self.t / "pg_dump.calls").read_text().splitlines(),
+                         [f"-d qontinui_db -Fc -Z zstd:6 -N coord -f {part}"])
 
     def test_no_dump_at_all_is_due(self) -> None:
         self.assert_dumps("20261223T120000Z")

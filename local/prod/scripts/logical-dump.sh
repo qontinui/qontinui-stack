@@ -1,12 +1,24 @@
 #!/usr/bin/env bash
-# NILAN (root): one pg_dump a night of the small, high-value schemas.
+# NILAN (root): one pg_dump a night of every schema except coord.
 #
 # coord's 122 GB is covered by pgBackRest (WAL archive + base backups; plan D7).
-# This is the second, simpler copy of everything that is NOT coord: agent,
-# project, auth, overview, web, cloud and devenv (about 450 MB in Oct 2026),
-# restorable with plain pg_restore and no pgBackRest. Keeps the newest 14 in
+# This is the second, simpler copy of everything else, the extensions and
+# public.alembic_version included (about 450 MB in Dec 2026), restorable with
+# plain pg_restore and no pgBackRest. It names only what it leaves out, so a new
+# schema is in the next dump without an edit here. Keeps the newest 14 in
 # /data/prod/backups/logical. The off-machine copy is set up with pgBackRest's
 # repo (D7) and copies this directory as well.
+#
+# To restore: run pg_restore as a superuser, because pg_stat_statements and
+# vector are not trusted extensions. The server needs the extension packages
+# (pg_stat_statements, pg_trgm, pgcrypto, vector) and the roles that own or are
+# granted the objects (qontinui_user, coord_tenant, coord_tenant_preflight), or
+# pass --no-owner --no-privileges. Without a coord schema, pg_restore exits 1 on
+# the foreign keys that point into coord; any other error is real. The restored
+# alembic_version covers coord's migrations too, so `alembic upgrade head` will
+# NOT create a missing coord. pgBackRest restores a whole cluster, not a schema:
+# restore it elsewhere, `pg_dump -n coord` from there, restore that too, and then
+# add back the foreign keys the first pg_restore reported.
 #
 # The timer runs this every hour, and it dumps only when one is owed: when no
 # dump is stamped at or after the latest 03:30 UTC. So a night whose run failed
@@ -42,8 +54,7 @@ fi
 find "$out" -maxdepth 1 -name 'qontinui_db-noncoord-*.dump.part' -mmin +1440 -delete
 f="$out/qontinui_db-noncoord-$now.dump"
 trap 'rm -f "$f.part"' EXIT
-runuser -u postgres -- pg_dump -d qontinui_db -Fc -Z zstd:6 \
-  -n agent -n project -n auth -n overview -n web -n cloud -n devenv -f "$f.part"
+runuser -u postgres -- pg_dump -d qontinui_db -Fc -Z zstd:6 -N coord -f "$f.part"
 runuser -u postgres -- pg_restore -l "$f.part" > /dev/null   # readable, or fail loudly
 mv "$f.part" "$f"
 echo "logical-dump: $f ($(du -h "$f" | cut -f1))"
