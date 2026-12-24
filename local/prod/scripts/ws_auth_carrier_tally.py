@@ -12,7 +12,9 @@ deploy.sh appends this line to /data/prod/logs/ws-auth-carrier.jsonl first.
 
 The second form reads those lines back (add the running container's line, made
 by the first form, to the input) and says, for the last DAYS days, when each
-route last saw each carrier and which time no line covers. It takes the latest
+route last saw each carrier and which time no line covers. A line with no event
+covers nothing: an image from before web logged the event looks the same. A
+route that logged nothing is not listed at all. It takes the latest
 sighting from every line, because a log that rotated between two tallies of one
 container no longer holds what the earlier line saw.
 
@@ -77,11 +79,16 @@ def stamp_of(when: datetime) -> str:
     return when.strftime("%Y-%m-%dT%H:%M:%S.000000000Z")
 
 
+def seconds(stamp: str) -> int:
+    """Whole seconds since the epoch of a UTC stamp, its fraction dropped."""
+    return int(datetime.fromisoformat(stamp[:19] + "+00:00").timestamp())
+
+
 def report(lines: Iterable[str], days: int, now: datetime) -> dict | None:
     since, until = stamp_of(now - timedelta(days=days)), stamp_of(now)
     spans: list[tuple[str, str]] = []
     routes: dict[str, dict[str, str]] = {}
-    unreadable = 0
+    records = unreadable = 0
     for line in lines:
         if not line.strip():
             continue
@@ -92,11 +99,13 @@ def report(lines: Iterable[str], days: int, now: datetime) -> dict | None:
         except (ValueError, KeyError, TypeError):
             unreadable += 1
             continue
-        spans.append(span)
+        records += 1
+        if rows:
+            spans.append(span)
         for route, carrier, last in rows:
             seen = routes.setdefault(route, {})
             seen[carrier] = max(last, seen.get(carrier, last))
-    if not spans:
+    if not records:
         return None
     uncovered, reached = [], since
     for start, end in sorted(spans):
@@ -109,9 +118,10 @@ def report(lines: Iterable[str], days: int, now: datetime) -> dict | None:
         "since": since,
         "until": until,
         "uncovered": uncovered,
+        "uncovered_secs": sum(seconds(end) - seconds(start) for start, end in uncovered),
         "unreadable_lines": unreadable,
         "routes": [
-            {"route": r, "query_in_window": routes[r].get("query", "") >= since, "last": routes[r]}
+            {"route": r, "query_seen": routes[r].get("query", "") >= since, "last": routes[r]}
             for r in sorted(routes)
         ],
     }
@@ -119,7 +129,7 @@ def report(lines: Iterable[str], days: int, now: datetime) -> dict | None:
 
 def main(argv: list[str]) -> int:
     reading = len(argv) == 3 and argv[1] == "--report"
-    if len(argv) != 3 or (reading and not argv[2].isdigit()):
+    if len(argv) != 3 or (reading and not (argv[2].isdigit() and int(argv[2]) > 0)):
         print(
             "usage: ws_auth_carrier_tally.py TAG CONTAINER < timestamped-log\n"
             "       ws_auth_carrier_tally.py --report DAYS < ws-auth-carrier.jsonl",

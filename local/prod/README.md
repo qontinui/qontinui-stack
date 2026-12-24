@@ -57,13 +57,24 @@ one credential chain for both.
 | `install.sh` | Nilan | `--prepare-volume`, install / `--enable`, `--check [--expect-commit <sha>]`, `--uninstall` |
 | `scripts/iam-keys.sh` | driver | creates the IAM users' access keys straight into `/data/prod/secrets/iam-*.json`; after a `--rotate`, put the new keys into the env files by hand (below) |
 | `scripts/deploy.sh` | Nilan | rolls coord or web to an image on the host (web migrates first), with health check and rollback |
-| `scripts/ws_auth_carrier_tally.py` | Nilan (deploy.sh) | counts web's `ws_auth_carrier` log events; `deploy.sh web` appends the result to `/data/prod/logs/ws-auth-carrier.jsonl` before it replaces the container. To read the last 7 days, as root: `{ cat /data/prod/logs/ws-auth-carrier.jsonl; docker logs -t qontinui-prod-web 2>&1 \| /opt/qontinui-prod/local/prod/scripts/ws_auth_carrier_tally.py running live; } \| /opt/qontinui-prod/local/prod/scripts/ws_auth_carrier_tally.py --report 7`. Time listed under `uncovered` is unknown, not zero |
+| `scripts/ws_auth_carrier_tally.py` | Nilan (deploy.sh) | counts web's `ws_auth_carrier` log events; `deploy.sh web` appends the result to `/data/prod/logs/ws-auth-carrier.jsonl` before it replaces the container. To read it back, see below the table |
 | `scripts/move-pem-env-to-files.sh` | Nilan (deploy.sh, install.sh) | moves coord's three PEM private keys from `coord.env` into `secrets/coord-keys/` (compose file secrets); `--check` |
 | `scripts/set-compose-env.sh` | Nilan | upserts the image tags, or the tunnel token, in `compose.env` |
 | `scripts/set-pg-password.sh` | Nilan | sets the local `qontinui_user` password from `/data/prod/secrets/generated.json` |
 | `scripts/logical-dump.sh` | Nilan (timer) | one `pg_dump` a night of the non-coord schemas (due at 03:30 UTC, retried hourly until it succeeds), 14 kept |
 | `scripts/apply.sh` | Nilan | applies a landed commit of this repo: install, recreate every changed coord / web / edge service, verify, put the previous commit back on failure (`deploy-stack.yml` runs it) |
 | `deploy-runner/install-deploy-runner.sh` | Nilan | the three production-deploy GitHub Actions runners (coord, web, stack); `--check`, `--uninstall` |
+
+**Reading the WebSocket auth carriers**, last 7 days, as root:
+
+```bash
+{ cat /data/prod/logs/ws-auth-carrier.jsonl
+  docker logs -t qontinui-prod-web 2>&1 | /opt/qontinui-prod/local/prod/scripts/ws_auth_carrier_tally.py running live
+} | /opt/qontinui-prod/local/prod/scripts/ws_auth_carrier_tally.py --report 7
+```
+
+`query_seen: false` means only that no `?token=` connect was seen. Time under
+`uncovered` is unknown, not zero, and a route with no events is not listed.
 
 **The env files are maintained by hand.** `/data/prod/secrets` holds
 `coord.env` and `web.env` (rendered once from the ECS task definitions before

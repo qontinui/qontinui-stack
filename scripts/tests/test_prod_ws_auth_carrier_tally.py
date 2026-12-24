@@ -86,7 +86,7 @@ class Report(unittest.TestCase):
             7,
             self.NOW,
         )
-        self.assertTrue(out["routes"][0]["query_in_window"])
+        self.assertTrue(out["routes"][0]["query_seen"])
         self.assertEqual(out["uncovered"], [])
 
     def test_uncovered_time_and_unreadable_lines_are_named(self) -> None:
@@ -105,9 +105,33 @@ class Report(unittest.TestCase):
         )
         self.assertEqual(out["unreadable_lines"], 1)
         self.assertEqual(
-            [(r["route"], r["query_in_window"]) for r in out["routes"]],
+            [(r["route"], r["query_seen"]) for r in out["routes"]],
             [("/a", False), ("/b", True)],
         )
+
+    def test_time_no_event_vouches_for_is_uncovered(self) -> None:
+        out = mod.report(
+            [
+                record("2026-12-20T00:00", "2026-12-28T00:00"),
+                record("2026-12-28T00:00", "2026-12-30T00:00", ("/a", "header", "2026-12-29T00:00")),
+            ],
+            7,
+            self.NOW,
+        )
+        self.assertEqual([[a[:10], b[:10]] for a, b in out["uncovered"]], [["2026-12-23", "2026-12-28"]])
+        self.assertEqual(out["uncovered_secs"], 5 * 86400)
+
+    def test_order_and_overlap_lose_neither_coverage_nor_a_sighting(self) -> None:
+        out = mod.report(
+            [
+                record("2026-12-22T00:00", "2026-12-30T00:00", ("/a", "query", "2026-12-28T00:00")),
+                record("2026-12-24T00:00", "2026-12-25T00:00", ("/a", "query", "2026-12-24T00:00")),
+            ],
+            7,
+            self.NOW,
+        )
+        self.assertEqual(out["uncovered"], [])
+        self.assertTrue(out["routes"][0]["last"]["query"].startswith("2026-12-28"))
 
     def test_no_record_is_unknown_not_zero(self) -> None:
         self.assertIsNone(mod.report(["\n", "not json\n"], 7, self.NOW))
@@ -127,7 +151,7 @@ class Report(unittest.TestCase):
 
         line = run(["tag", "c1"], ev(1, "/a", "query"))
         out = json.loads(run(["--report", "100000"], line))
-        self.assertTrue(out["routes"][0]["query_in_window"])
+        self.assertTrue(out["routes"][0]["query_seen"])
 
 
 class DeployCallsIt(unittest.TestCase):
