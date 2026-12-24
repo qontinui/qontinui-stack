@@ -84,8 +84,10 @@ its tests RED. Every container is removed on exit. CI runs the same script
 | Installer restart guard, run for real against a live cluster (only the package and systemd commands are stubs): a pending setting never restarts the server without `--allow-restart` and exits 3; a subscription, an unreadable answer, a server that is not this cluster, a port or address that is not free (the same port on another address included), an invalid `pg_hba.conf`, a certificate that does not match its key, a key with too open a mode, and files postgres refuses are refused even with the flag; a failed restart exits 4; a package plan that upgrades the server is refused; a first install needs no flag | `test_installer.RestartGuardTest` | `restart-without-flag`, `pending-unread-is-none`, `restart-a-subscriber`, `pending-exits-zero`, `server-upgrade-unchecked`, `packages-upgraded`, `stopped-cluster-refused`, `empty-setting-unreadable`, `subscriptions-unread-is-none`, `clusters-unread-is-none`, `simulation-failed-is-clear`, `asks-the-configured-port`, `answer-not-identified`, `config-not-tried`, `certificate-not-tried`, `key-mode-not-checked`, `port-not-tried`, `port-tried-only-when-it-changes`, `own-wildcard-not-seen`, `port-socket-not-tried`, `hba-errors-ignored`, `hba-unread-is-valid`, `address-not-tried`, `failed-restart-reads-as-refused`, `check-ignores-pending-restart` |
 | Installer `--root`/`--dry-run`/`--uninstall`, and `--check` for D4 (both pg_hba arms), pgBackRest and A4 | `test_installer.InstallerTest` | `hba-check-accepts-any-non-tls`, `no-a4-guard` |
 | pgBackRest repositories: two SFTP repos rendered and a disabled S3 one not; a passphrase per repo, never printed; placeholders, secrets, managed keys and weakened host-key checking refused; the old layout's repo2 passphrase carried over; `--check` fails on an unencrypted repo, a missing, wide or postgres-unreadable secrets file, an S3 repo without its keys, and a disabled repo's leftover secret | `test_installer.PgBackRestReposTest` | `repo-unencrypted`, `disabled-repo-rendered`, `check-ignores-stray-repo`, `check-ignores-cipher-file`, `secret-mode-not-group-readable` |
+| pgBackRest version floor: `--check` on a host fails on an old or unreadable version; the install upgrades an old one and refuses when no newer one arrives | `test_installer.PgBackRestVersionTest` | `pgbackrest-floor-lowered`, `check-ignores-pgbackrest-version`, `install-keeps-old-pgbackrest` |
+| With one repository down, the installed pgBackRest still archives every segment to the other | `test_archive_push.OneRepositoryDownTest` | — (it tests pgBackRest: red on 2.59.0 to 2.60.1) |
 
-The D2 credential and the B1 roles have tests that run green but no mutation.
+The D2 credential, the B1 roles and `test_archive_push` have tests that run green but no mutation.
 
 ## Known gaps of the schema follower
 
@@ -214,7 +216,8 @@ first time with the rendered settings.
 | A missing package would upgrade or remove the server while a cluster is online | Installs nothing, with or without the flag. Upgrade with apt in a planned window. | 2 |
 
 `install.sh` does not ask apt for upgrades, because a `postgresql-16` upgrade
-stops the running cluster. It also suspends needrestart, whose apt hook can
+stops the running cluster. The one exception is a pgBackRest older than 2.60.2
+when backups are enabled. It also suspends needrestart, whose apt hook can
 restart the cluster. Exit 2 does not mean that nothing changed: it can come after
 the files are installed or the server is reloaded, and the message says which.
 Exit 3 is not "installed and
@@ -276,23 +279,34 @@ cluster, not a reload; see **Restarts** above) and renders `/etc/pgbackrest/pgba
   (written by `local/prod/scripts/logical-dump.sh`) is older than
   `logical_dump_max_age_hours`, or there is none. The check always runs on a
   primary, so a host without that dump reports it on every window.
-- **Archiving with one repository down.** With several repositories,
-  `archive-push` pushes each WAL segment to all of them. When one cannot be
-  reached, the others still receive WAL, but only with `archive-async=y`.
-  Without it they can get at most one segment ahead of the failing one
-  (pgBackRest user guide, "Multiple Repositories"). The push still reports
-  failure to PostgreSQL, so `pg_wal` grows and the watchdog's `archiver`
-  check alerts. Once the queue passes `archive_push_queue_max`, pgBackRest
-  tells PostgreSQL the whole queue is archived and drops it. That leaves a
-  gap in the repository that was down, which needs a new full backup there.
-  The healthy repositories already hold those segments, and PostgreSQL keeps
-  running.
+- **Archiving with one repository down.** `archive-push` pushes each WAL
+  segment to every repository. With `archive-async=y` and pgBackRest 2.60.2
+  or newer, a repository that errors is skipped for the rest of the run and
+  the others keep receiving WAL. 2.59.0 to 2.60.1 stop the run at the first
+  error, so one unreachable repository stalls all of them; `install.sh`
+  upgrades such a version and `--check` refuses anything older than 2.60.2.
+  The push still reports failure to PostgreSQL, so `pg_wal` grows and the
+  watchdog's `archiver` check alerts. Once the queue passes
+  `archive_push_queue_max`, pgBackRest tells PostgreSQL the whole queue is
+  archived and drops it. The repository that was down loses the queue, and
+  the healthy ones lose whatever completed since their last push. So
+  **every** repository needs a new backup, and no point in time between the
+  drop and that backup can be recovered.
+- **A repository will be down for longer than the queue lasts.** Retire it
+  before the queue fills: set `enabled = false` in its section, move its
+  files out of `/etc/pgbackrest/conf.d`, and run `install.sh`. The queue then
+  drains with no gap in the others. When it returns, put the files back,
+  set `enabled = true` and run `install.sh`. Retiring it removed its backup
+  timers and `install.sh` alone does not start them, so run
+  `systemctl enable --now qontinui-pg-backup-full-repoN.timer
+  qontinui-pg-backup-diff-repoN.timer`. Then run a full backup to it at once.
 - **`--check`** verifies, for each enabled repository, the
   `aes-256-cbc` line, its secrets file(s) (present, no wider than 0640,
   root:postgres on the host, the keys set; values never shown), that no
   file in `conf.d` defines an option for a repository that is not enabled (a
   retired repository's leftover passphrase file would re-create it), and
-  that no option is set twice.
+  that no option is set twice. On a host (not under `--root`) it also requires
+  pgBackRest 2.60.2 or newer.
 - **B2 (S3) with Object Lock.** Create the bucket with Object Lock and a
   default retention of at least the 35-day window. pgBackRest's `expire`
   issues plain deletes, which on a versioned, locked bucket leave delete

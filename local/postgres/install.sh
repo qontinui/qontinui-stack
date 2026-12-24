@@ -25,8 +25,8 @@
 #   * pgBackRest (only with [pgbackrest] enabled = true): one repository per
 #     enabled [pgbackrest.repoN] section (N = 1..4), EVERY one encrypted
 #     (aes-256-cbc) with its own passphrase, time retention 35 days, bundle and
-#     block on; archive-async with archive-push-queue-max = 20GiB, so a slow or
-#     unreachable repository cannot stall WAL on this host (D4). Each repo's
+#     block on; archive-async with archive-push-queue-max = 20GiB, so an
+#     unreachable repository cannot fill this host's disk (D4). Each repo's
 #     cipher passphrase is generated HERE into
 #     /etc/pgbackrest/conf.d/qontinui-repoN-cipher.conf (0640 root:postgres)
 #     and never printed; an S3 repository's keys go in qontinui-repoN-s3.conf,
@@ -152,6 +152,7 @@ CLUSTER="$(conf_get cluster name qontinui)"
 DATA_DIR="$(conf_get cluster data_directory '')"
 PORT="$(conf_get cluster port 5432)"
 PGB_ENABLED="$(conf_get pgbackrest enabled false)"
+BACKUP_TIMERS=()
 UNIT_NAMES=(follower.service seqsync.timer watchdog.timer partitions.timer)
 # The per-repository backup timers, as the renderer names them.
 backup_timers() {
@@ -321,6 +322,7 @@ install_packages() {
     "postgresql-client-$PG_VERSION" pgbackrest python3 curl)
   if [ "$DRY" = 0 ]; then refuse_server_upgrade "${pkgs[@]}"; fi
   run apt-get install -y -qq --no-upgrade "${pkgs[@]}"
+  require_pgbackrest
 }
 
 # postgresql-N's prerm stops every running N cluster, so upgrading the server is
@@ -337,6 +339,24 @@ refuse_server_upgrade() {
     grep -E "^(Inst|Remv|Purg) $server " <<<"$plan" >&2
     die "installing the missing packages would upgrade or remove $server, which stops the running cluster. Nothing was installed. Upgrade it with apt in a planned window, then re-run."
   fi
+}
+
+pgbackrest_ok() {  # pgbackrest_ok MINIMUM: the installed package is at least MINIMUM
+  local ver
+  ver="$(dpkg-query -W -f='${Version}' pgbackrest 2>/dev/null)" && dpkg --compare-versions "$ver" ge "$1"
+}
+
+# With pgBackRest 2.59.0 to 2.60.1 one unreachable repository stalls WAL to all
+# of them, so a version below PGBACKREST_MIN is upgraded.
+require_pgbackrest() {
+  [ "${#BACKUP_TIMERS[@]}" -gt 0 ] || return 0
+  local min
+  min="$(PYTHONPATH="$HERE/lib" python3 -c 'from qpg.hostcfg import PGBACKREST_MIN; print(PGBACKREST_MIN)')" || die "cannot read PGBACKREST_MIN from $HERE/lib/qpg/hostcfg.py"
+  if pgbackrest_ok "$min"; then return 0; fi
+  # apt fails on a held package; pgbackrest_ok below decides, and says why it matters.
+  run apt-get install -y -qq --only-upgrade pgbackrest || true
+  if [ "$DRY" = 1 ]; then return 0; fi
+  pgbackrest_ok "$min" || die "pgbackrest is older than $min and apt has no newer one (held package, or PGDG not reachable?). With 2.59.0 to 2.60.1 one unreachable repository stops WAL archiving to all of them. Missing packages may have been installed; no configuration was changed."
 }
 
 create_cluster() {

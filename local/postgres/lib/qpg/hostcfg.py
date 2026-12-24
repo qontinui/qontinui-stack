@@ -21,10 +21,15 @@ import hashlib
 import ipaddress
 import os
 import re
+import subprocess
 from dataclasses import dataclass
 
 from .config import DEFAULT_PATH, PLACEHOLDER, Config, ConfigError
 
+# 2.59.0 to 2.60.1 end an asynchronous archive-push run at the first error, so one
+# unreachable repository keeps WAL from all of them; 2.60.2 fixed it. install.sh
+# reads this line.
+PGBACKREST_MIN = "2.60.2"
 MARKER = "# managed-by: qontinui-stack/local/postgres/install.sh"
 HERE = os.path.dirname(os.path.abspath(__file__))
 TEMPLATES = os.path.join(os.path.dirname(os.path.dirname(HERE)), "templates")
@@ -310,9 +315,10 @@ def render_pgbackrest(cfg: Config, values: dict, repos: list[Repo], allow_placeh
         lines += [f"{p}-cipher-type=aes-256-cbc", f"{p}-retention-full-type=time",
                   f"{p}-retention-full={r.retention_full_days}", f"{p}-bundle=y", f"{p}-block=y"]
     lines += [
-        # archive-push pushes every WAL segment to EVERY repository above; with
-        # archive-async the healthy ones keep receiving WAL while one is down,
-        # and archive-push-queue-max bounds pg_wal (D4).
+        # archive-push pushes every WAL segment to EVERY repository above. With
+        # archive-async and pgBackRest >= PGBACKREST_MIN the healthy ones keep
+        # receiving WAL while one is down; archive-push-queue-max bounds pg_wal
+        # (D4), and a drop leaves a gap in every repository.
         "archive-async=y",
         f"archive-push-queue-max={v('archive_push_queue_max', '20GiB')}",
         "spool-path=/var/spool/pgbackrest",
@@ -399,6 +405,26 @@ def _weakened(name: str, value: str) -> str | None:
     return None
 
 
+def check_pgbackrest_version(text: str) -> tuple[bool, str]:
+    """Judge the output of ``pgbackrest version`` against PGBACKREST_MIN."""
+    m = re.fullmatch(r"pgBackRest ([0-9]+(?:\.[0-9]+)+)(\S*)", text.strip())
+    if not m:
+        return False, f"pgBackRest version is UNKNOWN (`pgbackrest version` said {text.strip()!r}; need {PGBACKREST_MIN})"
+    have = tuple(int(n) for n in m.group(1).split("."))
+    need = tuple(int(n) for n in PGBACKREST_MIN.split("."))
+    # A suffix (2.60.2dev) is a build from before that release.
+    ok = have > need or (have == need and not m.group(2))
+    return ok, (f"pgBackRest {m.group(1)}{m.group(2)} (need {PGBACKREST_MIN} or newer: 2.59.0 to 2.60.1 stop "
+                "pushing WAL to every repository when one is down)")
+
+
+def _pgbackrest_version_text() -> str:
+    try:
+        return subprocess.run(["pgbackrest", "version"], capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
 def check_pgbackrest(cfg: Config, root: str, allow_placeholders: bool) -> list[tuple[bool, str]]:
     out: list[tuple[bool, str]] = []
     repos = pgbackrest_repos(cfg, allow_placeholders)
@@ -411,8 +437,11 @@ def check_pgbackrest(cfg: Config, root: str, allow_placeholders: bool) -> list[t
         return [(False, f"cannot read pgbackrest.conf: {exc}")]
     queue = cfg.get("pgbackrest", "archive_push_queue_max", fallback="20GiB") or "20GiB"
     out.append((f"archive-push-queue-max={queue}" in pgb, f"pgBackRest archive-push-queue-max={queue} (D4)"))
-    out.append(("archive-async=y" in pgb.splitlines(), "pgBackRest archive-async=y (a down repository cannot "
-                                                         "hold WAL back from the others)"))
+    out.append(("archive-async=y" in pgb.splitlines(), "pgBackRest archive-async=y (with >= "
+                                                         f"{PGBACKREST_MIN}, a down repository does not hold "
+                                                         "WAL back from the others until the queue limit)"))
+    if not root:
+        out.append(check_pgbackrest_version(_pgbackrest_version_text()))
     for r in repos:
         out.append((f"repo{r.index}-cipher-type=aes-256-cbc" in pgb.splitlines(),
                     f"pgBackRest repo{r.index} ({r.type}) is encrypted (aes-256-cbc)"))
