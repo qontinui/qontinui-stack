@@ -5,10 +5,11 @@
 # coord and web leave ECS, so their TASK ROLES stop applying. What they still
 # call in AWS is what stays in AWS: Cognito, SES, the operator pager's SNS
 # topic, and (web) the spend credential vault and Cost Explorer. Each gets one IAM user holding the actions its task role
-# granted on those three, read 2026-12-15 from qontinui-staging-coord-task and
+# granted on Cognito, SES and SNS, read 2026-12-15 from qontinui-staging-coord-task and
 # qontinui-staging-web-task; everything else those roles granted (S3, ECS, ECR,
 # CloudWatch, Logs, RDS, ELB, Route 53, IAM reads, ssmmessages) observes or
-# stores things that do not exist off AWS, and is not carried.
+# stores things that do not exist off AWS, and is not carried. The spend grants
+# were restored later, from the web module's policies (see web_spend below).
 #
 # NO ACCESS KEY IS MANAGED HERE. An aws_iam_access_key would put the secret in
 # Terraform state. local/prod/scripts/iam-keys.sh creates the key and pipes it
