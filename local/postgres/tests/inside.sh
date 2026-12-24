@@ -14,7 +14,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-TESTS=(test_installer test_watchdog_primary test_follower test_ops)
+TESTS=(test_installer test_watchdog_primary test_follower test_ops test_archive_push)
 [ ${#ONLY[@]} -gt 0 ] && TESTS=("${ONLY[@]}")
 
 echo "==> GREEN: ${TESTS[*]} on the real tree"

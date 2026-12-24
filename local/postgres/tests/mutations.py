@@ -322,6 +322,28 @@ MUTATIONS = {
         "    if False:\n",
         ["test_installer.PgBackRestReposTest.test_15_a_planted_conf_d_file_that_turns_checks_off_fails_check"],
     ),
+    # 2026-12-24: the version floor drops to a version whose archive-push stops
+    # for every repository when one is down.
+    "pgbackrest-floor-lowered": (
+        "lib/qpg/hostcfg.py",
+        'PGBACKREST_MIN = "2.60.2"',
+        'PGBACKREST_MIN = "2.60.1"',
+        ["test_installer.PgBackRestVersionTest"],
+    ),
+    # 2026-12-24: --check on a host stops reading the installed version.
+    "check-ignores-pgbackrest-version": (
+        "lib/qpg/hostcfg.py",
+        "        out.append(check_pgbackrest_version(_pgbackrest_version_text()))\n",
+        "        pass\n",
+        ["test_installer.PgBackRestVersionTest"],
+    ),
+    # 2026-12-24: install.sh leaves an old pgBackRest in place.
+    "install-keeps-old-pgbackrest": (
+        "install.sh",
+        "  run apt-get install -y -qq --only-upgrade pgbackrest || true\n",
+        "",
+        ["test_installer.PgBackRestVersionTest"],
+    ),
     # Phase 1: a stanza with a newline reaches archive_command and the units.
     "stanza-unvalidated": (
         "lib/qpg/hostcfg.py",

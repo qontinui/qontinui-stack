@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.environ.get("QPG_SRC", os.path.dirname(HERE))
@@ -548,6 +549,126 @@ class PgBackRestReposTest(unittest.TestCase):
         self.assertIn("cannot list the managed files", res.stderr)
         self.assertTrue(os.path.exists(os.path.join(self.root, "etc/systemd/system/qontinui-pg-backup-full-repo1.timer")))
         self.assertTrue(os.path.exists(os.path.join(self.root, "opt/qontinui-pg")))
+
+
+class PgBackRestVersionTest(unittest.TestCase):
+    """2026-12-24: pgBackRest 2.59.0 to 2.60.1 stop archive-push for every
+    repository when one is down, so --check and the install require 2.60.2."""
+
+    @classmethod
+    def setUpClass(cls):
+        import sys
+
+        sys.path.insert(0, os.path.join(SRC, "lib"))
+        from qpg import config, hostcfg
+
+        cls.config, cls.h = config, hostcfg
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="qpg-pgbr-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def fake(self, name: str, body: str) -> str:
+        """A PATH on which ``name`` is a script running ``body``."""
+        bindir = os.path.join(self.tmp, "bin")
+        os.makedirs(bindir, exist_ok=True)
+        with open(os.path.join(bindir, name), "w", encoding="utf-8") as fh:
+            fh.write(f"#!/bin/sh\n{body}\n")
+        os.chmod(os.path.join(bindir, name), 0o755)
+        return f"{bindir}:{os.environ['PATH']}"
+
+    def test_01_the_floor(self):
+        for text, want in (("pgBackRest 2.60.2\n", True), ("pgBackRest 2.61.0", True), ("pgBackRest 2.61", True),
+                           ("pgBackRest 2.100.0", True), ("pgBackRest 2.60.1\n", False), ("pgBackRest 2.59.0", False),
+                           ("pgBackRest 2.60.2dev", False), ("pgBackRest 2.9.9", False)):
+            ok, msg = self.h.check_pgbackrest_version(text)
+            self.assertEqual(ok, want, f"{text!r}: {msg}")
+
+    def test_02_an_unreadable_version_fails_as_unknown(self):
+        for text in ("", "pgBackRest", "sh: pgbackrest: not found"):
+            ok, msg = self.h.check_pgbackrest_version(text)
+            self.assertFalse(ok, text)
+            self.assertIn("UNKNOWN", msg)
+
+    def test_03_check_reads_the_hosts_version_but_not_for_a_staging_tree(self):
+        conf, root = os.path.join(self.tmp, "c.conf"), os.path.join(self.tmp, "root")
+        make_config(conf)
+        self.assertEqual(sh("--root", root, "--config", conf).returncode, 0)
+        cfg = self.config.load(conf)
+        real_open, real_stat = open, os.stat
+
+        def host(path):  # this host's pgbackrest.conf is the staged one
+            return root + path if path == "/etc/pgbackrest/pgbackrest.conf" else path
+
+        path = self.fake("pgbackrest", 'echo "pgBackRest 2.60.1"')
+        with mock.patch.dict(os.environ, PATH=path), \
+                mock.patch.object(self.h, "open", lambda p, *a, **kw: real_open(host(p), *a, **kw), create=True), \
+                mock.patch.object(self.h.os, "stat", lambda p, *a, **kw: real_stat(host(p), *a, **kw)):
+            on_host = self.h.check_files(cfg, "", False)
+            in_tree = self.h.check_files(cfg, root, False)
+        self.assertEqual([ok for ok, msg in on_host if "need 2.60.2" in msg], [False], on_host)
+        self.assertEqual([msg for _, msg in in_tree if "need 2.60.2" in msg], [])
+
+    def require(self, before: str, after: str, timers: str = "(t.timer)", dry: str = "0", apt_rc: int = 0):
+        """install.sh's require_pgbackrest with a fake package database: the
+        installed version is ``before``, and an upgrade makes it ``after``."""
+        with open(INSTALL, encoding="utf-8") as fh:
+            text = fh.read()
+        funcs = "".join(re.search(rf"^{name}\(\) \{{.*?^\}}\n", text, re.M | re.S).group(0)
+                        for name in ("run", "pgbackrest_ok", "require_pgbackrest"))
+        ver, log = os.path.join(self.tmp, "ver"), os.path.join(self.tmp, "log")
+        with open(ver, "w", encoding="utf-8") as fh:
+            fh.write(before)
+        open(log, "w", encoding="utf-8").close()
+        script = (f"set -euo pipefail\nHERE={SRC} DRY={dry} BACKUP_TIMERS={timers}\n"
+                  'die() { echo "$*" >&2; exit 2; }\n'
+                  f"dpkg-query() {{ cat {ver}; }}\n"
+                  f'apt-get() {{ echo "$*" >> {log}; printf %s "{after}" > {ver}; return {apt_rc}; }}\n'
+                  f"{funcs}\nrequire_pgbackrest\n")
+        res = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60)
+        with open(log, encoding="utf-8") as fh:
+            return res, fh.read().splitlines()
+
+    def test_04_install_upgrades_an_old_version_and_only_that_package(self):
+        old, new = "2.60.1-1.pgdg13+1", "2.60.2-1.pgdg13+1"
+        res, calls = self.require(old, new)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(calls, ["install -y -qq --only-upgrade pgbackrest"])
+        self.assertEqual(self.require(new, new)[1], [])
+
+    def test_05_install_refuses_when_no_newer_version_arrives(self):
+        old = "2.60.1-1.pgdg13+1"
+        for apt_rc in (0, 100):  # 100: apt refuses to change a held package
+            res, _ = self.require(old, old, apt_rc=apt_rc)
+            self.assertEqual(res.returncode, 2, res.stderr)
+            self.assertIn("older than 2.60.2", res.stderr)
+
+    def test_06_not_without_backups_and_not_under_dry_run(self):
+        old = "2.60.1-1.pgdg13+1"
+        self.assertEqual((lambda r: (r[0].returncode, r[1]))(self.require(old, old, timers="()")), (0, []))
+        res, calls = self.require(old, old, dry="1")
+        self.assertEqual((res.returncode, calls), (0, []), res.stderr)
+        self.assertIn("--only-upgrade pgbackrest", res.stdout)
+
+    def test_06b_the_install_asks_for_the_upgrade(self):
+        if not shutil.which("apt-get") or os.path.exists("/etc/qontinui-pg"):
+            self.skipTest("needs a Debian host with no local/postgres install (the tools container)")
+        conf = os.path.join(self.tmp, "c.conf")
+        make_config(conf)
+        for version, want in (("2.60.1-1.pgdg13+1", True), ("2.60.2-1.pgdg13+1", False)):
+            path = self.fake("dpkg-query", f"printf %s '{version}'")
+            with mock.patch.dict(os.environ, PATH=path):
+                res = sh("--dry-run", "--config", conf)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual("--only-upgrade pgbackrest" in res.stdout, want, res.stdout)
+
+    def test_07_the_docs_say_what_a_drop_costs(self):
+        with open(os.path.join(SRC, "README.md"), encoding="utf-8") as fh:
+            readme = " ".join(fh.read().split())
+        self.assertIn("**every** repository needs a new backup", readme)
+        self.assertNotIn("healthy repositories already hold those segments", readme)
+        with open(EXAMPLE, encoding="utf-8") as fh:
+            self.assertIn("a gap in every repository", fh.read())
 
 
 if __name__ == "__main__":

@@ -158,7 +158,7 @@ stanza = qontinui
 # retention_full_days, process_max, full_on_calendar and diff_on_calendar.
 retention_full_days = 35
 # D4: pg_wal may hold this much un-archived WAL before pgBackRest drops the
-# queue (a gap in the repository that was failing, never a stopped server).
+# queue (a gap in every repository, never a stopped server).
 archive_push_queue_max = 20GiB
 # Parallelism of the asynchronous archive-push; each repository's backups use
 # that repository's own process_max.
