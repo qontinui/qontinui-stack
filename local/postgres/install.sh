@@ -69,6 +69,9 @@
 # upgrade stops every running 16 cluster. If installing a missing package would
 # pull it in, install.sh refuses (exit 2), with or without --allow-restart.
 # Upgrade the server with apt, in a planned window.
+# A pgBackRest upgrade (to the version floor) that would touch a running
+# cluster's server is refused the same way; missing packages may already have
+# been installed by then, and no configuration was changed.
 #
 # Exit codes: 0 ok; 1 --check found a failure;
 # 2 refused or UNKNOWN: bad usage, a precondition, or an answer it could not get.
@@ -139,7 +142,7 @@ run() {
 qpg() { python3 "$HERE/qontinui-pg" -c "$CONFIG" "$@"; }
 
 conf_get() {  # conf_get SECTION KEY DEFAULT
-  python3 - "$CONFIG" "$1" "$2" "$3" <<'PY'
+  python3 -I - "$CONFIG" "$1" "$2" "$3" <<'PY'
 import configparser, sys
 p = configparser.ConfigParser(interpolation=None)
 p.read(sys.argv[1], encoding="utf-8")
@@ -152,6 +155,9 @@ CLUSTER="$(conf_get cluster name qontinui)"
 DATA_DIR="$(conf_get cluster data_directory '')"
 PORT="$(conf_get cluster port 5432)"
 PGB_ENABLED="$(conf_get pgbackrest enabled false)"
+# The renderer reads it with configparser's getboolean, which ignores case. A
+# value it refuses is left to it: --check and --uninstall must still run.
+PGB_ENABLED="${PGB_ENABLED,,}"
 BACKUP_TIMERS=()
 UNIT_NAMES=(follower.service seqsync.timer watchdog.timer partitions.timer)
 # The per-repository backup timers, as the renderer names them.
@@ -222,8 +228,8 @@ do_check() {
     echo "INFO follower schema not installed yet (Phase 3: qontinui-pg follower install)"
   fi
   local want have
-  want="$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); from qpg.hostcfg import sha256_tree; print(sha256_tree(sys.argv[2]))' "$HERE/lib" "$HERE/lib")"
-  have="$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); from qpg.hostcfg import sha256_tree; print(sha256_tree(sys.argv[2]))' "$HERE/lib" /opt/qontinui-pg/lib 2>/dev/null || echo none)"
+  want="$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); from qpg.hostcfg import sha256_tree; print(sha256_tree(sys.argv[2]))' "$HERE/lib" "$HERE/lib")"
+  have="$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); from qpg.hostcfg import sha256_tree; print(sha256_tree(sys.argv[2]))' "$HERE/lib" /opt/qontinui-pg/lib 2>/dev/null || echo none)"
   if [ "$want" = "$have" ]; then echo "OK   /opt/qontinui-pg/lib matches this checkout"
   else echo "FAIL /opt/qontinui-pg/lib differs from this checkout (re-run install.sh)"; rc=1; fi
   for u in "${UNIT_NAMES[@]}"; do
@@ -320,24 +326,28 @@ install_packages() {
   run apt-get update -qq
   local pkgs=("postgresql-$PG_VERSION" "postgresql-$PG_VERSION-pgvector"
     "postgresql-client-$PG_VERSION" pgbackrest python3 curl)
-  if [ "$DRY" = 0 ]; then refuse_server_upgrade "${pkgs[@]}"; fi
+  if [ "$DRY" = 0 ]; then refuse_server_upgrade "installing the missing packages" "Nothing was installed." --no-upgrade "${pkgs[@]}"; fi
   run apt-get install -y -qq --no-upgrade "${pkgs[@]}"
   require_pgbackrest
 }
 
 # postgresql-N's prerm stops every running N cluster, so upgrading the server is
 # a restart nobody asked for. --no-upgrade leaves installed packages alone, but a
-# MISSING package can still depend on a newer server and pull the upgrade in: ask
-# apt first. A cluster that is not online, and a first install, have nothing to lose.
-refuse_server_upgrade() {
+# MISSING package can still depend on a newer server and pull the upgrade in, and
+# so can the pgBackRest upgrade below: ask apt first. A cluster that is not
+# online, and a first install, have nothing to lose.
+# WHAT names the refused step, LEFT says what the run had done by then.
+refuse_server_upgrade() {  # refuse_server_upgrade WHAT LEFT APT-INSTALL-ARGUMENT...
+  local what="$1" left="$2"
+  shift 2
   command -v pg_lsclusters >/dev/null 2>&1 || return 0
   local clusters plan server="postgresql-$PG_VERSION"
-  clusters="$(pg_lsclusters --no-header "$PG_VERSION")" || die "pg_lsclusters failed, so whether a cluster is running is UNKNOWN. Nothing was installed."
+  clusters="$(pg_lsclusters --no-header "$PG_VERSION")" || die "pg_lsclusters failed, so whether a cluster is running is UNKNOWN. $left"
   grep -q online <<<"$clusters" || return 0
-  plan="$(apt-get install -s --no-upgrade "$@")" || die "apt-get could not simulate the package install (error above), so whether it would restart the running cluster is UNKNOWN. Nothing was installed."
+  plan="$(apt-get install -s "$@")" || die "apt-get could not simulate $what (error above), so whether it would restart the running cluster is UNKNOWN. $left"
   if grep -qE "^(Inst $server \\[|(Remv|Purg) $server )" <<<"$plan"; then
     grep -E "^(Inst|Remv|Purg) $server " <<<"$plan" >&2
-    die "installing the missing packages would upgrade or remove $server, which stops the running cluster. Nothing was installed. Upgrade it with apt in a planned window, then re-run."
+    die "$what would upgrade or remove $server, which stops the running cluster. $left Upgrade it with apt in a planned window, then re-run."
   fi
 }
 
@@ -351,8 +361,9 @@ pgbackrest_ok() {  # pgbackrest_ok MINIMUM: the installed package is at least MI
 require_pgbackrest() {
   [ "${#BACKUP_TIMERS[@]}" -gt 0 ] || return 0
   local min
-  min="$(PYTHONPATH="$HERE/lib" python3 -c 'from qpg.hostcfg import PGBACKREST_MIN; print(PGBACKREST_MIN)')" || die "cannot read PGBACKREST_MIN from $HERE/lib/qpg/hostcfg.py"
+  min="$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); from qpg.hostcfg import PGBACKREST_MIN; print(PGBACKREST_MIN)' "$HERE/lib")" || die "cannot read PGBACKREST_MIN from $HERE/lib/qpg/hostcfg.py"
   if pgbackrest_ok "$min"; then return 0; fi
+  if [ "$DRY" = 0 ]; then refuse_server_upgrade "upgrading pgbackrest to $min or newer" "Missing packages may already have been installed; no configuration was changed." --only-upgrade pgbackrest; fi
   # apt fails on a held package; pgbackrest_ok below decides, and says why it matters.
   run apt-get install -y -qq --only-upgrade pgbackrest || true
   if [ "$DRY" = 1 ]; then return 0; fi
@@ -422,7 +433,7 @@ pgbackrest_cipher() {
     else
       # The passphrase is made and written inside one python process: it is
       # never on a command line, in a shell variable, on stdout or in a log.
-      python3 - "$f" "$idx" "$MARKER" <<'PY'
+      python3 -I - "$f" "$idx" "$MARKER" <<'PY'
 import os, secrets, sys
 path, idx, marker = sys.argv[1], sys.argv[2], sys.argv[3]
 fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640)
