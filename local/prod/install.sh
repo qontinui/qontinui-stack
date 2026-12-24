@@ -156,7 +156,7 @@ move_keys_and_swap() {
   fi
 }
 run() { if [ "$DRY" = 1 ]; then echo "+ (dry-run) $*"; else "$@"; fi; }
-on_crypt() { local src; src="$(findmnt -no SOURCE -T "$1" 2>/dev/null | head -1)"; [ -n "$src" ] && lsblk -nso TYPE "$src" 2>/dev/null | grep -qx crypt; }
+on_crypt() { local src; src="$(findmnt -no SOURCE -T "$1" 2>/dev/null | head -1)"; [ -n "$src" ] && grep -qx crypt < <(lsblk -nso TYPE "$src" 2>/dev/null); }
 
 if [ "$DRY" = 0 ] && [ "$(id -u)" != 0 ] && [ "$MODE" != check ]; then die "$MODE needs root (or --dry-run)"; fi
 
@@ -378,7 +378,7 @@ check() {
   esac
   if ! grep -q " $VOL_MNT " /etc/fstab; then
     bad "fstab has no $VOL_MNT line"
-  elif grep " $VOL_MNT " /etc/fstab | grep -q 'x-systemd.requires=systemd-cryptsetup@qontinui-prod'; then
+  elif grep -q 'x-systemd.requires=systemd-cryptsetup@qontinui-prod' < <(grep " $VOL_MNT " /etc/fstab); then
     bad "fstab names the unescaped unit systemd-cryptsetup@qontinui-prod (the mount fails at boot)"
   else
     ok "fstab mounts $VOL_MNT"

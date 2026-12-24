@@ -189,7 +189,7 @@ do_check() {
   if ! command -v pg_lsclusters >/dev/null 2>&1; then
     echo "FAIL postgresql-common is not installed"; return 1
   fi
-  if pg_lsclusters --no-header "$PG_VERSION" "$CLUSTER" 2>/dev/null | grep -q online; then
+  if grep -q online < <(pg_lsclusters --no-header "$PG_VERSION" "$CLUSTER" 2>/dev/null); then
     echo "OK   cluster $PG_VERSION/$CLUSTER online"
   else
     echo "FAIL cluster $PG_VERSION/$CLUSTER is not online"; rc=1
@@ -214,8 +214,8 @@ do_check() {
   if [ -n "$key" ] && runuser -u postgres -- test -r "$key"; then echo "OK   ssl_key_file $key is readable by postgres"
   else echo "FAIL ssl_key_file '$key' is not readable by postgres (the server refuses to start)"; rc=1; fi
   if runuser -u postgres -- python3 /opt/qontinui-pg/qontinui-pg -c "$INSTALLED_CONFIG" host check-hba-live; then :; else rc=1; fi
-  if runuser -u postgres -- psql -X -qtAc "SELECT 1 FROM pg_namespace WHERE nspname = 'follower'" \
-       -d "$(conf_get cluster database qontinui_db)" -p "$PORT" 2>/dev/null | grep -q 1; then
+  if grep -q 1 < <(runuser -u postgres -- psql -X -qtAc "SELECT 1 FROM pg_namespace WHERE nspname = 'follower'" \
+       -d "$(conf_get cluster database qontinui_db)" -p "$PORT" 2>/dev/null); then
     runuser -u postgres -- python3 /opt/qontinui-pg/qontinui-pg -c "$INSTALLED_CONFIG" follower check || rc=1
   else
     echo "INFO follower schema not installed yet (Phase 3: qontinui-pg follower install)"
@@ -235,7 +235,7 @@ on_crypt_device() {
   local src
   src="$(findmnt -no SOURCE -T "$1" 2>/dev/null | head -1)" || return 1
   [ -n "$src" ] || return 1
-  lsblk -nso TYPE "$src" 2>/dev/null | grep -qx crypt
+  grep -qx crypt < <(lsblk -nso TYPE "$src" 2>/dev/null)
 }
 
 # ------------------------------------------------------------------- install
@@ -282,7 +282,7 @@ render_files() {
   for f in "$ROOT"/etc/systemd/system/qontinui-pg-backup-*.timer "$ROOT"/etc/systemd/system/qontinui-pg-backup-*.service; do
     [ -f "$f" ] || continue
     if grep -qxF "${f#"$ROOT"}" <<<"$listed"; then continue; fi
-    head -1 "$f" | grep -qxF "$MARKER" || continue
+    grep -qxF "$MARKER" < <(head -1 "$f") || continue
     if [ -z "$ROOT" ] && [ "${f%.timer}" != "$f" ]; then
       systemctl disable --now "$(basename "$f")" 2>/dev/null || true
     fi
@@ -353,7 +353,7 @@ create_cluster() {
       fi
     fi
   fi
-  if pg_lsclusters --no-header 2>/dev/null | awk '{print $1"/"$2}' | grep -qx "$PG_VERSION/$CLUSTER"; then
+  if grep -qx "$PG_VERSION/$CLUSTER" < <(pg_lsclusters --no-header 2>/dev/null | awk '{print $1"/"$2}'); then
     echo "cluster $PG_VERSION/$CLUSTER exists"
     return
   fi
@@ -625,7 +625,7 @@ do_uninstall() {
   fi
   while IFS= read -r f; do
     f="$ROOT$f"
-    if [ -f "$f" ] && head -1 "$f" | grep -qxF "$MARKER"; then
+    if [ -f "$f" ] && grep -qxF "$MARKER" < <(head -1 "$f"); then
       run rm -f "$f"
     elif [ -f "$f" ]; then
       echo "keeping $f: not written by this installer (no marker line)"

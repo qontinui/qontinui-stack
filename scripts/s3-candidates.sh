@@ -116,7 +116,7 @@ if [ "${#CANDIDATES[@]}" -eq 0 ]; then
     CANDIDATES=("${PINNED_CANDIDATES[@]}")
 fi
 for name in "${CANDIDATES[@]}"; do
-    printf '%s\n' "${PINNED_CANDIDATES[@]}" | grep -qxF -- "$name" \
+    grep -qxF -- "$name" < <(printf '%s\n' "${PINNED_CANDIDATES[@]}") \
         || { echo "s3-candidates: unknown --candidate $name (pinned: ${PINNED_CANDIDATES[*]})" >&2; exit 2; }
 done
 

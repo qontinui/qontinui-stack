@@ -32,7 +32,7 @@ while read -r name tests; do
   rm -rf "$tree"; cp -r /src "$tree"
   python3 /src/tests/mutations.py apply "$name" "$tree" || { echo "MUTATION $name: could not apply"; survived=1; continue; }
   for t in $tests; do
-    if [ ${#ONLY[@]} -gt 0 ] && ! printf '%s\n' "${ONLY[@]}" | grep -qx "${t%%.*}"; then continue; fi
+    if [ ${#ONLY[@]} -gt 0 ] && ! grep -qx "${t%%.*}" < <(printf '%s\n' "${ONLY[@]}"); then continue; fi
     if QPG_SRC="$tree" timeout 900 python3 -m unittest "$t" >"/tmp/mut-$name-$t.log" 2>&1; then
       echo "MUTATION $name -> $t: still GREEN (mutation survived)"
       tail -5 "/tmp/mut-$name-$t.log"

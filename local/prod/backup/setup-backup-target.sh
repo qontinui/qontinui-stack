@@ -92,13 +92,13 @@ if [ "$check" = 1 ]; then
   if [ -s "$keys/$user" ] && [ "$(stat -c %U "$keys/$user")" = root ]; then ok "key file root-owned"; else bad "key file missing or not root-owned"; fi
   if [ -f "$dropin" ]; then ok "sshd drop-in"; else bad "sshd drop-in missing"; fi
   if sshd -t 2>/dev/null; then ok "sshd config valid"; else bad "sshd -t fails"; fi
-  if sshd -T -C "user=$user,host=probe.invalid,addr=127.0.0.1" 2>/dev/null | grep -qi '^forcecommand internal-sftp'; then ok "$user forced to internal-sftp"; else bad "$user is not forced to internal-sftp"; fi
+  if grep -qi '^forcecommand internal-sftp' < <(sshd -T -C "user=$user,host=probe.invalid,addr=127.0.0.1" 2>/dev/null); then ok "$user forced to internal-sftp"; else bad "$user is not forced to internal-sftp"; fi
   if [ "$shared" = 1 ]; then
     if systemctl is-active --quiet ssh || systemctl is-active --quiet ssh.socket; then ok "ssh serving"; else bad "ssh not serving"; fi
   else
     if systemctl is-active --quiet ssh.socket; then bad "ssh.socket active (shadows tailscaled on 22)"; else ok "ssh.socket inactive"; fi
-    if ss -ltnH "sport = :22" | grep -q .; then bad "something listens on :22 (tailscaled must own it)"; else ok "nothing local on :22"; fi
-    if ss -ltnH "sport = :$port" | grep -q .; then ok "listening on :$port"; else bad "nothing listens on :$port"; fi
+    if grep -q . < <(ss -ltnH "sport = :22"); then bad "something listens on :22 (tailscaled must own it)"; else ok "nothing local on :22"; fi
+    if grep -q . < <(ss -ltnH "sport = :$port"); then ok "listening on :$port"; else bad "nothing listens on :$port"; fi
     if systemctl is-active --quiet ssh; then ok "ssh.service active"; else bad "ssh.service not active"; fi
     if systemctl is-enabled --quiet ssh; then ok "ssh.service enabled"; else bad "ssh.service not enabled"; fi
   fi
@@ -121,8 +121,8 @@ if [ "$shared" = 0 ]; then
   # A box an earlier dedicated run of this script set up (its drop-in carries the
   # dedicated header) is repaired, not refused: a pre-fix run could leave
   # ssh.socket on 22, and re-running dedicated mode is exactly the repair.
-  ours=0; head -n1 "$dropin" 2>/dev/null | grep -q '^# setup-backup-target.sh: dedicated' && ours=1
-  if [ "$force" = 0 ] && [ "$ours" = 0 ] && { ss -ltnpH 'sport = :22' 2>/dev/null | grep -q sshd || systemctl is-active --quiet ssh.socket; }; then
+  ours=0; grep -q '^# setup-backup-target.sh: dedicated' < <(head -n1 "$dropin" 2>/dev/null) && ours=1
+  if [ "$force" = 0 ] && [ "$ours" = 0 ] && { grep -q sshd < <(ss -ltnpH 'sport = :22' 2>/dev/null) || systemctl is-active --quiet ssh.socket; }; then
     echo "setup-backup-target: an sshd already serves port 22 here. If its logins matter, use --shared-sshd; if only a stray ssh.socket holds 22 (shadowing tailscaled), re-run with --force" >&2; exit 2
   fi
 fi

@@ -57,7 +57,7 @@ DEPLOY_NAME="${1:?usage: $0 <deploy-name>   (e.g. $0 wave-8)}"
 # Normalise: strip whitespace; reject anything that isn't a safe docker tag
 # component (alnum, dash, underscore, dot). Keeps the resulting tag valid
 # and predictable for the rollback runbook step.
-if ! printf '%s' "$DEPLOY_NAME" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]*$'; then
+if ! grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]*$' < <(printf '%s' "$DEPLOY_NAME"); then
   echo "ERROR: deploy-name '${DEPLOY_NAME}' is not a valid tag component" >&2
   echo "       allowed: letters, digits, dot, dash, underscore; must start alnum" >&2
   exit 1
