@@ -558,7 +558,7 @@ while [ $# -gt 0 ]; do
     --ccfg) need "$@"; CCFG=$2; shift ;;
     --coord-repo) need "$@"; COORD_REPO=$2; shift ;;
     --coord-rules-ref) need "$@"; COORD_REF=$2; shift ;;
-    -h|--help) sed -n '2,/^# EXIT:/p' "$SELF" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n -e '1d' -e '/^#/!q' -e 's/^# \{0,1\}//' -e p "$SELF"; exit 0 ;;
     *) echo "unknown argument $1 (see --help)" >&2; exit 64 ;;
   esac; shift
 done

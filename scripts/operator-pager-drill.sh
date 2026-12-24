@@ -70,7 +70,7 @@ while [ $# -gt 0 ]; do
     --drill-id) DRILL_ID="${2:-}"; shift 2 ;;
     --wait-secs) WAIT_SECS="${2:-}"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
-    -h|--help) usage ;;
+    -h|--help) sed -n -e '1d' -e '/^#/!q' -e p "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; usage ;;
   esac
 done
