@@ -55,8 +55,8 @@ def make_config(path: str, overrides: dict | None = None) -> None:
     os.chmod(path, 0o640)
 
 
-def sh(*args: str, cwd: str | None = None) -> subprocess.CompletedProcess:
-    return subprocess.run(["bash", INSTALL, *args], capture_output=True, text=True, timeout=120, cwd=cwd)
+def sh(*args: str, cwd: str | None = None, env: dict | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(["bash", INSTALL, *args], capture_output=True, text=True, timeout=120, cwd=cwd, env=env)
 
 
 class InstallerTest(unittest.TestCase):
@@ -1083,6 +1083,9 @@ class ImportPathTest(unittest.TestCase):
         make_config(conf)
         self.assert_nothing_planted_ran(sh("--root", root, "--config", conf, cwd=self.cwd))
         self.assert_nothing_planted_ran(sh("--check", "--root", root, cwd=self.cwd))
+        # An empty PYTHONPATH entry names the current directory, for a script call too.
+        env = dict(os.environ, PYTHONPATH="/nonexistent:")
+        self.assert_nothing_planted_ran(sh("--root", root, "--config", conf, cwd=self.cwd, env=env))
 
     def test_02_the_version_floor_imports_nothing_from_the_current_directory(self):
         new = "2.60.2-1.pgdg13+1"
@@ -1091,12 +1094,13 @@ class ImportPathTest(unittest.TestCase):
         res, _ = harness.require(new, new, cwd=self.cwd)
         self.assert_nothing_planted_ran(res)
 
-    def test_03_every_inline_python_is_isolated(self):
+    def test_03_every_python_call_is_isolated(self):
         # Covers the sites no test here reaches (--check on a live host) and new ones.
         with open(INSTALL, encoding="utf-8") as fh:
             code = "".join(line for line in fh if not line.lstrip().startswith("#"))
-        flags = re.findall(r"\bpython3[ \t]+(-\S*)", code)
-        self.assertGreaterEqual(len(flags), 6, flags)
+        # "curl)" follows python3 only in the apt package list, which is not a call.
+        flags = [a for a in re.findall(r"\bpython3[ \t]+(\S+)", code) if a != "curl)"]
+        self.assertGreaterEqual(len(flags), 9, flags)
         self.assertEqual(set(flags), {"-I"})
 
 
