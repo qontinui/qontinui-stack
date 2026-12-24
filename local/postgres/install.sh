@@ -139,7 +139,7 @@ run() {
   fi
 }
 
-qpg() { python3 "$HERE/qontinui-pg" -c "$CONFIG" "$@"; }
+qpg() { python3 -I "$HERE/qontinui-pg" -c "$CONFIG" "$@"; }
 
 conf_get() {  # conf_get SECTION KEY DEFAULT
   python3 -I - "$CONFIG" "$1" "$2" "$3" <<'PY'
@@ -220,10 +220,10 @@ do_check() {
   local key; key="$(conf_get cluster ssl_key_file '')"
   if [ -n "$key" ] && runuser -u postgres -- test -r "$key"; then echo "OK   ssl_key_file $key is readable by postgres"
   else echo "FAIL ssl_key_file '$key' is not readable by postgres (the server refuses to start)"; rc=1; fi
-  if runuser -u postgres -- python3 /opt/qontinui-pg/qontinui-pg -c "$INSTALLED_CONFIG" host check-hba-live; then :; else rc=1; fi
+  if runuser -u postgres -- python3 -I /opt/qontinui-pg/qontinui-pg -c "$INSTALLED_CONFIG" host check-hba-live; then :; else rc=1; fi
   if grep -q 1 < <(runuser -u postgres -- psql -X -qtAc "SELECT 1 FROM pg_namespace WHERE nspname = 'follower'" \
        -d "$(conf_get cluster database qontinui_db)" -p "$PORT" 2>/dev/null); then
-    runuser -u postgres -- python3 /opt/qontinui-pg/qontinui-pg -c "$INSTALLED_CONFIG" follower check || rc=1
+    runuser -u postgres -- python3 -I /opt/qontinui-pg/qontinui-pg -c "$INSTALLED_CONFIG" follower check || rc=1
   else
     echo "INFO follower schema not installed yet (Phase 3: qontinui-pg follower install)"
   fi

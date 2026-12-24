@@ -358,7 +358,14 @@ MUTATIONS = {
         'python3 -I - "$CONFIG"',
         'python3 - "$CONFIG"',
         ["test_installer.ImportPathTest.test_01_a_staging_install_imports_nothing_from_the_current_directory",
-         "test_installer.ImportPathTest.test_03_every_inline_python_is_isolated"],
+         "test_installer.ImportPathTest.test_03_every_python_call_is_isolated"],
+    ),
+    "qpg-script-honours-pythonpath": (
+        "install.sh",
+        'qpg() { python3 -I "$HERE/qontinui-pg"',
+        'qpg() { python3 "$HERE/qontinui-pg"',
+        ["test_installer.ImportPathTest.test_01_a_staging_install_imports_nothing_from_the_current_directory",
+         "test_installer.ImportPathTest.test_03_every_python_call_is_isolated"],
     ),
     # 2026-12-24: the pgBackRest upgrade is applied unsimulated.
     "pgbackrest-upgrade-unchecked": (
