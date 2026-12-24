@@ -79,6 +79,7 @@ module "nilan_service_users" {
   source = "../modules/nilan-service-users"
 
   environment             = var.environment
+  region                  = var.region
   cognito_user_pool_arn   = var.cognito_user_pool_arn
   ses_sender_identity_arn = var.ses_sender_identity_arn
   pager_topic_arn         = module.operator_pager.pager_topic_arn

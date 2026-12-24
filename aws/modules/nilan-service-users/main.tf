@@ -19,6 +19,11 @@
 
 variable "environment" { type = string }
 
+variable "region" {
+  type        = string
+  description = "Region of the spend credential vault (the web container's AWS_REGION)."
+}
+
 variable "cognito_user_pool_arn" {
   type        = string
   description = "The manually-managed Cognito user pool (not in Terraform)."
@@ -122,6 +127,80 @@ resource "aws_iam_user_policy" "web" {
   name   = "${local.name}-web"
   user   = aws_iam_user.web.name
   policy = data.aws_iam_policy_document.web.json
+}
+
+# ─── web: provider-reported spend ───────────────────────────────────────
+#
+# The web module's task_spend_secrets and task_cost_explorer grants, verbatim.
+# The teardown dropped them with the task role, so every spend credential read
+# answered AccessDenied (error:store_forbidden). A MANAGED policy, not more
+# inline statements: an IAM user's inline policies are capped at 2,048
+# characters in total. Plan 2026-12-07-provider-reported-spend-collection-successor.
+
+data "aws_caller_identity" "current" {}
+
+data "aws_iam_policy_document" "web_spend" {
+  # The per-tenant spend connector credential vault. ENVIRONMENT on Nilan stays
+  # var.environment, so the path the backend builds is unchanged.
+  statement {
+    sid = "SpendCredentialVault"
+    actions = [
+      "secretsmanager:GetSecretValue",
+      "secretsmanager:CreateSecret",
+      "secretsmanager:PutSecretValue",
+      "secretsmanager:DescribeSecret",
+      "secretsmanager:DeleteSecret",
+    ]
+    resources = [
+      "arn:aws:secretsmanager:${var.region}:${data.aws_caller_identity.current.account_id}:secret:qontinui/${var.environment}/web/spend/*",
+    ]
+  }
+
+  # Cost Explorer defines no resource types, so "*" is the only form IAM
+  # accepts. The backend serves this arm only to SPEND_AWS_TASK_ROLE_TENANT_ID.
+  statement {
+    sid       = "CostExplorerReadOwnAccountSpend"
+    actions   = ["ce:GetCostAndUsage"]
+    resources = ["*"]
+  }
+
+  # Another tenant's own account: only a qontinui-spend-* role, never one here,
+  # and only with the ExternalId qontinui issues per tenant.
+  statement {
+    sid       = "AssumeTenantSpendReadRoles"
+    actions   = ["sts:AssumeRole"]
+    resources = ["arn:aws:iam::*:role/qontinui-spend-*"]
+
+    condition {
+      test     = "StringNotEquals"
+      variable = "aws:ResourceAccount"
+      values   = [data.aws_caller_identity.current.account_id]
+    }
+    condition {
+      test     = "Null"
+      variable = "sts:ExternalId"
+      values   = ["false"]
+    }
+  }
+
+  # An explicit Deny wins over a same-account trust policy naming this user.
+  statement {
+    sid       = "DenySameAccountSpendRoles"
+    effect    = "Deny"
+    actions   = ["sts:AssumeRole"]
+    resources = ["arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/qontinui-spend-*"]
+  }
+}
+
+resource "aws_iam_policy" "web_spend" {
+  name   = "${local.name}-web-spend"
+  path   = "/service/"
+  policy = data.aws_iam_policy_document.web_spend.json
+}
+
+resource "aws_iam_user_policy_attachment" "web_spend" {
+  user       = aws_iam_user.web.name
+  policy_arn = aws_iam_policy.web_spend.arn
 }
 
 output "coord_user_name" { value = aws_iam_user.coord.name }
