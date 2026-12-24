@@ -233,12 +233,17 @@ no docker group) runs `sudo -n /opt/qontinui-prod/local/prod/scripts/apply.sh
 main has moved past is a green no-op (exit 9), and one that changes a service
 it cannot restart is installed and named (exit 8, a red run, repeated by every
 later run until a root run with `APPLY_ACK_PENDING=1` records it once those are
-live). A change to `deploy-runner/install-deploy-runner.sh` alone deploys green
-by itself: `apply.sh` also replaces the copy the runner units' ExecStartPre runs,
-and keeps it only when the commit's own `--check` passes. It never runs the
-installer, so what a new version does differently reaches the existing runners
-only when somebody re-runs it; a change to the hook, the runner unit or the
-sudoers is still named. It diffs from `/data/prod/stack-applied`, the last commit it proved live,
+live). For a change to `deploy-runner/install-deploy-runner.sh` alone, `apply.sh`
+also replaces the copy the runner units' ExecStartPre runs. It keeps that copy,
+and the deploy is green, only when the commit's own `--check` passes and the
+copy's `--verify-guard` passes for every service with a hook on the host.
+Otherwise the old copy goes back and the run ends at exit 8. `apply.sh` never
+runs the installer itself, so a change that the host does not have yet fails
+`--check` until somebody re-runs the installer: a new `RUNNER_VERSION` or a new
+fixed uid ends at exit 8, even when nothing else changed. A change to the hook,
+the runner unit or the sudoers ends there too. Whatever a new version does
+differently without a `--check` row for it deploys green, and reaches the
+existing runners only when somebody re-runs the installer. It diffs from `/data/prod/stack-applied`, the last commit it proved live,
 not from `INSTALLED_FROM`. By hand it is the same command, and `APPLY_DRY_RUN=1`
 prints what it would change.
 
