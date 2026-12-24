@@ -93,7 +93,8 @@
 # bounded at about 80 s: it never changes the exit code. What the old container
 # logs after that point, and what a rolled-back container logged, is not counted.
 # A deploy that leaves the container in place counts it again next time: lines
-# with the same `container` are cumulative, so read only the last of them.
+# with the same `container` are cumulative, so never add them up.
+# `ws_auth_carrier_tally.py --report DAYS` reads the file.
 set -euo pipefail
 set -E   # the ERR trap below also covers functions
 here="$(cd "$(dirname "$0")" && pwd)"
