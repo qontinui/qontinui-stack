@@ -59,7 +59,9 @@
 #      deploy-runner/install-deploy-runner.sh, whose only other copy is the
 #      deploy runners' ExecStartPre in RUNNER_LIB: installer_live copies the
 #      commit's file there and drops the item when that commit's own
-#      `install-deploy-runner.sh --check` exits 0, else puts the old copy back.
+#      `install-deploy-runner.sh --check` exits 0 and the copy's own
+#      `--verify-guard <svc>`, run as the units run it, exits 0 for every
+#      service with a hook in RUNNER_LIB; else puts the old copy back.
 #      What the installer itself lays down (hooks, unit, sudoers, users, the
 #      runner package) is never touched here, so a change to any of it fails
 #      that check and stays PENDING. An installer change --check has no row for
@@ -115,6 +117,9 @@ PENDING=/data/prod/stack-pending
 LOGDIR=/data/prod/logs/stack-apply
 UNITDIR=/etc/systemd/system
 RUNNER_LIB=/usr/local/lib/qontinui-prod-deploy
+# Seconds. The guard's is under the 90 s systemd gives an ExecStartPre.
+RUNNER_CHECK_TIMEOUT=300
+RUNNER_GUARD_TIMEOUT=60
 REMOTE=https://github.com/qontinui/qontinui-stack.git
 
 main() {
@@ -324,26 +329,46 @@ PY
 
 # installer_live: carry the installed commit's install-deploy-runner.sh to the
 # copy the deploy runners' ExecStartPre runs ($RUNNER_LIB), and keep it only if
-# that commit's own --check then exits 0. Otherwise the previous copy is put back
-# and 1 is returned with the reason. --check's rows that are not OK are printed
-# either way. A host
-# without the copy has no deploy runners installed, which this never does.
+# that commit's own --check then exits 0 and guards_pass. Otherwise the previous
+# copy is put back and 1 is returned with the reason. --check's rows that are not
+# OK are printed either way. A host without the copy has no deploy runners
+# installed, which this never does.
 # Both moves are renames within the root-owned directory, so an ExecStartPre
 # starting meanwhile reads one whole file or the other.
 installer_live() {
   local src="$OPT/local/prod/deploy-runner/install-deploy-runner.sh" dst="$RUNNER_LIB/install-deploy-runner.sh"
-  local old="$tmp/runner-installer.old" out rc
+  local old="$tmp/runner-installer.old" out rc said
   { [ -f "$dst" ] && [ ! -L "$dst" ]; } || { echo "$dst is missing or not a regular file"; return 1; }
   cp "$dst" "$old" || { echo "$dst could not be saved"; return 1; }
   put_installer "$src" "$dst" || { echo "$dst could not be replaced"; return 1; }
-  out="$(timeout -k 10 300 "$src" --check 2>&1)"; rc=$?
-  if [ "$rc" = 0 ]; then echo "$dst replaced, and its --check exits 0"
+  out="$(timeout -k 10 "$RUNNER_CHECK_TIMEOUT" "$src" --check 2>&1)"; rc=$?
+  said="install-deploy-runner.sh --check exits $rc"
+  if [ "$rc" = 0 ]; then said="$(guards_pass "$dst")"; rc=$?; fi
+  if [ "$rc" = 0 ]; then echo "$dst replaced; its --check exits 0, and $said"
   else
     put_installer "$old" "$dst" || echo "$dst could NOT be put back: it holds this commit's file;"
-    echo "install-deploy-runner.sh --check exits $rc"
+    echo "$said"
   fi
   grep -v '^OK ' <<<"$out" | sed 's/^/INFO   /'   # what it reports without failing, too
   [ "$rc" = 0 ]
+}
+# guards_pass <installed copy>: 0 only when `<copy> --verify-guard <svc>` exits 0
+# for every service whose hook is in $RUNNER_LIB, and there is one. --check runs
+# from $OPT, beside its templates; the units run the COPY, which has none, and a
+# non-zero exit there keeps the runner down at its next start. --verify-guard only
+# reads. Its exits: 0 intact, 1 not intact, 2 usage or not root. A guard this host
+# really lacks is a FAIL row of --check, so after a --check that passed any other
+# exit is the copy's fault. Run with the units' PATH and LANG and nothing else.
+guards_pass() {
+  local h svc out rc names=()
+  for h in "$RUNNER_LIB"/job-started-*.sh; do
+    [ -e "$h" ] || continue
+    svc="${h##*/job-started-}"; svc="${svc%.sh}"; names+=("$svc")
+    out="$(cd / && timeout -k 10 "$RUNNER_GUARD_TIMEOUT" env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin LANG=C.UTF-8 "$1" --verify-guard "$svc" 2>&1)"; rc=$?
+    [ "$rc" = 0 ] || { echo "$1 --verify-guard $svc exits $rc: $(tail -n 1 <<<"$out")"; return 1; }
+  done
+  [ "${#names[@]}" -gt 0 ] || { echo "no job-started-<svc>.sh in $RUNNER_LIB, so no --verify-guard could be tried"; return 1; }
+  echo "--verify-guard passes for ${names[*]}"
 }
 put_installer() {   # put_installer <source> <target>: root 0755, by rename
   local t

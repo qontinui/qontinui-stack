@@ -34,6 +34,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
 PROD = REPO / "local" / "prod"
@@ -887,6 +888,7 @@ class StackLaneUnits(unittest.TestCase):
     OLD_CAL = "*-*-* 03:30:00 UTC"
     NEW_CAL = "*-*-* *:30:00 UTC"
     RUNNER_DIR = "local/prod/deploy-runner"
+    SERVICES = ("coord", "stack", "web")
 
     write = staticmethod(DeployBehaviour.write)
 
@@ -903,6 +905,8 @@ class StackLaneUnits(unittest.TestCase):
                          ("\nDEPLOY_LOCK=/run/qontinui-prod-deploy.lock\n", f"\nDEPLOY_LOCK={t}/deploy.lock\n"),
                          ("\nUNITDIR=/etc/systemd/system\n", f"\nUNITDIR={t}/units\n"),
                          ("\nRUNNER_LIB=/usr/local/lib/qontinui-prod-deploy\n", f"\nRUNNER_LIB={t}/lib\n"),
+                         ("\nRUNNER_CHECK_TIMEOUT=300\n", "\nRUNNER_CHECK_TIMEOUT=5\n"),
+                         ("\nRUNNER_GUARD_TIMEOUT=60\n", "\nRUNNER_GUARD_TIMEOUT=5\n"),
                          ("\nREMOTE=https://github.com/qontinui/qontinui-stack.git\n", f"\nREMOTE={t}/repo\n")):
             self.assertEqual(src.count(old), 1, old)
             src = src.replace(old, new)
@@ -922,6 +926,8 @@ class StackLaneUnits(unittest.TestCase):
         self.hook("old")
         self.old = self.commit()
         shutil.copy(t / "repo" / self.RUNNER_DIR / "install-deploy-runner.sh", self.runner_copy)
+        for svc in self.SERVICES:
+            (t / "lib" / f"job-started-{svc}.sh").touch()
         (t / "opt" / "INSTALLED_FROM").write_text(self.old + "\n")
         (t / "data" / "stack-applied").write_text(self.old + "\n")
         shutil.copytree(t / "repo/local/prod/systemd", t / "units", dirs_exist_ok=True)
@@ -940,12 +946,15 @@ class StackLaneUnits(unittest.TestCase):
     def unit(self, name: str, text: str) -> None:
         (self.t / "repo/local/prod/systemd" / name).write_text(text)
 
-    def installer(self, version: str) -> None:
+    def installer(self, version: str, *, guard: str = "exit 0", check: str = "") -> None:
         """A stub installer whose --check, like the real one, compares the runner
-        units' copy with itself; $T/ctl/check_rc makes another row fail."""
+        units' copy with itself; $T/ctl/check_rc makes another row fail. ``guard``
+        is what --verify-guard <svc> runs, ``check`` what --check runs first."""
         self.write(self.t / "repo" / self.RUNNER_DIR / "install-deploy-runner.sh", f"""#!/usr/bin/env bash
 # {version}
+if [ "$1" = --verify-guard ]; then echo "$0 $2" >> {self.t}/guards; {guard}; fi
 [ "$*" = --check ] || exit 99
+{check}
 echo "OK   some row"; echo "DRIFT a row that does not fail"
 cmp -s "$0" {self.t}/lib/install-deploy-runner.sh || {{ echo "FAIL the copy differs"; exit 1; }}
 if [ -e {self.t}/ctl/check_rc ]; then echo "FAIL another row"; exit "$(cat {self.t}/ctl/check_rc)"; fi
@@ -1092,7 +1101,38 @@ if [ -e {self.t}/ctl/check_rc ]; then echo "FAIL another row"; exit "$(cat {self
         self.assertIn("# new\n", self.runner_copy.read_text())
         self.assertEqual(self.runner_copy.stat().st_mode & 0o777, 0o755)
         self.assertEqual((self.t / "chowned").read_text(), "root:root\n")
-        self.assertEqual([p.name for p in (self.t / "lib").iterdir()], [self.runner_copy.name])
+        self.assert_nothing_left_beside_the_copy()
+        # The installed copy was asked, once per service this host has a hook for.
+        self.assertEqual((self.t / "guards").read_text(), "".join(f"{self.runner_copy} {s}\n" for s in self.SERVICES))
+
+    def assert_nothing_left_beside_the_copy(self) -> None:
+        self.assertEqual(sorted(p.name for p in (self.t / "lib").iterdir()),
+                         [self.runner_copy.name] + [f"job-started-{s}.sh" for s in self.SERVICES])
+
+    def assert_put_back(self, message: str) -> None:
+        out = self.assert_pending(self.commit(), "install-deploy-runner.sh", under=self.RUNNER_DIR)
+        self.assertIn(message, out)
+        self.assertIn("# old\n", self.runner_copy.read_text())
+        self.assertEqual(self.runner_copy.stat().st_mode & 0o777, 0o755)
+
+    def test_a_copy_whose_guard_fails_is_put_back(self) -> None:
+        # Each of these passes --check.
+        for name, guard, message in (
+            ("one service", '[ "$2" != web ] || { echo "not intact: x"; exit 1; }; exit 0',
+             "--verify-guard web exits 1: not intact: x\n"),
+            ("the mode is gone", "exit 2", "--verify-guard coord exits 2: "),
+            ("needs a file beside it", '[ -f "$(dirname "$0")/sudoers" ] || exit 3; exit 0', "--verify-guard coord exits 3: "),
+            ("needs the caller's environment", '[ -n "${SUDO_USER:-}" ] || exit 4; exit 0', "--verify-guard coord exits 4: "),
+        ):
+            with self.subTest(name), mock.patch.dict(os.environ, SUDO_USER="op"):
+                self.installer(f"new: {name}", guard=guard)
+                self.assert_put_back(message)
+
+    def test_without_a_hook_no_guard_can_be_tried(self) -> None:
+        for svc in self.SERVICES:
+            (self.t / "lib" / f"job-started-{svc}.sh").unlink()
+        self.installer("new")
+        self.assert_put_back("no --verify-guard could be tried\n")
 
     def test_an_installer_whose_check_fails_stays_pending_and_is_put_back(self) -> None:
         self.installer("new")
@@ -1113,7 +1153,7 @@ if [ -e {self.t}/ctl/check_rc ]; then echo "FAIL another row"; exit "$(cat {self
         out = self.assert_pending(self.commit(), "install-deploy-runner.sh", under=self.RUNNER_DIR)
         self.assertIn("could not be replaced\n", out)
         self.assertIn("# old\n", self.runner_copy.read_text())
-        self.assertEqual([p.name for p in (self.t / "lib").iterdir()], [self.runner_copy.name])
+        self.assert_nothing_left_beside_the_copy()
 
     def test_a_copy_that_cannot_be_put_back_is_said(self) -> None:
         self.installer("new")
@@ -1122,8 +1162,12 @@ if [ -e {self.t}/ctl/check_rc ]; then echo "FAIL another row"; exit "$(cat {self
         out = self.assert_pending(self.commit(), "install-deploy-runner.sh", under=self.RUNNER_DIR)
         self.assertIn("could NOT be put back", out)
 
-    def test_the_installers_check_is_bounded(self) -> None:
-        self.assertIn('out="$(timeout -k 10 300 "$src" --check 2>&1)"', APPLY.read_text(encoding="utf-8"))
+    def test_the_installers_check_and_guard_are_bounded(self) -> None:
+        # setUp shortens both limits to 5 s; assert_pending allows the whole run 60.
+        for kind in ("check", "guard"):
+            with self.subTest(kind):
+                self.installer(f"hangs in {kind}", **{kind: "sleep 120"})
+                self.assert_put_back({"check": "--check exits 124\n", "guard": "--verify-guard coord exits 124: "}[kind])
 
     def test_a_host_without_the_copy_is_not_given_one(self) -> None:
         self.runner_copy.unlink()
