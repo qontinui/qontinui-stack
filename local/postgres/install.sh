@@ -170,7 +170,7 @@ case "$PGB_ENABLED" in
     # own FAIL, and --uninstall must work whatever the config says.
     if [ "$MODE" = install ]; then
       mapfile -t BACKUP_TIMERS < <(backup_timers)
-      [ "${#BACKUP_TIMERS[@]}" -gt 0 ] || die "[pgbackrest] is enabled but no backup timer renders (see the configuration error above)"
+      [ "${#BACKUP_TIMERS[@]}" -gt 0 ] || die "[pgbackrest] is enabled but no backup timer renders (see any configuration error above; keys are lower-case, so write 'enabled')"
     else
       mapfile -t BACKUP_TIMERS < <(backup_timers 2>/dev/null || true)
     fi
