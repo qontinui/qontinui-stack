@@ -360,6 +360,19 @@ MUTATIONS = {
         "  for d in lib; do\n",
         ["test_installer.InstallerTest.test_01b_stale_installed_code_fails"],
     ),
+    # 2026-12-25: --check passes a host whose units cannot run the installed command.
+    "check-ignores-command-link": (
+        "install.sh",
+        'if [ "$(readlink "$ROOT/usr/local/bin/qontinui-pg")" = /opt/qontinui-pg/qontinui-pg ]; then',
+        "if true; then",
+        ["test_installer.InstallerTest.test_01c_unrunnable_installed_command_fails"],
+    ),
+    "check-ignores-command-mode": (
+        "install.sh",
+        'if [ "$(stat -c %a "$dest/qontinui-pg" 2>/dev/null)" != 755 ]; then',
+        "if false; then",
+        ["test_installer.InstallerTest.test_01c_unrunnable_installed_command_fails"],
+    ),
     # 2026-12-24: install.sh leaves an old pgBackRest in place.
     "install-keeps-old-pgbackrest": (
         "install.sh",

@@ -116,6 +116,24 @@ class InstallerTest(unittest.TestCase):
                 with open(path, "wb") as fh:
                     fh.write(was)
 
+    def test_01c_unrunnable_installed_command_fails(self):
+        script = os.path.join(self.root, "opt/qontinui-pg/qontinui-pg")
+        for mode in (0o644, 0o744):  # 0744: root may run it, postgres may not
+            with self.subTest(oct(mode)):
+                os.chmod(script, mode)
+                self.assert_check_fails("/opt/qontinui-pg/qontinui-pg is not mode 755")
+        os.chmod(script, 0o755)
+        link = os.path.join(self.root, "usr/local/bin/qontinui-pg")
+        needle = "/usr/local/bin/qontinui-pg is not a link"
+        os.remove(link)
+        self.assert_check_fails(needle)
+        # A copy left where the link belongs keeps running after an upgrade.
+        shutil.copy(script, link)
+        self.assert_check_fails(needle)
+        os.remove(link)
+        os.symlink("/opt/elsewhere/qontinui-pg", link)
+        self.assert_check_fails(needle)
+
     def test_02_non_tls_for_another_role_fails(self):
         self.edit(self.hba, lambda t: t.replace(
             "# Every other client", "host all all 100.64.0.0/10 scram-sha-256\n# Every other client"))

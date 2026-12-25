@@ -188,7 +188,7 @@ tree_sha() {
   python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); from qpg.hostcfg import sha256_tree; print(sha256_tree(sys.argv[2]))' "$HERE/lib" "$1"
 }
 
-# Everything install_code copies.
+# Everything install_code puts in place.
 check_code() {
   local rc=0 d want have dest="$ROOT/opt/qontinui-pg"
   for d in lib templates; do
@@ -199,6 +199,13 @@ check_code() {
   done
   if cmp -s "$HERE/qontinui-pg" "$dest/qontinui-pg"; then echo "OK   /opt/qontinui-pg/qontinui-pg matches this checkout"
   else echo "FAIL /opt/qontinui-pg/qontinui-pg differs from this checkout (re-run install.sh)"; rc=1; fi
+  # The exact mode: the units run it as postgres, and `test -x` under root is
+  # true with any one execute bit.
+  if [ "$(stat -c %a "$dest/qontinui-pg" 2>/dev/null)" != 755 ]; then echo "FAIL /opt/qontinui-pg/qontinui-pg is not mode 755 (re-run install.sh)"; rc=1; fi
+  # The systemd units run this path, not the one under /opt. The link's target
+  # is absolute, so it is read, not followed: under --root it leaves the tree.
+  if [ "$(readlink "$ROOT/usr/local/bin/qontinui-pg")" = /opt/qontinui-pg/qontinui-pg ]; then echo "OK   /usr/local/bin/qontinui-pg links to the installed script"
+  else echo "FAIL /usr/local/bin/qontinui-pg is not a link to /opt/qontinui-pg/qontinui-pg (re-run install.sh)"; rc=1; fi
   return $rc
 }
 
