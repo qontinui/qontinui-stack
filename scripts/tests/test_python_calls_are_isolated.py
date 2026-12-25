@@ -6,6 +6,10 @@ library for a script-path call too. A `json.py` lying in the caller's directory
 is then imported in place of the standard library's, in scripts that run as
 root. `-I` closes both. It must be the first argument: `python3 -I -c ...`.
 
+`qontinui-pg` is not a shell script: it is installed on PATH and started by its
+shebang, so its shebang carries the flag and is tested on its own. `-B` is there
+because `-I` ignores the PYTHONDONTWRITEBYTECODE its systemd units set.
+
 This is a line pattern, not a parser. Not seen, among others: a bare `python3` with no
 argument that reads its program from a pipe, a script named without a slash or
 `.py` (`python3 tool`), and an interpreter held in a variable other than `$PY`.
@@ -35,6 +39,7 @@ EXCLUDED = {
     # A script-path call inside a container image.
     "sccache/entrypoint.sh",
 }
+COMMAND = REPO / "local/postgres/qontinui-pg"
 MUST_HAVE_CALLS = (
     "local/postgres/install.sh",
     "local/postgres/tests/run.sh",
@@ -135,6 +140,19 @@ class PythonCallsAreIsolated(unittest.TestCase):
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertIn("HEALTHY", r.stdout)
                 self.assertNotIn("UNHEALTHY", r.stdout)
+
+    def test_the_installed_command_is_isolated(self) -> None:
+        self.assertEqual(COMMAND.read_text(encoding="utf-8").splitlines()[0], "#!/usr/bin/env -S python3 -I -B")
+
+    @unittest.skipIf(os.name == "nt", "runs a file by its shebang")
+    def test_the_installed_command_imports_nothing_from_the_current_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            marker = Path(d, "imported")
+            Path(d, "argparse.py").write_text(f"open({str(marker)!r}, 'w').close()\n", encoding="utf-8")
+            env = dict(os.environ, PYTHONPATH="/nonexistent:")
+            r = subprocess.run([str(COMMAND), "--help"], cwd=d, env=env, capture_output=True, text=True, timeout=60)
+            self.assertFalse(marker.exists(), "the planted argparse.py was imported")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 
 if __name__ == "__main__":

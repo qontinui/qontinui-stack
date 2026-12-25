@@ -26,8 +26,8 @@ What each test pins:
   inputs cross the 64 KiB superblock boundary, the one boundary the legacy
   comparison cannot reach cheaply.
 * `test_segmenting_is_linear`: a 200 KB command segments inside a generous
-  budget, and 400 KB costs less than 3x 200 KB, taking the second-fastest of
-  5 interleaved runs. A quadratic walk gives about 4x. The function's output on
+  budget, and 400 KB costs less than 3x 200 KB of CPU time, taking the
+  second-fastest of 5 interleaved runs. A quadratic walk gives about 4x. The function's output on
   the same fixtures is checked against the model too, so a fast wrong answer
   cannot pass.
 * `test_callers_locale_is_restored`: the rewrite runs under `local LC_ALL=C`,
@@ -123,22 +123,29 @@ done
 
 # One untimed run per fixture keeps its output for the correctness check. Then
 # `rounds` interleaved timed runs, so load that drifts during the test lands on
-# every size rather than on one. `EPOCHREALTIME` is `sec.usec`; dropping the
-# radix gives microseconds (a `,` radix is stripped too, whatever the locale).
+# every size rather than on one. A sample is the CPU time of `reps` calls, from
+# the `times` builtin: the shell's user and system time, then its children's.
+# Wall time also counts the waits for a CPU on a loaded box. `times` and `read`
+# are redirected, never captured with `$(...)`, which would ask a subshell.
 PERF_DRIVER = r"""
 set -euo pipefail
 mapfile -d '' -t fixtures < "$1"
 outdir=$2
 rounds=$3
+reps=$4
 for i in "${!fixtures[@]}"; do
   split_command_segments "${fixtures[$i]}" > "$outdir/out.$i"
 done
 for (( r = 0; r < rounds; r++ )); do
   for i in "${!fixtures[@]}"; do
-    t0=$EPOCHREALTIME
-    split_command_segments "${fixtures[$i]}" > /dev/null
-    t1=$EPOCHREALTIME
-    printf '%s %s\n' "$i" "$(( ${t1//[.,]/} - ${t0//[.,]/} ))"
+    times > "$outdir/t0"
+    for (( n = 0; n < reps; n++ )); do
+      split_command_segments "${fixtures[$i]}" > /dev/null
+    done
+    times > "$outdir/t1"
+    { read -r a; read -r b; } < "$outdir/t0"
+    { read -r c; read -r d; } < "$outdir/t1"
+    printf '%s|%s %s|%s %s\n' "$i" "$a" "$b" "$c" "$d"
   done
 done
 """
@@ -400,6 +407,13 @@ def test_large_inputs_match_the_python_model(tmp_path, locale):
         assert outputs[i] == _model(data), f"input #{i} ({len(data)} bytes)"
 
 
+def _cpu_seconds(times_output: str) -> float:
+    """Sum of `times` fields such as `0m1.234s`."""
+    fields = re.findall(r"(\d+)m(\d+(?:[.,]\d+)?)s", times_output)
+    assert len(fields) == 4, times_output
+    return sum(int(m) * 60 + float(s.replace(",", ".")) for m, s in fields)
+
+
 # (fixture name, the two sizes, the budget for the smaller size in seconds).
 # The quote-dense fixture is the worst case: the cost is a constant per quote
 # character, so it uses smaller sizes to keep the suite quick. A quadratic
@@ -415,32 +429,33 @@ PERF_CASES = [
     "name,make,size,budget", PERF_CASES, ids=[c[0] for c in PERF_CASES]
 )
 def test_segmenting_is_linear(tmp_path, name, make, size, budget):
-    # The SECOND-fastest of 5 interleaved rounds. `EPOCHREALTIME` is wall time.
-    # Runner load only makes a sample slower, which a minimum ignores. A clock
-    # step can make one sample too fast (on WSL one came out at -0.81 s), and a
-    # minimum would trust it. The second-fastest absorbs one step and up to
-    # three slow samples.
+    # The SECOND-fastest of 5 interleaved rounds of CPU time. Load still slows a
+    # sample somewhat (shared caches and cores), which a minimum ignores; the
+    # second-fastest also absorbs one sample that came out too fast. `reps`
+    # keeps a sample well above the clock's tick, 16 ms on Windows.
     rounds = 5
+    # The sparse walk is the cheapest (13 ms of CPU for 200 KB on Linux).
+    reps = 12 if name == "sparse" else 3
     fixtures = [make(size).encode(), make(2 * size).encode()]
     outdir = tmp_path / "out"
     outdir.mkdir()
-    raw = _run(tmp_path, PERF_DRIVER, fixtures, "C.UTF-8", str(outdir), str(rounds))
+    raw = _run(tmp_path, PERF_DRIVER, fixtures, "C.UTF-8", str(outdir), str(rounds), str(reps))
 
     for i, data in enumerate(fixtures):
         got = (outdir / f"out.{i}").read_bytes()
         assert got == _model(data), f"{name}: wrong output at {len(data)} bytes"
 
-    timings: dict[int, list[int]] = {0: [], 1: []}
+    timings: dict[int, list[float]] = {0: [], 1: []}
     for line in raw.decode().splitlines():
-        idx, usec = line.split()
-        timings[int(idx)].append(int(usec))
+        idx, before, after = line.split("|")
+        timings[int(idx)].append((_cpu_seconds(after) - _cpu_seconds(before)) / reps)
     assert all(len(v) == rounds for v in timings.values()), timings
 
-    small = sorted(timings[0])[1] / 1e6
-    large = sorted(timings[1])[1] / 1e6
+    small = sorted(timings[0])[1]
+    large = sorted(timings[1])[1]
     summary = (
         f"{name}: {size} B in {small:.3f}s, {2 * size} B in {large:.3f}s "
-        f"(2nd-fastest of {rounds}; all runs usec {timings})"
+        f"of CPU (2nd-fastest of {rounds}; all runs, seconds per call {timings})"
     )
     assert small < budget, f"over the {budget}s budget. {summary}"
     # max() keeps a sub-millisecond small run from inflating the ratio.
