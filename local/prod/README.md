@@ -396,6 +396,7 @@ afterwards:
 
 ```bash
 systemctl enable --now qontinui-prod-late-unlock.service
+systemctl is-active postgresql@16-qontinui.service qontinui-prod.service   # both active before the next line
 systemctl start qontinui-prod-deploy-runner@{coord,web,stack}.service
 ```
 
