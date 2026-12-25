@@ -60,11 +60,13 @@
 	@web host api.qontinui.io web.staging.qontinui.io
 	handle @web {
 		# web takes the RIGHTMOST X-Forwarded-For entry as the caller (the rate
-		# limit keys on it). Caddy would append its own peer, the cloudflared
-		# container, so every caller shared one bucket. Send the one address
-		# client_ip_headers above resolved instead.
+		# limit keys address-keyed callers on it). Caddy would append its own
+		# peer, the cloudflared container, so they all shared one bucket. Swap
+		# that last entry for the address client_ip_headers above resolved.
+		# The entries before it stay: web logs the leftmost, which is the
+		# visitor when the frontend host proxies a request.
 		reverse_proxy web:8000 {
-			header_up X-Forwarded-For {client_ip}
+			header_up X-Forwarded-For "[^, ]+$" "{client_ip}"
 		}
 	}
 

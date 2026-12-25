@@ -144,8 +144,9 @@ services:
     image: qontinui-prod-web:${WEB_TAG:?}
     container_name: qontinui-prod-web
     env_file: [/data/prod/secrets/web.env]
-    # Three values the ECS task definition set that the move to Nilan lost, set
-    # here so they are pinned in git (environment: overrides env_file:).
+    # Three values the retired Terraform task definition declared that web.env
+    # does not carry, set here so they are pinned in git (environment:
+    # overrides env_file:).
     environment:
       # The one tenant that owns this AWS account's bill (personal-jspinak's,
       # policy aws-account-is-per-tenant): the only tenant web's Cost Explorer
