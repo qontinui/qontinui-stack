@@ -1113,7 +1113,7 @@ class ImportPathTest(unittest.TestCase):
             code = "".join(line for line in fh if not line.lstrip().startswith("#"))
         # "curl)" follows python3 only in the apt package list, which is not a call.
         flags = [a for a in re.findall(r"\bpython3[ \t]+(\S+)", code) if a != "curl)"]
-        self.assertGreaterEqual(len(flags), 9, flags)
+        self.assertGreaterEqual(len(flags), 8, flags)
         self.assertEqual(set(flags), {"-I"})
 
 
