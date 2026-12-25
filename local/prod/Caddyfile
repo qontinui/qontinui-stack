@@ -63,8 +63,10 @@
 		# limit keys address-keyed callers on it). Caddy would append its own
 		# peer, the cloudflared container, so they all shared one bucket. Swap
 		# that last entry for the address client_ip_headers above resolved.
-		# The entries before it stay: web logs the leftmost, which is the
-		# visitor when the frontend host proxies a request.
+		# The entries before it stay, for what web logs: it reads the leftmost,
+		# which the caller can choose, so never key a decision on it. A request
+		# the frontend host proxies arrives from that host's address, and that
+		# is what web keys it on.
 		reverse_proxy web:8000 {
 			header_up X-Forwarded-For "[^, ]+$" "{client_ip}"
 		}

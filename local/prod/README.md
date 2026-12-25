@@ -40,6 +40,9 @@ vault (Secrets Manager) and Cost Explorer. coord and web reach AWS with the
 access keys of two IAM users, `qontinui-prod-coord` and `qontinui-prod-web`
 (`aws/modules/nilan-service-users`). Cost Explorer is served only to the tenant
 `docker-compose.yml` names in `SPEND_AWS_TASK_ROLE_TENANT_ID`.
+The edge hands web one client address for its rate limiter. A request the
+frontend host proxies carries that host's address, so anonymous visitors it
+proxies still share a limit per address.
 coord's IAM key is also the root key of the local object store, so coord uses
 one credential chain for both.
 
