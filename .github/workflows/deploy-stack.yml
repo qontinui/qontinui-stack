@@ -29,13 +29,21 @@ name: deploy stack
 #            completed, qontinui CI     the fallback, for a land with no
 #                                       candidate run. Waits up to 40 min; the
 #                                       other two wait at most 10.
-#          Before any CI wait each looks at the earlier runs of this workflow
-#          on the sha: one that is applying or has applied ends it green, one
-#          whose apply failed ends it red (a second automatic try would restart
-#          production on a config that just failed). workflow_dispatch is the
-#          deliberate retry and skips that look; re-running an old gate run is not
-#          (it does not see newer runs). Plan
-#          2026-12-25-a-green-merge-candidate-run-verifies-a-landed-stack-sha.
+#          Each looks at the applies of every other run of this workflow on the
+#          sha, before any CI wait and again right before it says deploy: one
+#          that is applying or has applied ends it green, one whose apply failed
+#          ends it red (a second automatic try would restart production on a
+#          config that just failed). A gate that times out before its second look
+#          applies nothing and does not report such a failure. An apply it ended
+#          green for can still refuse or be cancelled in the queue; that run is
+#          then the record, and a dispatch applies the commit. An apply of another
+#          run that is listed after the second look, runs first and fails does not
+#          stop this one.
+#          workflow_dispatch is the deliberate retry and skips both looks.
+#          Re-running an old gate run is not: it sees the applies of newer runs,
+#          but not its own earlier attempt. Plans
+#          2026-12-25-a-green-merge-candidate-run-verifies-a-landed-stack-sha and
+#          2026-12-25-a-waiting-deploy-stack-gate-misses-a-newer-failed-apply-and-names-the-wrong-run.
 #   apply  (Nilan's production-deploy runner for this repo) --
 #          `sudo -n local/prod/scripts/apply.sh <sha>`, the installed root-owned
 #          copy: a fresh clone, install.sh, every changed coord / web / edge
@@ -190,9 +198,10 @@ jobs:
           }
 
           # Sets FULL ("<run id> on <branch>", or empty) and NOTFULL (why none), from
-          # RUNS. Status 1: a run could qualify but its job list is not complete yet.
+          # RUNS. Status 1: a run could qualify but its job list is not complete yet;
+          # NOTFULL then names every such run, and only those.
           full_run() {
-            local id path event status concl branch repo sha rest unread=0
+            local id path event status concl branch repo sha rest unread=""
             FULL=""
             case "$NAMES" in '!'*) NOTFULL="$CI at the sha: ${NAMES#!}"; return 0 ;; esac
             NOTFULL="no completed, successful push run of $CI on it"
@@ -202,36 +211,50 @@ jobs:
               [ "$status" = completed ] && [ "$concl" = success ] || continue
               # A finished run whose job list still shows one running is read again.
               { read_jobs "$id" && printf '%s\n' "$ROWS" | awk -F'\t' '$2 != "completed" {bad = 1} END {exit bad}'; } \
-                || { unread=1; NOTFULL="run $id: job list incomplete"; continue; }
+                || { unread="$unread${unread:+, }$id"; continue; }
               if printf '%s\n' "$ROWS" | awk -F'\t' '$3 != "success" {bad = 1} END {exit bad}' \
                 && [ "$(printf '%s\n' "$ROWS" | cut -f1 | LC_ALL=C sort)" = "$(printf '%s\n' "$NAMES" | LC_ALL=C sort)" ]; then
                 FULL="$id on $branch"; return 0
               fi
               NOTFULL="run $id on $branch did not run every declared job to success"
             done <<< "$RUNS"
-            return "$unread"
+            [ -n "$unread" ] || return 0
+            NOTFULL="job list incomplete: run $unread"
+            return 1
           }
 
-          # What the earlier runs of this workflow on the sha mean for this one.
+          # What the other runs of this workflow on the sha mean for this one.
           # Sets E to go | defer | poll | bad, and EWHY. An apply under way wins,
-          # then the newest apply that ran, then a gate still deciding. An apply
-          # that refused before changing anything (exit 2) is no apply.
+          # then the newest apply (highest run id) if it succeeded, then a run still
+          # deciding, then a job list not complete yet, then the newest apply if it
+          # failed. An apply that refused before changing anything (exit 2) is no
+          # apply.
+          # Applies are judged whatever the run id. A decision is waited for only
+          # from a lower id, or from a run whose gate has finished and so waits for
+          # nobody: two gates never wait on each other's decision. A job list that is
+          # not complete is read again whatever the id; that waits on GitHub.
           # A run is listed under main's tip when it was DELIVERED, so a gate listed
           # here may be judging an older commit and apply nothing: one that has not
-          # finished, queued ones included, is waited for and never trusted to apply.
-          earlier() {
-            local id status rows apply job msgs codes flight="" open="" last="" lastid=""
+          # finished, queued ones included, is never trusted to apply. With a lower
+          # id it is waited for, with a higher id it is passed over.
+          others() {
+            local id status rows apply job msgs codes flight="" open="" short="" last="" lastid=""
             E=go; EWHY=""
             read_all "actions/workflows/deploy-stack.yml/runs?head_sha=$SHA&per_page=100" .workflow_runs '.id, .status' \
-              || { E=poll; EWHY="the earlier deploy-stack runs are not fully listed"; return 0; }
-            rows="$(printf '%s\n' "$ROWS" | awk -F'\t' -v me="$GITHUB_RUN_ID" 'NF && $1 + 0 < me + 0' | sort -rn)"
+              || { E=poll; EWHY="the deploy-stack runs on it are not fully listed"; return 0; }
+            rows="$(printf '%s\n' "$ROWS" | awk -F'\t' -v me="$GITHUB_RUN_ID" 'NF && $1 != me' | sort -rn)"
             while IFS=$'\t' read -r id status; do
               [ -n "$id" ] || continue
-              read_jobs "$id" || { open="${open:-$id}"; continue; }
+              read_jobs "$id" || { short="$short${short:+, }$id"; continue; }
               apply="$(printf '%s\n' "$ROWS" | awk -F'\t' '$1 == "deploy-stack apply" {print $2 "/" $3 "/" $5}')"
               job="$(printf '%s\n' "$ROWS" | awk -F'\t' '$1 == "deploy-stack apply" {print $4}')"
               case "$apply" in
-                '') [ "$status" = completed ] || open="${open:-$id}" ;;
+                '')
+                  [ "$status" != completed ] || continue
+                  if [ "$id" -lt "$GITHUB_RUN_ID" ] \
+                    || printf '%s\n' "$ROWS" | awk -F'\t' '$1 == "deploy-stack gate" && $2 == "completed" {ok = 1} END {exit !ok}'; then
+                    open="${open:-$id}"
+                  fi ;;
                 completed/skipped/*|completed/cancelled/0) ;;
                 completed/success/*) [ -n "$last" ] || { last=ok; lastid="$id"; } ;;
                 completed/failure/*)
@@ -246,18 +269,22 @@ jobs:
             if [ -n "$flight" ]; then E=defer; EWHY="run $flight is applying it"
             elif [ "$last" = ok ]; then E=defer; EWHY="run $lastid applied it"
             elif [ -n "$open" ]; then E=poll; EWHY="run $open is still deciding"
+            elif [ -n "$short" ]; then E=poll; EWHY="job list incomplete: deploy-stack run $short"
             elif [ "$last" = bad ]; then
               E=bad; EWHY="the apply of run $lastid on $SHA failed; it is not tried again automatically. Read that run, then dispatch this workflow"
             fi
           }
 
-          if [ "$GITHUB_EVENT_NAME" = workflow_run ]; then
+          # Returns when no other run's apply stands in the way; ends the gate otherwise.
+          look() {
+            [ "$GITHUB_EVENT_NAME" = workflow_run ] || return 0
             while :; do
-              earlier
-              case "$E" in go) break ;; defer) defer "$EWHY" ;; bad) die "$EWHY" ;; esac
+              others
+              case "$E" in go) return 0 ;; defer) defer "$EWHY" ;; bad) die "$EWHY" ;; esac
               tick || out_of_time "$EWHY"
             done
-          fi
+          }
+          look
 
           read_runs() {
             read_all "actions/runs?head_sha=$SHA&event=push&per_page=100" .workflow_runs \
@@ -321,6 +348,8 @@ jobs:
           [ -z "$other" ] || die "non-Actions check runs on $SHA not passing: $other"
           case "$status" in success|none) ;; *) die "combined commit status on $SHA is $status: not verified" ;; esac
           [ -n "$FULL" ] || die "no FULL qontinui CI run on $SHA ($NOTFULL): not verified"
+          # Again, after the refusals: a newer run may have applied it during the wait.
+          look
           echo "verified $SHA: full CI run $FULL, commit status $status; main runs not waited for:${excused% }"
           { echo "deploy=true"; echo "sha=$SHA"; } >> "$GITHUB_OUTPUT"
 

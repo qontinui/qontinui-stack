@@ -253,10 +253,12 @@ every job and passed (the merge candidate's run counts, so main's repeat of it
 is not waited for), and that no push workflow run, non-Actions check run or
 commit status on it failed. With no such run yet, the gate ends green and the
 one that starts when `qontinui CI` completes on `main` applies the commit. A
-commit gets one automatic apply: after a failed one the later gates end red,
-and the retry is a dispatch of the workflow. Then the stack runner (`qontinui-deploy-stack`,
-no docker group) runs `sudo -n /opt/qontinui-prod/local/prod/scripts/apply.sh
-<40-hex sha>`, its one sudo rule. `apply.sh`'s header lists its exits; a commit
+commit gets one automatic apply: after a failed one no later or still waiting
+gate applies it again (one that would otherwise deploy ends red), and the retry
+is a dispatch of the workflow.
+Then the stack runner (`qontinui-deploy-stack`, no docker group) runs
+`sudo -n /opt/qontinui-prod/local/prod/scripts/apply.sh <40-hex sha>`, its one
+sudo rule. `apply.sh`'s header lists its exits; a commit
 main has moved past is a green no-op (exit 9), and one that changes a service
 it cannot restart is installed and named (exit 8, a red run, repeated by every
 later run until a root run with `APPLY_ACK_PENDING=1` records it once those are
