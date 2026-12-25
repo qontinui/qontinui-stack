@@ -232,6 +232,8 @@ do_check() {
   have="$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); from qpg.hostcfg import sha256_tree; print(sha256_tree(sys.argv[2]))' "$HERE/lib" /opt/qontinui-pg/lib 2>/dev/null || echo none)"
   if [ "$want" = "$have" ]; then echo "OK   /opt/qontinui-pg/lib matches this checkout"
   else echo "FAIL /opt/qontinui-pg/lib differs from this checkout (re-run install.sh)"; rc=1; fi
+  if cmp -s "$HERE/qontinui-pg" /opt/qontinui-pg/qontinui-pg; then echo "OK   /opt/qontinui-pg/qontinui-pg matches this checkout"
+  else echo "FAIL /opt/qontinui-pg/qontinui-pg differs from this checkout (re-run install.sh)"; rc=1; fi
   for u in "${UNIT_NAMES[@]}"; do
     echo "INFO qontinui-pg-$u: $(systemctl is-enabled "qontinui-pg-$u" 2>/dev/null || echo not-enabled)"
   done
