@@ -387,16 +387,27 @@ The unlock fails at once instead of waiting for a passphrase. As root:
 before the volume opens:
 
 ```bash
+systemctl stop qontinui-prod-deploy-runner@{coord,web,stack}.service
 systemctl disable qontinui-prod-late-unlock.service
 systemctl list-jobs    # wait until postgresql@16-qontinui and qontinui-prod are not in it
 ```
 
-For about 90 s after a boot those two still wait for the volume, and would start
-with it. Then unlock as in step 2. That mounts nothing; `systemctl start
-data-prod.mount` does, and starts nothing else. Disabling Postgres instead does
-not work: systemd still reads it as enabled while its `start.conf` says `auto`.
-Every `install.sh` run enables the unit again, so every deploy does too. To start
-production afterwards: `systemctl enable --now qontinui-prod-late-unlock.service`.
+The first line holds back deploys: once `/data/prod` is mounted, one would start
+the service it rolls, and a stack deploy or a hand `install.sh` enables the
+late-unlock unit again. Do not reboot either: a boot that can unlock the volume
+starts production. When the unlock unit is missing, Postgres and the stack wait
+about 90 s after a boot for the volume, and would start with it; the last line
+shows them.
+
+Then unlock as in step 2. That mounts nothing; `systemctl start data-prod.mount`
+does, and starts nothing else. Disabling Postgres instead does not work: systemd
+still reads it as enabled while its `start.conf` says `auto`. To start production
+afterwards:
+
+```bash
+systemctl enable --now qontinui-prod-late-unlock.service
+systemctl start qontinui-prod-deploy-runner@{coord,web,stack}.service
+```
 
 ## Things that look wrong but are deliberate
 

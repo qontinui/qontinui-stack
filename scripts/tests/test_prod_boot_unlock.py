@@ -218,11 +218,12 @@ class BootUnlock(unittest.TestCase):
         self.assertIn(f"write to {self.t}/crypttab: {self.new}", r.stdout)
 
     # ---- --prepare-volume's mount, on a volume that is already set up --------
-    def prepare(self, mount: str = "") -> subprocess.CompletedProcess:
+    def prepare(self, mount: str = "", mounted: bool = False) -> subprocess.CompletedProcess:
         self.generator()
         (self.t / "mapper").mkdir()
         (self.t / "mapper/qontinui-prod").touch()
-        self.ctl("unmounted", "")
+        if not mounted:
+            self.ctl("unmounted", "")
         self.ctl("mount", mount)
         return self.run_it("--prepare-volume")
 
@@ -235,6 +236,11 @@ class BootUnlock(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("volume ready at", r.stdout)
         self.assertEqual(self.started(), ["start data-prod.mount"])
+
+    def test_prepare_volume_starts_nothing_when_it_is_mounted(self) -> None:
+        r = self.prepare(mounted=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse((self.t / "ctl/started").exists())
 
     def test_prepare_volume_accepts_a_mount_somebody_else_made(self) -> None:
         r = self.prepare("by_hand")
