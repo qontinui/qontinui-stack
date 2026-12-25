@@ -184,10 +184,29 @@ need_root() {
 }
 
 # --------------------------------------------------------------------- check
+tree_sha() {
+  python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); from qpg.hostcfg import sha256_tree; print(sha256_tree(sys.argv[2]))' "$HERE/lib" "$1"
+}
+
+# Everything install_code copies.
+check_code() {
+  local rc=0 d want have dest="$ROOT/opt/qontinui-pg"
+  for d in lib templates; do
+    want="$(tree_sha "$HERE/$d")"
+    have="$(tree_sha "$dest/$d" 2>/dev/null || echo none)"
+    if [ "$want" = "$have" ]; then echo "OK   /opt/qontinui-pg/$d matches this checkout"
+    else echo "FAIL /opt/qontinui-pg/$d differs from this checkout (re-run install.sh)"; rc=1; fi
+  done
+  if cmp -s "$HERE/qontinui-pg" "$dest/qontinui-pg"; then echo "OK   /opt/qontinui-pg/qontinui-pg matches this checkout"
+  else echo "FAIL /opt/qontinui-pg/qontinui-pg differs from this checkout (re-run install.sh)"; rc=1; fi
+  return $rc
+}
+
 do_check() {
   local rc=0
   say "managed files and the D4 rule ($([ -n "$ROOT" ] && echo "staging tree $ROOT" || echo "this host"))"
   qpg host check --root "$ROOT" "${PH[@]}" || rc=1
+  check_code || rc=1
   if [ -n "$ROOT" ]; then
     echo "SKIP live checks (cluster, systemd, pg_hba_file_rules, follower): --root staging tree"
     return $rc
@@ -227,13 +246,6 @@ do_check() {
   else
     echo "INFO follower schema not installed yet (Phase 3: qontinui-pg follower install)"
   fi
-  local want have
-  want="$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); from qpg.hostcfg import sha256_tree; print(sha256_tree(sys.argv[2]))' "$HERE/lib" "$HERE/lib")"
-  have="$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); from qpg.hostcfg import sha256_tree; print(sha256_tree(sys.argv[2]))' "$HERE/lib" /opt/qontinui-pg/lib 2>/dev/null || echo none)"
-  if [ "$want" = "$have" ]; then echo "OK   /opt/qontinui-pg/lib matches this checkout"
-  else echo "FAIL /opt/qontinui-pg/lib differs from this checkout (re-run install.sh)"; rc=1; fi
-  if cmp -s "$HERE/qontinui-pg" /opt/qontinui-pg/qontinui-pg; then echo "OK   /opt/qontinui-pg/qontinui-pg matches this checkout"
-  else echo "FAIL /opt/qontinui-pg/qontinui-pg differs from this checkout (re-run install.sh)"; rc=1; fi
   for u in "${UNIT_NAMES[@]}"; do
     echo "INFO qontinui-pg-$u: $(systemctl is-enabled "qontinui-pg-$u" 2>/dev/null || echo not-enabled)"
   done

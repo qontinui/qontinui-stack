@@ -337,6 +337,13 @@ MUTATIONS = {
         "        pass\n",
         ["test_installer.PgBackRestVersionTest"],
     ),
+    # 2026-12-25: --check passes a host whose installed templates are stale.
+    "check-ignores-installed-templates": (
+        "install.sh",
+        "  for d in lib templates; do\n",
+        "  for d in lib; do\n",
+        ["test_installer.InstallerTest.test_01b_stale_installed_code_fails"],
+    ),
     # 2026-12-24: install.sh leaves an old pgBackRest in place.
     "install-keeps-old-pgbackrest": (
         "install.sh",
