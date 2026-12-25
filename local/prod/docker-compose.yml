@@ -144,6 +144,19 @@ services:
     image: qontinui-prod-web:${WEB_TAG:?}
     container_name: qontinui-prod-web
     env_file: [/data/prod/secrets/web.env]
+    # Three values the ECS task definition set that the move to Nilan lost, set
+    # here so they are pinned in git (environment: overrides env_file:).
+    environment:
+      # The one tenant that owns this AWS account's bill (personal-jspinak's,
+      # policy aws-account-is-per-tenant): the only tenant web's Cost Explorer
+      # arm serves (aws/modules/nilan-service-users). A tenant id, not a
+      # credential. Unset disables the arm. Another account: change it.
+      SPEND_AWS_TASK_ROLE_TENANT_ID: c231d9da-0ca8-4fe4-bd81-0e3d6c20339a
+      # The proxies whose X-Forwarded-For web believes: the qontinui-prod
+      # network (install.sh SUBNET), where the edge is. uvicorn reads the first
+      # (request.client), the rate limiter the second.
+      FORWARDED_ALLOW_IPS: 172.30.0.0/24
+      RATE_LIMIT_TRUSTED_PROXY_CIDRS: 172.30.0.0/24
     # web's REDIS_URL is this compose's redis (db 1) since 2026-12-17, not
     # Upstash: start it only once Redis answers.
     depends_on:

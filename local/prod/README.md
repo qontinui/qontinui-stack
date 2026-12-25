@@ -35,9 +35,11 @@ Every container and the Postgres unit run under `prod.slice` (CPU and IO weight
 protected from reclaim).
 
 Cognito, SES, the operator pager (SNS), Route 53 for `staging.qontinui.io`
-mail records, and the budget alerts stay in AWS. They cost almost nothing, and
-coord and web reach them with the access keys of two IAM users,
-`qontinui-prod-coord` and `qontinui-prod-web` (`aws/modules/nilan-service-users`).
+mail records, and the budget alerts stay in AWS, as do web's spend credential
+vault (Secrets Manager) and Cost Explorer. coord and web reach AWS with the
+access keys of two IAM users, `qontinui-prod-coord` and `qontinui-prod-web`
+(`aws/modules/nilan-service-users`). Cost Explorer is served only to the tenant
+`docker-compose.yml` names in `SPEND_AWS_TASK_ROLE_TENANT_ID`.
 coord's IAM key is also the root key of the local object store, so coord uses
 one credential chain for both.
 

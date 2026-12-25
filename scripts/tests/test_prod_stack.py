@@ -277,6 +277,18 @@ class Compose(unittest.TestCase):
         finally:
             shutil.rmtree(d, ignore_errors=True)
 
+    def test_web_trusts_the_stack_network_as_its_proxy(self) -> None:
+        subnet = re.search(r"(?m)^SUBNET=(\S+)$", (PROD / "install.sh").read_text(encoding="utf-8"))
+        self.assertIsNotNone(subnet)
+        for name in ("FORWARDED_ALLOW_IPS", "RATE_LIMIT_TRUSTED_PROXY_CIDRS"):
+            m = re.search(rf"(?m)^      {name}: (\S+)$", SERVICES["web"])
+            self.assertIsNotNone(m, f"{name} is not set for web")
+            self.assertEqual(m.group(1), subnet.group(1), name)
+
+    def test_web_names_the_cost_explorer_tenant(self) -> None:
+        # Unset silently disables the arm the ce:GetCostAndUsage grant is for.
+        self.assertRegex(SERVICES["web"], r"(?m)^      SPEND_AWS_TASK_ROLE_TENANT_ID: [0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
+
     def test_the_network_is_the_external_one_postgres_listens_on(self) -> None:
         self.assertRegex(COMPOSE, r"qontinui-prod:\s*\n\s+external: true")
 
@@ -296,6 +308,11 @@ class Caddy(unittest.TestCase):
         self.assertRegex(CADDY, r"@web host[^\n]*api\.qontinui\.io")
         self.assertIn("web:8000", CADDY)
         self.assertIn("coord:9870", CADDY)
+
+    def test_web_gets_one_forwarded_address(self) -> None:
+        # Appending instead would leave cloudflared's address rightmost, which
+        # web reads as the caller.
+        self.assertRegex(CADDY, r"reverse_proxy web:8000 \{\s*header_up X-Forwarded-For \{client_ip\}\s*\}")
 
     def _logged_uri(self, uri: str) -> str:
         """What the edge's log filter leaves of ``uri``, by the Caddyfile's own patterns."""
