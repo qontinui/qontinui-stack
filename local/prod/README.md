@@ -28,7 +28,7 @@ history. This file covers what each remaining piece is and how to run it.
 unlocked at boot by a root-only keyfile through `/etc/crypttab`. That needs the
 package `systemd-cryptsetup`, which `install.sh` installs: on Debian 13
 `cryptsetup` alone leaves the file unread. `install.sh --check` asks systemd
-whether the unlock unit is loaded. Nothing starts unless the volume is mounted
+whether the unlock unit is loaded. Nothing starts unless the volume is unlocked
 (what to do when it is not: "If the volume did not unlock at boot", below).
 Every container and the Postgres unit run under `prod.slice` (CPU and IO weight
 1000 against the default 100 of CI and agent slices, plus 64 GiB of memory
@@ -367,7 +367,8 @@ The unlock fails at once instead of waiting for a passphrase. As root:
    `systemctl restart 'systemd-cryptsetup@qontinui\x2dprod.service'`. If the
    keyfile is lost, `cryptsetup open /data/prod.luks qontinui-prod` asks for the
    offline passphrase.
-3. Either one starts production: `qontinui-prod-late-unlock.service` starts
+3. Either one starts production (to prevent that, see "To unlock without starting
+   production", below): `qontinui-prod-late-unlock.service` starts
    Postgres and the stack, if they are enabled, when the volume opens. They
    mount `/data/prod` themselves. Check with `systemctl is-active
    postgresql@16-qontinui.service qontinui-prod.service`. A volume that is
@@ -381,6 +382,21 @@ The unlock fails at once instead of waiting for a passphrase. As root:
    cryptsetup open --test-passphrase --key-file /etc/qontinui-prod/luks.key /data/prod.luks
    cryptsetup luksDump /data/prod.luks      # then luksKillSlot the lost key's slot, never the passphrase's
    ```
+
+**To unlock without starting production** (before a restore, say), as root and
+before the volume opens:
+
+```bash
+systemctl disable qontinui-prod-late-unlock.service
+systemctl list-jobs    # wait until postgresql@16-qontinui and qontinui-prod are not in it
+```
+
+For about 90 s after a boot those two still wait for the volume, and would start
+with it. Then unlock as in step 2. That mounts nothing; `systemctl start
+data-prod.mount` does, and starts nothing else. Disabling Postgres instead does
+not work: systemd still reads it as enabled while its `start.conf` says `auto`.
+Every `install.sh` run enables the unit again, so every deploy does too. To start
+production afterwards: `systemctl enable --now qontinui-prod-late-unlock.service`.
 
 ## Things that look wrong but are deliberate
 
