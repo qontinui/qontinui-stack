@@ -504,6 +504,12 @@ class PgBackRestReposTest(unittest.TestCase):
         self.assert_refused({("pgbackrest.repo1", "S3-Key"): "x"}, "keys are lower-case")
         self.assert_refused({("pgbackrest.repo1", "sftp-host"): "10.0.0.1\nrepo1-cipher-type=none"}, "one line")
 
+    def test_12a_a_capitalised_enabled_key_is_refused_with_its_cause(self):
+        # The shell reads the key in any case but the renderer does not, so no
+        # renderer error precedes this refusal: the message must name the cause.
+        self.assert_refused({("pgbackrest", "enabled"): None, ("pgbackrest", "Enabled"): "true"},
+                            "keys are lower-case, so write 'enabled'")
+
     def test_12b_enabled_is_read_in_any_case(self):
         # The renderer's getboolean ignores case, so the shell must too: else the
         # units render while the passphrases are never generated.
