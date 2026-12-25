@@ -103,6 +103,19 @@ class InstallerTest(unittest.TestCase):
         self.assertEqual(os.stat(cipher).st_mode & 0o777, 0o640)
         self.assertTrue(os.path.islink(os.path.join(self.root, "usr/local/bin/qontinui-pg")))
 
+    def test_01b_stale_installed_code_fails(self):
+        for name in ("lib/qpg/hostcfg.py", "templates/pg_hba.conf.tmpl", "qontinui-pg"):
+            with self.subTest(name):
+                path = os.path.join(self.root, "opt/qontinui-pg", name)
+                with open(path, "rb") as fh:
+                    was = fh.read()
+                with open(path, "ab") as fh:
+                    fh.write(b"# stale\n")
+                part = "/".join(name.split("/")[:1])
+                self.assert_check_fails(f"/opt/qontinui-pg/{part} differs from this checkout")
+                with open(path, "wb") as fh:
+                    fh.write(was)
+
     def test_02_non_tls_for_another_role_fails(self):
         self.edit(self.hba, lambda t: t.replace(
             "# Every other client", "host all all 100.64.0.0/10 scram-sha-256\n# Every other client"))
