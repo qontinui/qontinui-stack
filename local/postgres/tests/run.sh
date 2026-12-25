@@ -49,7 +49,7 @@ trap cleanup EXIT
 echo "==> building $TOOLS_IMAGE"
 docker build -q -t "$TOOLS_IMAGE" -f "$HERE/Dockerfile" "$HERE" >/dev/null
 
-pw() { python3 -c 'import secrets; print(secrets.token_hex(16))'; }
+pw() { python3 -I -c 'import secrets; print(secrets.token_hex(16))'; }
 SUPER_PW="$(pw)"; APP_PW="$(pw)"; REPL_PW="$(pw)"
 {
   echo "*:*:*:postgres:$SUPER_PW"

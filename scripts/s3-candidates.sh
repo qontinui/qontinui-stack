@@ -86,7 +86,7 @@ case "$IDLE_SECS" in ''|*[!0-9]*) echo "s3-candidates: --idle-secs must be a who
 for tool in curl sha256sum tar python3 uv openssl; do
     command -v "$tool" >/dev/null 2>&1 || { echo "s3-candidates: $tool is required" >&2; exit 2; }
 done
-python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' \
+python3 -I -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' \
     || { echo "s3-candidates: python3 >= 3.11 (tomllib) is required" >&2; exit 2; }
 
 mkdir -p "$OUT_DIR"
@@ -98,12 +98,12 @@ BIN_CACHE="${BIN_CACHE:-${WORK_DIR}/bin-cache}"
 mkdir -p "$BIN_CACHE"
 
 lib() { python3 -I "$LIB" "$@"; }
-uvpy() { uv run --quiet --no-project --with "boto3==${BOTO3_PIN}" python "$@"; }
+uvpy() { uv run --quiet --no-project --with "boto3==${BOTO3_PIN}" python -I "$@"; }
 # boto3 is the one dependency uv fetches at run time. Resolve it ONCE here, so a
 # failed fetch is the header's exit 5, then run every later uv call offline:
 # a network failure mid-run must never be read as a VOID control or as a
 # candidate's start failure.
-if ! uvpy -I -c 'import boto3' >/dev/null 2>&1; then
+if ! uvpy -c 'import boto3' >/dev/null 2>&1; then
     echo "s3-candidates: DOWNLOAD FAILED: uv could not provide boto3==${BOTO3_PIN} (retry when the index answers)" >&2
     exit 5
 fi
@@ -309,7 +309,7 @@ EOF
     # until a bucket create succeeds rather than sleeping a guessed interval.
     local i
     for i in $(seq 1 60); do
-        if uvpy -I - "$ENDPOINT" "$BUCKET" "$REGION" >/dev/null 2>&1 <<'PY'
+        if uvpy - "$ENDPOINT" "$BUCKET" "$REGION" >/dev/null 2>&1 <<'PY'
 import os, sys, boto3
 from botocore.config import Config
 c = boto3.client("s3", endpoint_url=sys.argv[1], region_name=sys.argv[3],
@@ -339,7 +339,7 @@ start_versitygw() {
     ENDPOINT="http://127.0.0.1:$s"
     lib wait-port 127.0.0.1 "$s" 30 || { log "versitygw did not open"; return 1; }
     # posix backend: a bucket is a directory the gateway creates via CreateBucket.
-    uvpy -I - "$ENDPOINT" "$BUCKET" "$REGION" >>"$d/setup.log" 2>&1 <<'PY'
+    uvpy - "$ENDPOINT" "$BUCKET" "$REGION" >>"$d/setup.log" 2>&1 <<'PY'
 import os, sys, boto3
 from botocore.config import Config
 c = boto3.client("s3", endpoint_url=sys.argv[1], region_name=sys.argv[3],
@@ -609,7 +609,7 @@ PY
 # [policy: testing/a-test-must-be-able-to-fail]). The stub is the one the unit
 # test uses, so the control and the gate exercise the same code.
 run_controls() {
-    uvpy -I - "$SCRIPT_DIR" "$OUT_DIR" <<'PY'
+    uvpy - "$SCRIPT_DIR" "$OUT_DIR" <<'PY'
 import importlib.util, json, os, sys
 from pathlib import Path
 script_dir, out_dir = Path(sys.argv[1]), Path(sys.argv[2])

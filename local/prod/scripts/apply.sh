@@ -202,7 +202,7 @@ main() {
   done
   git -C "$tmp/s" diff --name-only "$base" "$SHA" >"$tmp/changed.txt"
   local changed
-  changed="$(python3 - "$tmp" <<'PY'
+  changed="$(python3 -I - "$tmp" <<'PY'
 import json, os, sys
 tmp = sys.argv[1]
 def load(side):

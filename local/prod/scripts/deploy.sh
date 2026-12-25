@@ -149,7 +149,7 @@ keep_carrier_tally() {
   cid="$(timeout -k 5 10 docker inspect -f '{{.Id}}' qontinui-prod-web 2>/dev/null)" || rc=$?
   if [ "$rc" = 0 ]; then
     line="$(timeout -k 5 60 docker logs -t "$cid" 2>&1 \
-      | python3 "$here/ws_auth_carrier_tally.py" "${prev:-unknown}" "${cid:0:12}" 2>>"$LOGDIR/deploy-web.out")" || rc=$?
+      | python3 -I "$here/ws_auth_carrier_tally.py" "${prev:-unknown}" "${cid:0:12}" 2>>"$LOGDIR/deploy-web.out")" || rc=$?
   fi
   if [ "$rc" != 0 ]; then
     # Never docker's own output: it can hold log lines.
@@ -233,11 +233,11 @@ exec 9>"$LOCK"
 if ! flock -w 900 9; then echo "deploy: another deploy has held $LOCK for 15 min; nothing changed" >&2; exit 2; fi
 if [ "$tag" = current ]; then
   [ "$mtag_given" = 0 ] || { echo "deploy: current takes no --migrator-tag" >&2; exit 2; }
-  tag="$(python3 "$here/envfile.py" get "$S/compose.env" "$key" || true)"
+  tag="$(python3 -I "$here/envfile.py" get "$S/compose.env" "$key" || true)"
   [[ "$tag" =~ ^[0-9a-f]{40}$ ]] || { echo "deploy: the current $key is unreadable; nothing changed" >&2; exit 2; }
   mtag="$tag"
   if [ "$svc" = web ]; then
-    mtag="$(python3 "$here/envfile.py" get "$S/compose.env" MIGRATOR_TAG || true)"
+    mtag="$(python3 -I "$here/envfile.py" get "$S/compose.env" MIGRATOR_TAG || true)"
     [[ "$mtag" =~ ^[0-9a-f]{40}$ ]] || { echo "deploy: the current MIGRATOR_TAG is unreadable; nothing changed" >&2; exit 2; }
   fi
 fi
@@ -245,7 +245,7 @@ fi
 # raises SIGPIPE while nothing has changed (exit 2).
 echo "deploy: $svc $tag (lock held; compose output in $LOGDIR/deploy-$svc.out)" || reader_gone
 docker image inspect "qontinui-prod-$svc:$tag" >/dev/null 2>&1 || { echo "deploy: image qontinui-prod-$svc:$tag not on this host" >&2; exit 2; }
-prev="$(python3 "$here/envfile.py" get "$S/compose.env" "$key" || true)"
+prev="$(python3 -I "$here/envfile.py" get "$S/compose.env" "$key" || true)"
 
 if [ "$svc" = coord ]; then
   echo "deploy: moving coord's PEM keys out of coord.env (no-op once moved)" || reader_gone
@@ -260,7 +260,7 @@ fi
 
 if [ "$svc" = web ]; then
   docker image inspect "qontinui-prod-migrator:$mtag" >/dev/null 2>&1 || { echo "deploy: migrator image :$mtag missing" >&2; exit 2; }
-  prev_m="$(python3 "$here/envfile.py" get "$S/compose.env" MIGRATOR_TAG || true)"
+  prev_m="$(python3 -I "$here/envfile.py" get "$S/compose.env" MIGRATOR_TAG || true)"
   echo "deploy: migrating (qontinui-prod-migrator:$mtag)" || reader_gone
   phase=migrating
   set_tag MIGRATOR_TAG "$mtag"

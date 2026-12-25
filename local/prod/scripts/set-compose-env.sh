@@ -12,17 +12,17 @@ S=/data/prod/secrets
 [ "$(id -u)" = 0 ] || { echo "set-compose-env: run as root" >&2; exit 2; }
 install -d -m 0700 "$S"
 if [ "${1:-}" = "--tunnel-token" ]; then
-  python3 -c 'import json,sys; t=sys.stdin.read().strip(); assert t, "empty token"; print(json.dumps({"TUNNEL_TOKEN": t, "COMPOSE_PROFILES": "tunnel"}))' \
-    | python3 "$here/envfile.py" set "$S/compose.env"
+  python3 -I -c 'import json,sys; t=sys.stdin.read().strip(); assert t, "empty token"; print(json.dumps({"TUNNEL_TOKEN": t, "COMPOSE_PROFILES": "tunnel"}))' \
+    | python3 -I "$here/envfile.py" set "$S/compose.env"
   echo "set-compose-env: TUNNEL_TOKEN set; COMPOSE_PROFILES=tunnel"
   exit 0
 fi
-python3 -c '
+python3 -I -c '
 import json, sys
 d = json.load(sys.stdin)
 allowed = {"COORD_TAG", "WEB_TAG", "MIGRATOR_TAG"}
 bad = sorted(set(d) - allowed)
 if bad:
     sys.exit("set-compose-env: not settable this way: " + ", ".join(bad))
-print(json.dumps(d))' | python3 "$here/envfile.py" set "$S/compose.env"
+print(json.dumps(d))' | python3 -I "$here/envfile.py" set "$S/compose.env"
 echo "set-compose-env: updated"

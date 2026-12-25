@@ -9,7 +9,7 @@
 set -euo pipefail
 S=/data/prod/secrets
 [ -s "$S/generated.json" ] || { echo "set-pg-password: $S/generated.json missing (it holds pg_app_password; see the header)" >&2; exit 2; }
-python3 - "$S/generated.json" <<'PY' | runuser -u postgres -- psql -X -q -v ON_ERROR_STOP=1 -d postgres -f -
+python3 -I - "$S/generated.json" <<'PY' | runuser -u postgres -- psql -X -q -v ON_ERROR_STOP=1 -d postgres -f -
 import json, sys
 pw = json.load(open(sys.argv[1]))["pg_app_password"]
 lit = "'" + pw.replace("'", "''") + "'"

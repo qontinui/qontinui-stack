@@ -46,7 +46,7 @@ if [ "$rc" -ne 0 ] || [ "$code" = "000" ]; then
     echo "bazel-remote: UNKNOWN — no answer from $URL/status (curl exit $rc)"
     exit 2
 fi
-if [ "$code" = "200" ] && python3 -c '
+if [ "$code" = "200" ] && python3 -I -c '
 import json, sys
 d = json.load(open(sys.argv[1]))
 sys.exit(0 if isinstance(d, dict) and ("CurrSize" in d or "MaxSize" in d or "NumFiles" in d) else 1)

@@ -127,7 +127,7 @@ list() {
     local side="$1" bucket="$2" out="$3"
     "$side" s3api list-objects-v2 --bucket "$bucket" --output json \
         --query 'Contents[].[Key,Size,ETag]' \
-        | python3 -c '
+        | python3 -I -c '
 import json, sys
 rows = json.load(sys.stdin) or []
 for key, size, etag in sorted(rows):
@@ -155,7 +155,7 @@ for bucket in $BUCKETS; do
     fi
     list src "$bucket" "$STAGING/$bucket.src.tsv"
     list dst "$bucket" "$STAGING/$bucket.dst.tsv"
-    verdict="$(python3 - "$STAGING/$bucket.src.tsv" "$STAGING/$bucket.dst.tsv" "$stage" <<'PY'
+    verdict="$(python3 -I - "$STAGING/$bucket.src.tsv" "$STAGING/$bucket.dst.tsv" "$stage" <<'PY'
 import hashlib, os, sys
 src_tsv, dst_tsv, stage = sys.argv[1], sys.argv[2], sys.argv[3]
 def load(p):

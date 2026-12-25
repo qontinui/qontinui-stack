@@ -427,7 +427,7 @@ check() {
     for f in coord.env web.env migrator.env; do verdict "$f present" "$f missing" test -s "$VOL_MNT/secrets/$f"; done
     verdict "coord's PEM keys are files in $VOL_MNT/secrets/coord-keys, not in coord.env" \
       "coord's PEM keys are not moved out of coord.env (scripts/move-pem-env-to-files.sh)" \
-      python3 "$HERE/scripts/pem_env_move.py" --check --env-file "$VOL_MNT/secrets/coord.env" --keys-dir "$VOL_MNT/secrets/coord-keys"
+      python3 -I "$HERE/scripts/pem_env_move.py" --check --env-file "$VOL_MNT/secrets/coord.env" --keys-dir "$VOL_MNT/secrets/coord-keys"
   else
     echo "INFO no compose.env yet (provide it in $VOL_MNT/secrets with every key docker-compose.yml requires; deploy.sh updates the image tags)"
   fi

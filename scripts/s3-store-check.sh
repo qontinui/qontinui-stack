@@ -22,7 +22,8 @@
 # 9100 is a fleet port, so it listens only on QONTINUI_FLEET_BIND once that is
 # set), OUT_DIR for the
 # conformance JSON (default .). Needs the `aws` CLI, curl, python3 with boto3
-# and pytest. Exits non-zero on the first failed check.
+# and pytest in its own or a virtual environment's site-packages: it runs with -I,
+# which ignores a `pip install --user`. Exits non-zero on the first failed check.
 # QONTINUI_FLEET_BIND is read from the ENVIRONMENT only, not from .env:
 # export it, or `set -a; . ./.env; set +a` first, when .env sets it.
 set -euo pipefail
@@ -67,7 +68,7 @@ check() {
     local label="$1" body code
     mkdir -p "$OUT_DIR"
     log "[$label] D7 conformance subset"
-    python3 "$HERE/s3-conformance.py" --endpoint "$ENDPOINT" \
+    python3 -I "$HERE/s3-conformance.py" --endpoint "$ENDPOINT" \
         --access-key-env S3_ACCESS_KEY --secret-key-env S3_SECRET_KEY \
         --bucket "conformance-$label" --label "$label" \
         --json-out "$OUT_DIR/s3-conformance-$label.json" \
@@ -96,7 +97,7 @@ check() {
 
     log "[$label] sccache stats server against this store"
     QONTINUI_S3_TEST_ENDPOINT="$ENDPOINT" QONTINUI_S3_TEST_REQUIRED=1 \
-        python3 -m pytest "$HERE/tests/test_sccache_stats_server.py" -q -rs \
+        python3 -I -m pytest "$HERE/tests/test_sccache_stats_server.py" -q -rs \
         || die "[$label] sccache stats test failed"
     log "[$label] PASS"
 }

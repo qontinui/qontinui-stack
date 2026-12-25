@@ -62,7 +62,7 @@ for a in "$@"; do
   esac
 done
 if [ "$check" = 1 ]; then
-  exec python3 "$here/pem_env_move.py" --env-file "$S/coord.env" --keys-dir "$KEYS_DIR" \
+  exec python3 -I "$here/pem_env_move.py" --env-file "$S/coord.env" --keys-dir "$KEYS_DIR" \
     --compose-file "$here/../docker-compose.yml" "$@"
 fi
 if [ "${QONTINUI_PROD_DEPLOY_LOCK_HELD:-}" != 1 ]; then
@@ -70,7 +70,7 @@ if [ "${QONTINUI_PROD_DEPLOY_LOCK_HELD:-}" != 1 ]; then
   flock -w 900 9 || { echo "move-pem-env-to-files: $LOCK held for 15 min; nothing changed" >&2; exit 1; }
 fi
 umask 077
-exec python3 "$here/pem_env_move.py" --env-file "$S/coord.env" --keys-dir "$KEYS_DIR" \
+exec python3 -I "$here/pem_env_move.py" --env-file "$S/coord.env" --keys-dir "$KEYS_DIR" \
   --compose-file "$here/../docker-compose.yml" --compose-env "$S/compose.env" \
   --serving-compose "$OPT_ROOT/local/prod/docker-compose.yml" \
   --container qontinui-prod-coord "$@"

@@ -277,7 +277,7 @@ class LicenceTests(unittest.TestCase):
         # A boto3 fetch failure is exit 5 up front; nothing later may meet the
         # network and be misread as a VOID control or a candidate failure.
         sh = (_MODULE_PATH.parent / "s3-candidates.sh").read_text()
-        warm = sh.index("if ! uvpy -I -c 'import boto3'")
+        warm = sh.index("if ! uvpy -c 'import boto3'")
         self.assertIn("exit 5", sh[warm:warm + 300])
         offline = sh.index("export UV_OFFLINE=1")
         self.assertLess(warm, offline)

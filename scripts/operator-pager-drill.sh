@@ -141,7 +141,7 @@ wait_for_records() {
   local pattern="$1" check="$2" label="$3" deadline=$(( $(date -u +%s) + WAIT_SECS ))
   if [ "$DRY_RUN" = 1 ]; then echo "DRY-RUN: would read $RELAY_LOG for: $label"; return 0; fi
   while :; do
-    if relay_records "$pattern" | "$PY" -c '
+    if relay_records "$pattern" | "$PY" -I -c '
 import json, sys
 msgs = json.load(sys.stdin) or []
 recs = []
@@ -167,7 +167,7 @@ sys.exit(0 if ok else 1)
 # key=value pairs -> a page_version 1 JSON object (page_version as the integer
 # the relay requires; every other value a string).
 json_msg() {
-  "$PY" -c 'import json,sys; d=dict(a.split("=",1) for a in sys.argv[1:]); d["page_version"]=int(d.get("page_version","1")); print(json.dumps(d))' "$@"
+  "$PY" -I -c 'import json,sys; d=dict(a.split("=",1) for a in sys.argv[1:]); d["page_version"]=int(d.get("page_version","1")); print(json.dumps(d))' "$@"
 }
 
 # ─── routing ────────────────────────────────────────────────────────────
@@ -187,7 +187,7 @@ check_routing() {
      ! exits="$(aws_ events list-targets-by-rule --rule "${PAGER}coord-task-exits")"; then
     echo "FAIL: pager routing (could not read the alarms or a rule's targets)" >&2; FAILED=1; return
   fi
-  if ! printf '%s' "$alarms" | "$PY" -c '
+  if ! printf '%s' "$alarms" | "$PY" -I -c '
 import json, sys
 topic, exits_log, composites = sys.argv[1], sys.argv[2], sys.argv[3].split(",")
 rule_targets = {name: json.loads(doc).get("Targets", []) for name, doc in
@@ -294,7 +294,7 @@ drill_alarms() {
 drill_rules() {
   echo "== rules: qontinui.drill events through the real rules"
   local entries
-  entries="$("$PY" - "$DRILL_ID" "$COORD_SERVICE_ARN" "$CLUSTER_ARN" "$PREFIX" <<'PYEOF'
+  entries="$("$PY" -I - "$DRILL_ID" "$COORD_SERVICE_ARN" "$CLUSTER_ARN" "$PREFIX" <<'PYEOF'
 import json, sys
 drill, service_arn, cluster_arn, prefix = sys.argv[1:5]
 def entry(detail_type, detail, resources=()):
@@ -351,7 +351,7 @@ esac
 
 # ─── summary ────────────────────────────────────────────────────────────
 if [ "${#DRILLED_CONDITIONS[@]}" -gt 0 ]; then
-  SUMMARY="$("$PY" - "$DRILL_ID" "$TARGET" "$FAILED" "${DRILLED_CONDITIONS[@]}" <<'PYEOF'
+  SUMMARY="$("$PY" -I - "$DRILL_ID" "$TARGET" "$FAILED" "${DRILLED_CONDITIONS[@]}" <<'PYEOF'
 import json, sys
 drill, target, failed, *conds = sys.argv[1:]
 uniq = sorted(set(conds))
