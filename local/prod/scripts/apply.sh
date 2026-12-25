@@ -19,8 +19,8 @@
 # (Phase 1). The caller is .github/workflows/deploy-stack.yml on the stack's
 # production-deploy runner, through sudo (deploy-runner/sudoers admits exactly
 # `apply.sh <40 hex>` for qontinui-deploy-stack). That workflow runs only on
-# main (the runner's job-started hook admits nothing else) and only once every
-# check run on <sha> passed. The installed copy of THIS script (the previous
+# main (the runner's job-started hook admits nothing else) and only once one
+# full CI run on <sha> passed and nothing on it failed. The installed copy of THIS script (the previous
 # commit's, root-owned) is what sudo runs; it then runs <sha>'s own install.sh
 # from a fresh root-owned clone, which is main's code ("main is trusted", as on
 # every other path to production). By hand it is the same command:

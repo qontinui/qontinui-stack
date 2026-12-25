@@ -120,8 +120,8 @@ jobs:
     # 25, not 10: the suite runs serially and measured 7-10 min on hosted
     # runners by 2026-12-21 (8m55s locally), so a 10-minute cap cancelled main's
     # run on 6f58e8c and coord's merge candidate for #157. A cancelled main run
-    # is never green, so deploy-stack.yml's gate skips it and the landed commit
-    # never reaches production. Re-measure before lowering it.
+    # is never green, so a landed commit with no full merge-candidate run never
+    # reaches production (deploy-stack.yml's gate). Re-measure before lowering it.
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 released: 2026-07-20 pinned: 2026-12-09

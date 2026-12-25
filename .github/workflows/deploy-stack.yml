@@ -7,12 +7,35 @@ name: deploy stack
 #
 # On Nilan, /opt/qontinui-prod is refreshed only by local/prod/install.sh, and a
 # container reads a changed compose file or Caddyfile only when it is recreated.
-# This workflow does both, for the commit main is at once its CI is green:
+# This workflow does both, for the commit main is at, once one FULL green
+# `qontinui CI` run exists on that exact sha:
 #
-#   gate   (GitHub-hosted, no privilege) -- the commit is main's head, and every
-#          push-triggered workflow run on it, every non-Actions check run and
-#          the combined commit status passed. Anything still running is
-#          waited for (40 min); anything else is "not verified" and stops here.
+#   gate   (GitHub-hosted, no privilege) -- the commit is main's head, one push
+#          run of qontinui-ci.yml on it ran every job the file at that sha
+#          declares and all passed, and nothing on the sha failed: no push
+#          workflow run, no non-Actions check run, no commit status.
+#          coord lands by fast-forward, so the landed sha has often passed CI
+#          as a merge candidate already, and main's own run repeats it. The
+#          candidate's run counts (served policy production-and-cost
+#          a-deployed-sha-is-fully-verified), so main's run is not waited for
+#          while it is INCOMPLETE; a job that already failed in it still stops
+#          the gate. Everything else still running is waited for.
+#          Three deliveries start it, and one of them applies:
+#            requested, qontinui CI     at land time. With no full run yet it
+#                                       ends green with nothing applied.
+#            completed, local-postgres  the only other push workflow on main.
+#                                       Its run is never excused, so its end
+#                                       restarts the gate. Same rules.
+#            completed, qontinui CI     the fallback, for a land with no
+#                                       candidate run. Waits up to 40 min; the
+#                                       other two wait at most 10.
+#          Before any CI wait each looks at the earlier runs of this workflow
+#          on the sha: one that is applying or has applied ends it green, one
+#          whose apply failed ends it red (a second automatic try would restart
+#          production on a config that just failed). workflow_dispatch is the
+#          deliberate retry and skips that look; re-running an old gate run is not
+#          (it does not see newer runs). Plan
+#          2026-12-25-a-green-merge-candidate-run-verifies-a-landed-stack-sha.
 #   apply  (Nilan's production-deploy runner for this repo) --
 #          `sudo -n local/prod/scripts/apply.sh <sha>`, the installed root-owned
 #          copy: a fresh clone, install.sh, every changed coord / web / edge
@@ -31,8 +54,10 @@ name: deploy stack
 
 on: # workflow_run on main only; the gate re-checks every field it trusts
   workflow_run:
-    workflows: [qontinui CI]
-    types: [completed]
+    # Every workflow with a push trigger on main belongs in this list
+    # (scripts/tests/test_deploy_stack_gate.py checks it).
+    workflows: [qontinui CI, local-postgres]
+    types: [requested, completed]
     branches: [main]
   workflow_dispatch:
 
@@ -48,7 +73,8 @@ jobs:
     name: deploy-stack gate
     if: >-
       ${{ github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (
-        github.event.workflow_run.conclusion == 'success' &&
+        ((github.event.action == 'completed' && github.event.workflow_run.conclusion == 'success') ||
+         (github.event.action == 'requested' && github.event.workflow_run.name == 'qontinui CI')) &&
         github.event.workflow_run.event == 'push' &&
         github.event.workflow_run.head_branch == 'main' &&
         github.event.workflow_run.head_repository.full_name == 'qontinui/qontinui-stack')) }}
@@ -80,9 +106,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           WR_SHA: ${{ github.event.workflow_run.head_sha }}
+          WR_ACTION: ${{ github.event.action }}
+          WR_NAME: ${{ github.event.workflow_run.name }}
         run: |
           set -euo pipefail
           R=qontinui/qontinui-stack
+          CI=.github/workflows/qontinui-ci.yml
           SHA="${WR_SHA:-$GITHUB_SHA}"
           [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::sha '$SHA' is not 40-hex"; exit 1; }
           head="$(gh api "repos/$R/commits/main" --jq .sha)"
@@ -92,33 +121,207 @@ jobs:
             echo "Superseded: \`$SHA\` is behind main (\`$head\`); nothing applied." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          # Wait until everything on the sha has finished: every push-triggered
-          # workflow run (this workflow is workflow_run/dispatch-triggered, so
-          # never among them), every check run from another app (coord's merge
-          # gate, ...) and the combined commit status. Then judge all three.
-          deadline=$(( $(date +%s) + 2400 ))
-          while :; do
-            runs="$(gh api --paginate "repos/$R/actions/runs?head_sha=$SHA&event=push&per_page=100" \
-              --jq '.workflow_runs[] | [.name, .status, (.conclusion // "")] | @tsv')"
-            checks="$(gh api --paginate "repos/$R/commits/$SHA/check-runs?per_page=100" \
-              --jq '.check_runs[] | select(.app.slug != "github-actions") | [.name, .status, (.conclusion // "")] | @tsv')"
-            status="$(gh api "repos/$R/commits/$SHA/status" --jq 'if .total_count == 0 then "none" else .state end')"
-            pending="$(printf '%s\n%s\n' "$runs" "$checks" | awk -F'\t' 'NF && $2 != "completed"' | wc -l)"
-            [ "$status" = pending ] && pending=$((pending + 1))
-            [ "$pending" = 0 ] && break
-            [ "$(date +%s)" -lt "$deadline" ] || { echo "::error::$pending run(s), check run(s) or the commit status on $SHA still not complete after 40 min: not verified"; exit 1; }
+          die() { echo "::error::$*"; exit 1; }
+          defer() {
+            echo "::notice::nothing applied by this run: $*"
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+            echo "Nothing applied by this run for \`$SHA\`: $*" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          }
+          # The long wait belongs to the last gate only (and to a dispatch).
+          WAIT=600
+          if [ "$GITHUB_EVENT_NAME" != workflow_run ] || [ "$WR_ACTION $WR_NAME" = "completed qontinui CI" ]; then WAIT=2400; fi
+          deadline=$(( $(date +%s) + WAIT ))
+          tick() { [ "$(date +%s)" -lt "$deadline" ] || return 1; sleep 30; }
+          out_of_time() {
+            [ "$WAIT" = 2400 ] || defer "$* after 10 min; the gate that starts when qontinui CI completes on main decides"
+            die "$* after 40 min: not verified"
+          }
+
+          # read_all <endpoint> <rows array> <fields>: every page into ROWS (TSV).
+          # A failed call stops the gate. Status 1: the rows are not total_count
+          # many, so the answer is not usable yet.
+          read_all() {
+            local out
+            out="$(gh api --paginate "repos/$R/$1" --jq "\"T\t\(.total_count)\", ($2[] | [\"J\", $3] | @tsv)")" \
+              || die "cannot read $1: not verified (UNKNOWN)"
+            ROWS="$(printf '%s\n' "$out" | awk -F'\t' '$1 == "J"' | cut -f2-)"
+            printf '%s\n' "$out" | awk -F'\t' '$1 == "T" {t = $2} $1 == "J" {n++} END {exit !(t != "" && n + 0 == t + 0)}'
+          }
+          # ROWS: name, status, conclusion, job id, did the apply step start
+          read_jobs() {
+            read_all "actions/runs/$1/jobs?filter=latest&per_page=100" .jobs \
+              '.name, .status, (.conclusion // "-"), .id, ([.steps[]? | select(.name == "Apply on the production host" and .started_at != null and .conclusion != "skipped")] | length)'
+          }
+
+          # The job names qontinui-ci.yml declares, one per line, or one line
+          # "!<why>" when the file could make a run narrower on one branch than on
+          # another without skipping a job. Everything outside `on:` and whole-line
+          # comments is scanned; whatever this cannot read is a "!" (fails closed).
+          ci_job_names() {
+            awk '
+              function bad(w) { if (why == "") why = w }
+              function flush() { if (id != "") names[++n] = name; id = "" }
+              /^[ \t]*#/ || /^[ \t]*$/ { next }
+              /^[^ ]/ {
+                flush(); on = ($0 ~ /^on:/); jobs = ($0 == "jobs:")
+                if (jobs) seen++
+                else if (!on && $0 !~ /^(name|permissions):/) bad("top-level key " $1)
+              }
+              on { next }
+              tolower($0) ~ /github/ { bad("line " NR " reads a github value") }
+              !jobs || /^[^ ]/ { next }
+              /^  [A-Za-z_][A-Za-z0-9_-]*:$/ { flush(); id = substr($0, 3, length($0) - 3); name = id; next }
+              /^     / { next }
+              id != "" && /^    (runs-on|timeout-minutes|permissions|env|defaults|services|container|steps):/ { next }
+              id != "" && /^    name: *[^ ]/ {
+                name = $0; sub(/^    name: */, "", name); sub(/ +$/, "", name)
+                if (name ~ /^".*"$/ || name ~ /^\047.*\047$/) name = substr(name, 2, length(name) - 2)
+                if (index(name, "{" "{")) bad("job " id " has a computed name")
+                next
+              }
+              { bad("line " NR " is not a job key this gate can read: " $1) }
+              END {
+                flush()
+                if (seen != 1 || n == 0) bad("no readable jobs block")
+                if (why != "") { print "!" why; exit }
+                for (i = 1; i <= n; i++) print names[i]
+              }'
+          }
+
+          # Sets FULL ("<run id> on <branch>", or empty) and NOTFULL (why none), from
+          # RUNS. Status 1: a run could qualify but its job list is not complete yet.
+          full_run() {
+            local id path event status concl branch repo sha rest unread=0
+            FULL=""
+            case "$NAMES" in '!'*) NOTFULL="$CI at the sha: ${NAMES#!}"; return 0 ;; esac
+            NOTFULL="no completed, successful push run of $CI on it"
+            while IFS=$'\t' read -r id path event status concl branch repo sha rest; do
+              [ "$path" = "$CI" ] && [ "$event" = push ] && [ "$repo" = "$R" ] && [ "$sha" = "$SHA" ] || continue
+              case "$branch" in main|merge-candidate/?*|merge-candidate-spec/?*|merge-candidate-batch/?*) ;; *) continue ;; esac
+              [ "$status" = completed ] && [ "$concl" = success ] || continue
+              # A finished run whose job list still shows one running is read again.
+              { read_jobs "$id" && printf '%s\n' "$ROWS" | awk -F'\t' '$2 != "completed" {bad = 1} END {exit bad}'; } \
+                || { unread=1; NOTFULL="run $id: job list incomplete"; continue; }
+              if printf '%s\n' "$ROWS" | awk -F'\t' '$3 != "success" {bad = 1} END {exit bad}' \
+                && [ "$(printf '%s\n' "$ROWS" | cut -f1 | LC_ALL=C sort)" = "$(printf '%s\n' "$NAMES" | LC_ALL=C sort)" ]; then
+                FULL="$id on $branch"; return 0
+              fi
+              NOTFULL="run $id on $branch did not run every declared job to success"
+            done <<< "$RUNS"
+            return "$unread"
+          }
+
+          # What the earlier runs of this workflow on the sha mean for this one.
+          # Sets E to go | defer | poll | bad, and EWHY. An apply under way wins,
+          # then the newest apply that ran, then a gate still deciding. An apply
+          # that refused before changing anything (exit 2) is no apply.
+          # A run is listed under main's tip when it was DELIVERED, so a gate listed
+          # here may be judging an older commit and apply nothing: one that has not
+          # finished, queued ones included, is waited for and never trusted to apply.
+          earlier() {
+            local id status rows apply job msgs codes flight="" open="" last="" lastid=""
+            E=go; EWHY=""
+            read_all "actions/workflows/deploy-stack.yml/runs?head_sha=$SHA&per_page=100" .workflow_runs '.id, .status' \
+              || { E=poll; EWHY="the earlier deploy-stack runs are not fully listed"; return 0; }
+            rows="$(printf '%s\n' "$ROWS" | awk -F'\t' -v me="$GITHUB_RUN_ID" 'NF && $1 + 0 < me + 0' | sort -rn)"
+            while IFS=$'\t' read -r id status; do
+              [ -n "$id" ] || continue
+              read_jobs "$id" || { open="${open:-$id}"; continue; }
+              apply="$(printf '%s\n' "$ROWS" | awk -F'\t' '$1 == "deploy-stack apply" {print $2 "/" $3 "/" $5}')"
+              job="$(printf '%s\n' "$ROWS" | awk -F'\t' '$1 == "deploy-stack apply" {print $4}')"
+              case "$apply" in
+                '') [ "$status" = completed ] || open="${open:-$id}" ;;
+                completed/skipped/*|completed/cancelled/0) ;;
+                completed/success/*) [ -n "$last" ] || { last=ok; lastid="$id"; } ;;
+                completed/failure/*)
+                  [ -z "$last" ] || continue
+                  msgs="$(gh api --paginate "repos/$R/check-runs/$job/annotations?per_page=100" --jq '.[].message')" || msgs=""
+                  codes="$(printf '%s\n' "$msgs" | grep -E '^Process completed with exit code [0-9]+\.$' | sort -u || true)"
+                  [ "$codes" = "Process completed with exit code 2." ] || { last=bad; lastid="$id"; } ;;
+                completed/*) [ -n "$last" ] || { last=bad; lastid="$id"; } ;;
+                *) flight="${flight:-$id}" ;;
+              esac
+            done <<< "$rows"
+            if [ -n "$flight" ]; then E=defer; EWHY="run $flight is applying it"
+            elif [ "$last" = ok ]; then E=defer; EWHY="run $lastid applied it"
+            elif [ -n "$open" ]; then E=poll; EWHY="run $open is still deciding"
+            elif [ "$last" = bad ]; then
+              E=bad; EWHY="the apply of run $lastid on $SHA failed; it is not tried again automatically. Read that run, then dispatch this workflow"
+            fi
+          }
+
+          if [ "$GITHUB_EVENT_NAME" = workflow_run ]; then
+            while :; do
+              earlier
+              case "$E" in go) break ;; defer) defer "$EWHY" ;; bad) die "$EWHY" ;; esac
+              tick || out_of_time "$EWHY"
+            done
+          fi
+
+          read_runs() {
+            read_all "actions/runs?head_sha=$SHA&event=push&per_page=100" .workflow_runs \
+              '.id, .path, .event, .status, (.conclusion // "-"), (.head_branch // "-"), (.head_repository.full_name // "-"), .head_sha, .name' || return 1
+            RUNS="$ROWS"
+          }
+          # main's own qontinui CI runs on the sha: "<id> <status>" per line
+          main_ci() {
+            printf '%s\n' "$RUNS" | awk -F'\t' -v ci="$CI" -v repo="$R" \
+              '$2 == ci && $3 == "push" && $6 == "main" && $7 == repo {print $1, $4}'
+          }
+          if [ "$GITHUB_EVENT_NAME $WR_ACTION" = "workflow_run requested" ]; then
+            # GitHub lists the runs of one push one after another: once main's CI run
+            # is there, give its siblings 30 s to appear before judging.
+            until read_runs && [ -n "$(main_ci)" ]; do
+              tick || out_of_time "main's qontinui CI run on $SHA is not listed"
+            done
             sleep 30
+          fi
+
+          NAMES="$(gh api -H "Accept: application/vnd.github.raw+json" "repos/$R/contents/$CI?ref=$SHA" | ci_job_names)" \
+            || die "cannot read $CI at $SHA: not verified (UNKNOWN)"
+          while :; do
+            why=""; excused=" "; FULL=""
+            if ! read_runs; then why="the workflow runs on $SHA are not fully listed"
+            elif ! full_run; then why="$NOTFULL"
+            elif [ -z "$FULL" ] && [ "$WAIT" = 600 ]; then
+              defer "no full CI run on it yet ($NOTFULL); the gate that starts when qontinui CI completes on main decides"
+            fi
+            if [ -z "$why" ]; then
+              if [ -n "$FULL" ]; then
+                # main's own run repeats the full one: leave it out while it is
+                # incomplete, unless one of its jobs has already failed.
+                for id in $(main_ci | awk '$2 != "completed" {print $1}'); do
+                  read_jobs "$id" || continue
+                  failed="$(printf '%s\n' "$ROWS" | awk -F'\t' '$2 == "completed" && $3 != "success" && $3 != "skipped" && $3 != "neutral" {print $1 " (" $3 ")"}')"
+                  [ -z "$failed" ] || die "main's run $id on $SHA already has a job that did not pass: $failed"
+                  excused="$excused$id "
+                done
+              fi
+              pending="$(printf '%s\n' "$RUNS" | awk -F'\t' -v x="$excused" 'NF && $4 != "completed" && !index(x, " " $1 " ") {print $9}')"
+              if read_all "commits/$SHA/check-runs?per_page=100" .check_runs '(.app.slug // "-"), .name, .status, (.conclusion // "-")'; then
+                checks="$(printf '%s\n' "$ROWS" | awk -F'\t' 'NF && $1 != "github-actions"')"
+                pending="$pending$(printf '%s\n' "$checks" | awk -F'\t' 'NF && $3 != "completed" {print " " $2}')"
+              else
+                pending="$pending (check runs not fully listed)"
+              fi
+              status="$(gh api "repos/$R/commits/$SHA/status" --jq 'if .total_count == 0 then "none" else .state end')" \
+                || die "cannot read the commit status of $SHA: not verified (UNKNOWN)"
+              [ "$status" != pending ] || pending="$pending (commit status)"
+              [ -n "$pending" ] || break
+              why="still not complete on $SHA: $(printf '%s' "$pending" | tr '\n' ' ')"
+            fi
+            tick || out_of_time "$why"
           done
-          printf '%s\n' "$runs" | awk -F'\t' 'NF {print "  run: " $1 " -> " $3}'
-          printf '%s\n' "$checks" | awk -F'\t' 'NF {print "  check: " $1 " -> " $3}'
-          good="$(printf '%s\n' "$runs" | awk -F'\t' 'NF && $3 == "success"' | wc -l)"
-          bad="$(printf '%s\n' "$runs" | awk -F'\t' 'NF && $3 != "success" && $3 != "skipped" && $3 != "neutral"' | wc -l)"
-          [ "$bad" = 0 ] || { echo "::error::$bad push workflow run(s) on $SHA did not pass: not verified"; exit 1; }
-          [ "$good" -gt 0 ] || { echo "::error::no push workflow run on $SHA succeeded: not verified (UNKNOWN)"; exit 1; }
-          other="$(printf '%s\n' "$checks" | awk -F'\t' 'NF && $3 != "success" && $3 != "skipped" && $3 != "neutral" {print $1}')"
-          [ -z "$other" ] || { echo "::error::non-Actions check runs on $SHA not passing: $other"; exit 1; }
-          case "$status" in success|none) ;; *) echo "::error::combined commit status on $SHA is $status: not verified"; exit 1 ;; esac
-          echo "verified $SHA: $good push workflow run(s) succeeded, commit status $status"
+          printf '%s\n' "$RUNS" | awk -F'\t' 'NF {print "  run: " $9 " " $1 " on " $6 " -> " $4 "/" $5}'
+          printf '%s\n' "$checks" | awk -F'\t' 'NF {print "  check: " $2 " -> " $4}'
+          bad="$(printf '%s\n' "$RUNS" | awk -F'\t' 'NF && $4 == "completed" && $5 != "success" && $5 != "skipped" && $5 != "neutral" {print $9 " " $1}')"
+          [ -z "$bad" ] || die "push workflow run(s) on $SHA did not pass: $bad: not verified"
+          other="$(printf '%s\n' "$checks" | awk -F'\t' 'NF && $4 != "success" && $4 != "skipped" && $4 != "neutral" {print $2}')"
+          [ -z "$other" ] || die "non-Actions check runs on $SHA not passing: $other"
+          case "$status" in success|none) ;; *) die "combined commit status on $SHA is $status: not verified" ;; esac
+          [ -n "$FULL" ] || die "no FULL qontinui CI run on $SHA ($NOTFULL): not verified"
+          echo "verified $SHA: full CI run $FULL, commit status $status; main runs not waited for:${excused% }"
           { echo "deploy=true"; echo "sha=$SHA"; } >> "$GITHUB_OUTPUT"
 
   apply:

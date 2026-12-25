@@ -806,7 +806,8 @@ class StackLane(unittest.TestCase):
         for frag in ("github.event.workflow_run.event == 'push'",
                      "github.event.workflow_run.head_branch == 'main'",
                      "github.event.workflow_run.head_repository.full_name == 'qontinui/qontinui-stack'",
-                     "github.event.workflow_run.conclusion == 'success'"):
+                     "(github.event.action == 'completed' && github.event.workflow_run.conclusion == 'success')",
+                     "(github.event.action == 'requested' && github.event.workflow_run.name == 'qontinui CI')"):
             self.assertIn(frag, self.WF)
 
     def test_exit_codes_agree(self) -> None:
