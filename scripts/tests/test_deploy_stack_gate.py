@@ -7,7 +7,8 @@ bash, with stub ``gh``, ``date`` and ``sleep`` on PATH. The stub ``gh`` answers
 from JSON files through the real ``jq``, so the gate's own ``--jq`` programs run.
 A fixture may change with the stub clock, which only ``sleep`` advances.
 
-Plan: 2026-12-25-a-green-merge-candidate-run-verifies-a-landed-stack-sha (Phase 2).
+Plans: 2026-12-25-a-green-merge-candidate-run-verifies-a-landed-stack-sha (Phase 2),
+2026-12-25-a-waiting-deploy-stack-gate-misses-a-newer-failed-apply-and-names-the-wrong-run.
 Stdlib only, like its siblings: PyYAML is not installed on the job that runs it.
 """
 
@@ -160,7 +161,7 @@ class GateCase(unittest.TestCase):
 
     def applied(self, rid: int, conclusion: str | None, *, status: str = "completed", steps: list | None = None,
                 notes: list[str] | str | None = None, at: int = 0) -> None:
-        """An earlier run whose gate said deploy=true and whose apply is listed."""
+        """Another run whose gate said deploy=true and whose apply is listed."""
         self.jobs(rid, [job("deploy-stack gate"), job("deploy-stack apply", status, conclusion, rid * 10, steps)], at)
         if notes is not None:
             self.fx(f"repos/{R}/check-runs/{rid * 10}/annotations?per_page=100",
@@ -524,10 +525,6 @@ class WhenCiCompletes(GateCase):
         self.applied(450, "failure", notes=["Process completed with exit code 2."])
         self.completed("refuses", says="run 400")
 
-    def test_only_lower_run_ids_count(self) -> None:
-        self.earlier((ME, "in_progress"), (600, "in_progress"))
-        self.completed("deploys")
-
     def test_earlier_run_read_fails_refuses(self) -> None:
         self.fx(f"repos/{R}/actions/workflows/deploy-stack.yml/runs?head_sha={SHA}&per_page=100", "FAIL")
         self.completed("refuses", says="UNKNOWN")
@@ -539,6 +536,154 @@ class WhenCiCompletes(GateCase):
         self.runs(FULL_CAND, MAIN_LIVE)
         self.jobs(MAIN, [job("two", "in_progress")])
         self.deploys(event="workflow_dispatch")
+
+
+class IncompleteJobLists(GateCase):
+    """The timeout names the runs it waited for, and only those."""
+
+    def test_names_the_short_run_not_the_last_candidate(self) -> None:
+        # 101 could qualify once its list is complete; 102 ran only part of the suite.
+        short, partial = run(CAND, "merge-candidate/1"), run(MAIN)
+        self.jobs(CAND, green()[:1], total=2)
+        self.jobs(MAIN, [job("job one"), job("two", conclusion="skipped")])
+        for rows in ((short, partial), (partial, short)):
+            for name, how, minutes in (("qontinui CI", self.refuses, 40), ("local-postgres", self.defers, 10)):
+                with self.subTest(first=rows[0]["id"], minutes=minutes):
+                    (self.t / "clock").write_text("0")
+                    self.runs(*rows)
+                    how("completed", name)
+                    self.assertIn(f"job list incomplete: run {CAND} after {minutes} min", self.text)
+                    self.assertNotIn(f"run {MAIN}", self.text)
+
+    def test_names_every_short_run(self) -> None:
+        self.runs(run(CAND, "merge-candidate/1"), run(MAIN))
+        self.jobs(CAND, green()[:1], total=2)
+        self.jobs(MAIN, [job("job one"), job("two", "in_progress")])
+        self.refuses("completed", says=f"job list incomplete: run {CAND}, {MAIN} after 40 min")
+
+    def test_a_full_run_beside_a_short_one_deploys(self) -> None:
+        self.runs(run(CAND, "merge-candidate/1"), run(MAIN))
+        self.jobs(CAND, green()[:1], total=2)
+        self.jobs(MAIN, green())
+        self.deploys("completed")
+        self.assertEqual(self.clock(), 0)
+
+
+EXIT7 = ["Process completed with exit code 7."]
+
+
+class NewerRuns(GateCase):
+    """Run 600, a dispatch started after this gate: its apply is judged, its decision is not waited for."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.runs(FULL_CAND, run(MAIN))
+        self.jobs(MAIN, green())
+        self.earlier((ME, "in_progress"), (600, "in_progress"))
+
+    def ci_wait(self, **end) -> None:
+        """local-postgres still runs at the first look and ends at 120 s."""
+        pg = dict(name="local-postgres", path="x.yml")
+        self.runs(FULL_CAND, run(MAIN), run(103, status="in_progress", **pg))
+        self.runs(FULL_CAND, run(MAIN), run(103, **pg, **end), at=120)
+        self.earlier((ME, "in_progress"))
+        self.earlier((ME, "in_progress"), (600, "in_progress"), at=60)
+
+    def test_still_deciding_is_not_waited_for(self) -> None:
+        for label, rows in {"queued": [job("deploy-stack gate", "queued")],
+                            "deciding": [job("deploy-stack gate", "in_progress")], "no job yet": []}.items():
+            with self.subTest(label):
+                self.jobs(600, rows)
+                self.deploys("completed")
+                self.assertEqual(self.clock(), 0)
+
+    def test_apply_that_fails_during_the_wait_refuses(self) -> None:
+        self.ci_wait()
+        self.applied(600, "failure", notes=EXIT7, at=60)
+        self.refuses("completed", says="apply of run 600")
+        self.assertEqual(self.clock(), 120)
+
+    def test_apply_done_or_under_way_during_the_wait_defers(self) -> None:
+        for status, says in (("completed", "run 600 applied it"), ("queued", "run 600 is applying it"),
+                             ("in_progress", "run 600 is applying it")):
+            with self.subTest(status):
+                (self.t / "clock").write_text("0")
+                self.ci_wait()
+                self.applied(600, "success", status=status, at=60)
+                self.defers("completed")
+                self.assertIn(says, self.text)
+                self.assertEqual(self.clock(), 120)
+
+    def test_apply_that_refused_during_the_wait_goes_on(self) -> None:
+        self.ci_wait()
+        self.applied(600, "failure", notes=["Process completed with exit code 2."], at=60)
+        self.deploys("completed")
+
+    def test_apply_that_failed_before_the_first_look_refuses_at_once(self) -> None:
+        self.ci_wait()
+        self.earlier((ME, "in_progress"), (600, "completed"))
+        self.applied(600, "failure", notes=EXIT7)
+        self.refuses("completed", says="apply of run 600")
+        self.assertEqual(self.clock(), 0)
+
+    def test_short_job_list_is_read_again(self) -> None:
+        self.jobs(600, [job("deploy-stack gate")], total=2)
+        self.applied(600, "failure", notes=EXIT7, at=60)
+        self.refuses("completed", says="apply of run 600")
+        self.assertEqual(self.clock(), 60)
+
+    def test_job_list_that_stays_short_refuses(self) -> None:
+        self.jobs(600, [job("deploy-stack gate")], total=2)
+        self.refuses("completed", says="job list incomplete: deploy-stack run 600 after 40 min")
+
+    def test_short_job_list_ranks_between_a_good_and_a_failed_apply(self) -> None:
+        # 600's gate is undecided: its list is read again all the same.
+        self.jobs(600, [job("deploy-stack gate", "in_progress")], total=2)
+        self.jobs(600, [job("deploy-stack gate", "in_progress")], at=60)
+        self.earlier((400, "completed"), (ME, "in_progress"), (600, "in_progress"))
+        for conclusion, how, says, clock in (("failure", self.refuses, "apply of run 400", 60),
+                                             ("success", self.defers, "run 400 applied it", 0)):
+            with self.subTest(conclusion):
+                (self.t / "clock").write_text("0")
+                self.applied(400, conclusion, notes=EXIT7)
+                how("completed")
+                self.assertIn(says, self.text)
+                self.assertEqual(self.clock(), clock)
+
+    def test_gate_done_and_its_apply_not_listed_yet_is_waited_for(self) -> None:
+        self.jobs(600, [job("deploy-stack gate")])
+        self.applied(600, None, status="queued", at=60)
+        self.defers("completed")
+        self.assertEqual(self.clock(), 60)
+
+    def push_run_fails_and_600_applies(self) -> None:
+        self.ci_wait(conclusion="failure")
+        self.applied(600, "success", at=60)
+
+    def test_a_failed_push_run_outranks_the_second_look(self) -> None:
+        self.push_run_fails_and_600_applies()
+        self.refuses("completed", says="local-postgres 103")
+
+    def test_dispatch_never_looks(self) -> None:
+        self.fx(f"repos/{R}/actions/workflows/deploy-stack.yml/runs?head_sha={SHA}&per_page=100", "FAIL")
+        self.deploys(event="workflow_dispatch")
+
+    # Mutations that Mutations.check cannot express: neither ends in a deploy.
+    def mutate(self, old: str, new: str) -> str:
+        src = gate_script()
+        self.assertEqual(src.count(old), 1, old)
+        return src.replace(old, new)
+
+    def test_mutation_waiting_for_a_newer_decision_blocks(self) -> None:
+        self.jobs(600, [job("deploy-stack gate", "in_progress")])
+        self.refuses("completed", script=self.mutate('[ "$id" -lt "$GITHUB_RUN_ID" ]', "true"), says="run 600 is still deciding")
+
+    def test_mutation_looking_above_the_refusals_hides_a_failed_run(self) -> None:
+        self.push_run_fails_and_600_applies()
+        src = self.mutate('look\necho "verified ', 'echo "verified ')
+        first = '[ -z "$bad" ] ||'
+        self.assertEqual(src.count(first), 1)
+        self.defers("completed", script=src.replace(first, "look\n" + first))
 
 
 class Mutations(GateCase):
@@ -584,7 +729,27 @@ class Mutations(GateCase):
     def test_earlier_failed_apply_stops(self) -> None:
         self.earlier((400, "completed"))
         self.applied(400, "failure", notes=["Process completed with exit code 7."])
-        self.check('bad) die "$EWHY" ;;', "bad) break ;;")
+        self.check('bad) die "$EWHY" ;;', "bad) return 0 ;;")
+
+    def newer_apply_during_the_wait(self) -> None:
+        self.runs(FULL_CAND, MAIN_LIVE, run(103, status="in_progress", name="local-postgres", path="x.yml"))
+        self.runs(FULL_CAND, MAIN_LIVE, run(103, name="local-postgres", path="x.yml"), at=120)
+        self.earlier((600, "completed"), at=60)
+        self.applied(600, "failure", notes=EXIT7, at=60)
+
+    def test_the_second_look(self) -> None:
+        self.newer_apply_during_the_wait()
+        self.check('look\necho "verified ', 'echo "verified ')
+
+    def test_newer_runs_are_read(self) -> None:
+        self.newer_apply_during_the_wait()
+        self.check("'NF && $1 != me'", "'NF && $1 + 0 < me + 0'")
+
+    def test_a_newer_run_whose_gate_is_done_is_waited_for(self) -> None:
+        self.earlier((600, "in_progress"))
+        self.jobs(600, [job("deploy-stack gate")])
+        self.applied(600, None, status="queued", at=60)
+        self.check('$1 == "deploy-stack gate" && $2 == "completed" {ok = 1}', "")
 
 
 class Trigger(unittest.TestCase):
