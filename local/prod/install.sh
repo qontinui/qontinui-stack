@@ -250,8 +250,11 @@ prepare_volume() {
   grep -qxF "$ft" /etc/fstab || { grep -q " $VOL_MNT " /etc/fstab && die "/etc/fstab has a different $VOL_MNT line"; [ "$DRY" = 1 ] && echo "+ (dry-run) append to /etc/fstab: $ft" || echo "$ft" >> /etc/fstab; }
   run systemctl daemon-reload
   run install -d "$VOL_MNT"
-  # The late-unlock unit may be mounting it too: a lost race is not a failure.
-  mountpoint -q "$VOL_MNT" || run mount "$VOL_MNT" || mountpoint -q "$VOL_MNT"
+  # Through systemd, not `mount`: the late-unlock unit may be mounting it too, and
+  # this then waits for that job. A bare `mount` fails while that
+  # job's fsck holds the device. The last test is for a mount made by hand meanwhile.
+  mountpoint -q "$VOL_MNT" || run systemctl start data-prod.mount || mountpoint -q "$VOL_MNT" ||
+    die "could not mount $VOL_MNT (systemctl status data-prod.mount says why); once it can, re-run --prepare-volume"
   say "volume ready at $VOL_MNT"
 }
 

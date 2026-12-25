@@ -35,12 +35,17 @@ INSTALL = f"{APT}install -y -qq --no-install-recommends --no-remove systemd-cryp
 STUBS = {
     "id": "echo 0",
     "chown": "exit 0",
-    "mountpoint": "exit 0",
+    # Mounted, unless $T/ctl/unmounted exists.
+    "mountpoint": "[ \"$2\" != $T/prod ] || [ ! -e $T/ctl/unmounted ]",
+    "blkid": "exit 0",
+    # What a bare mount gets while fsck holds the device.
+    "mount": "echo \"mount: Can't open blockdev.\" >&2; exit 32",
     "findmnt": "echo /dev/mapper/qontinui-prod",
     "lsblk": "echo crypt",
     "docker": "echo 172.30.0.0/24",
     # Only the check's read-only call may reach it.
-    "cryptsetup": """[ "$*" = "open --test-passphrase --key-file $T/luks.key $T/prod.luks" ] || exit 99
+    "cryptsetup": """[ "$*" != "isLuks $T/prod.luks" ] || exit 0
+[ "$*" = "open --test-passphrase --key-file $T/luks.key $T/prod.luks" ] || exit 99
 case "$(cat $T/luks.key)" in right) ;; busy) exit 5 ;; *) exit 2 ;; esac""",
     "dpkg-query": f"[ ! -e $T/no_version ] && echo '{VERSION}'",
     # $T/apt_fail holds how many install calls still have to fail.
@@ -62,6 +67,13 @@ case "$*" in
   "enable qontinui-prod-late-unlock.service") [ ! -e $T/ctl/no_enable ] && [ -e $T/ctl/reloaded ] && [ -e $T/units/$2 ] && touch $T/ctl/late ;;
   "disable --now qontinui-prod-late-unlock.service") [ -e $T/units/$3 ] && echo "$*" >> $T/ctl/disabled ;;
   disable*) echo "$*" >> $T/ctl/disabled ;;
+  # systemd waits for a mount job that is already running, fsck included.
+  "start data-prod.mount") echo "$*" >> $T/ctl/started
+    case "$(cat $T/ctl/mount 2>/dev/null)" in
+      fails) exit 1 ;;
+      by_hand) rm $T/ctl/unmounted; exit 1 ;;
+      *) rm -f $T/ctl/unmounted ;;
+    esac ;;
   start*|restart*) echo "$*" >> $T/ctl/started ;;
   "is-enabled --quiet qontinui-prod-late-unlock.service") [ -e $T/ctl/late ] ;;
   is-enabled*) exit 1 ;;
@@ -89,6 +101,8 @@ class BootUnlock(unittest.TestCase):
             ("\nCRYPTTAB=/etc/crypttab\n", f"\nCRYPTTAB={t}/crypttab\n", 1),
             ("\nCRYPT_GEN=/usr/lib/systemd/system-generators/systemd-cryptsetup-generator\n",
              f"\nCRYPT_GEN={t}/gen/generator\n", 1),
+            ("/dev/mapper/$VOL_MAP", f"{t}/mapper/$VOL_MAP", 4),
+            ("/etc/fstab", f"{t}/fstab", 8),
             ("9>/run/qontinui-prod-deploy.lock", f"9>{t}/deploy.lock", 1),
             ('"/etc/systemd/system/$u"', f'"{t}/units/$u"', 3),
         ):
@@ -202,6 +216,36 @@ class BootUnlock(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("apt-get " + INSTALL, r.stdout)
         self.assertIn(f"write to {self.t}/crypttab: {self.new}", r.stdout)
+
+    # ---- --prepare-volume's mount, on a volume that is already set up --------
+    def prepare(self, mount: str = "") -> subprocess.CompletedProcess:
+        self.generator()
+        (self.t / "mapper").mkdir()
+        (self.t / "mapper/qontinui-prod").touch()
+        self.ctl("unmounted", "")
+        self.ctl("mount", mount)
+        return self.run_it("--prepare-volume")
+
+    def started(self) -> list[str]:
+        return (self.t / "ctl/started").read_text().splitlines()
+
+    def test_prepare_volume_mounts_through_systemd(self) -> None:
+        # A bare mount fails here, as it does while the late unlock's fsck runs.
+        r = self.prepare()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("volume ready at", r.stdout)
+        self.assertEqual(self.started(), ["start data-prod.mount"])
+
+    def test_prepare_volume_accepts_a_mount_somebody_else_made(self) -> None:
+        r = self.prepare("by_hand")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("volume ready at", r.stdout)
+
+    def test_prepare_volume_refuses_when_the_mount_fails(self) -> None:
+        r = self.prepare("fails")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("could not mount", r.stderr)
+        self.assertNotIn("volume ready at", r.stdout)
 
     # ---- D4: crypttab -------------------------------------------------------
     def test_the_old_line_is_replaced_and_nothing_else(self) -> None:
