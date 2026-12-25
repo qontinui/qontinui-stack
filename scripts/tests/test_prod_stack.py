@@ -313,7 +313,12 @@ class Caddy(unittest.TestCase):
     def test_web_gets_one_forwarded_address(self) -> None:
         # Caddy's own append would leave cloudflared's address rightmost, which
         # web reads as the caller.
-        self.assertIn('header_up X-Forwarded-For "[^, ]+$" "{client_ip}"', CADDY)
+        # A live line inside web's own block: not commented out, not coord's.
+        web = re.search(r"(?ms)^\thandle @web \{$(.*?)^\t\}$", CADDY)
+        self.assertIsNotNone(web)
+        self.assertRegex(web.group(1), r'(?m)^\s*header_up X-Forwarded-For "\[\^, \]\+\$" "\{client_ip\}"$')
+        # Without it {client_ip} is cloudflared's address again.
+        self.assertRegex(CADDY, r"(?m)^\s*trusted_proxies static private_ranges$")
         # CF-Connecting-IP must come first: resolved from X-Forwarded-For alone,
         # {client_ip} would be the caller's own choice.
         self.assertRegex(CADDY, r"(?m)^\s*client_ip_headers CF-Connecting-IP X-Forwarded-For$")
