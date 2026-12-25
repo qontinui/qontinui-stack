@@ -286,8 +286,9 @@ class Compose(unittest.TestCase):
             self.assertEqual(m.group(1), subnet.group(1), name)
 
     def test_web_names_the_cost_explorer_tenant(self) -> None:
-        # Unset silently disables the arm the ce:GetCostAndUsage grant is for.
-        self.assertRegex(SERVICES["web"], r"(?m)^      SPEND_AWS_TASK_ROLE_TENANT_ID: [0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
+        # Unset silently disables the arm the ce:GetCostAndUsage grant is for;
+        # another tenant's id would show that tenant this account's bill.
+        self.assertRegex(SERVICES["web"], r"(?m)^      SPEND_AWS_TASK_ROLE_TENANT_ID: c231d9da-0ca8-4fe4-bd81-0e3d6c20339a$")
 
     def test_the_network_is_the_external_one_postgres_listens_on(self) -> None:
         self.assertRegex(COMPOSE, r"qontinui-prod:\s*\n\s+external: true")
@@ -310,9 +311,12 @@ class Caddy(unittest.TestCase):
         self.assertIn("coord:9870", CADDY)
 
     def test_web_gets_one_forwarded_address(self) -> None:
-        # Appending instead would leave cloudflared's address rightmost, which
+        # Caddy's own append would leave cloudflared's address rightmost, which
         # web reads as the caller.
-        self.assertRegex(CADDY, r"reverse_proxy web:8000 \{\s*header_up X-Forwarded-For \{client_ip\}\s*\}")
+        self.assertIn('header_up X-Forwarded-For "[^, ]+$" "{client_ip}"', CADDY)
+        # CF-Connecting-IP must come first: resolved from X-Forwarded-For alone,
+        # {client_ip} would be the caller's own choice.
+        self.assertRegex(CADDY, r"(?m)^\s*client_ip_headers CF-Connecting-IP X-Forwarded-For$")
 
     def _logged_uri(self, uri: str) -> str:
         """What the edge's log filter leaves of ``uri``, by the Caddyfile's own patterns."""
