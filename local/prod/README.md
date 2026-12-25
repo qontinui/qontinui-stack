@@ -235,10 +235,15 @@ They build `qontinui-prod-<svc>:<sha>` on the rootful daemon and run
   A cancelled job (INT/TERM, or its output pipe gone) still rolls back. After a
   healthy deploy it keeps the running, previous and 5 newest image tags.
 
-**This repo's own config deploys the same way.** `deploy-stack.yml` runs when
-`qontinui CI` succeeds on a push to `main`: a GitHub-hosted gate checks the
-commit is main's head and that every push workflow run, non-Actions check run
-and commit status on it passed, then the stack runner (`qontinui-deploy-stack`,
+**This repo's own config deploys the same way.** `deploy-stack.yml` starts when
+a push to `main` creates its `qontinui CI` run. A GitHub-hosted gate checks that
+the commit is main's head, that one `qontinui CI` push run on that exact sha ran
+every job and passed (the merge candidate's run counts, so main's repeat of it
+is not waited for), and that no push workflow run, non-Actions check run or
+commit status on it failed. With no such run yet, the gate ends green and the
+one that starts when `qontinui CI` completes on `main` applies the commit. A
+commit gets one automatic apply: after a failed one the later gates end red,
+and the retry is a dispatch of the workflow. Then the stack runner (`qontinui-deploy-stack`,
 no docker group) runs `sudo -n /opt/qontinui-prod/local/prod/scripts/apply.sh
 <40-hex sha>`, its one sudo rule. `apply.sh`'s header lists its exits; a commit
 main has moved past is a green no-op (exit 9), and one that changes a service
