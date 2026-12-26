@@ -271,7 +271,11 @@ cluster, not a reload; see **Restarts** above) and renders `/etc/pgbackrest/pgba
   repository gets its own `qontinui-pg-backup-{full,diff}-repoN` service and
   timer, running `pgbackrest --repo=N --process-max=<that repo's> backup`.
   They share one `flock`, so a slow repository's backup queues the next
-  one instead of colliding with it. A repository disabled later has its units
+  one instead of colliding with it. Each backup runs with longer timeouts than
+  pgBackRest's defaults, because one slow file sync on a busy off-site disk
+  otherwise fails the whole run. `archive-push` keeps the defaults: it pushes
+  to every repository in one run, so a long wait on a stalled one would hold
+  WAL back from the others. A repository disabled later has its units
   removed by the next install. The units are ordered after the cluster but do
   not require it, so a backup whose timer fires while the cluster is stopped
   on purpose fails rather than starting it. The watchdog's `archiver.repoN`

@@ -20,6 +20,6 @@ Group=postgres
 RuntimeDirectory={backup_lock_dir}
 RuntimeDirectoryMode=0700
 RuntimeDirectoryPreserve=yes
-ExecStart=/usr/bin/flock -w {backup_lock_wait} {backup_lock} /usr/bin/pgbackrest --stanza={stanza} --repo={repo} --process-max={process_max} --type=diff backup
+ExecStart=/usr/bin/flock -w {backup_lock_wait} {backup_lock} /usr/bin/pgbackrest --stanza={stanza} --repo={repo} --process-max={process_max} {backup_timeouts} --type=diff backup
 NoNewPrivileges=yes
 PrivateTmp=yes
