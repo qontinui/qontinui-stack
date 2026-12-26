@@ -188,6 +188,16 @@ BACKUP_LOCK = f"/run/{BACKUP_LOCK_DIR}/backup.lock"
 # 2026-12-15-production-off-aws-onto-nilan, window checklist), so a slow run
 # queues the next one rather than failing it.
 BACKUP_LOCK_WAIT_SECS = 43200
+# How long a backup waits on a slow repository. pgBackRest's own defaults
+# (io-timeout 60 s, protocol-timeout 1860 s, archive-timeout 60 s) fail a whole
+# backup when one file sync or WAL arrival on a busy off-site disk takes longer:
+# repo2 lost two diffs to "[052] timeout syncing file" on 2026-12-25, one after
+# 5 h, and the next one passed with these values. A diff cannot be resumed, so
+# each failure costs the entire run. pgBackRest needs protocol-timeout above
+# db-timeout (1800 s). They go on the backup command only, never in
+# pgbackrest.conf: archive-push tries every repository in one run, so a longer
+# timeout there would let a stalled repository hold WAL back from the healthy ones.
+BACKUP_TIMEOUTS = "--io-timeout=900 --protocol-timeout=3600 --archive-timeout=1800"
 CONF_D = "/etc/pgbackrest/conf.d"
 
 
@@ -341,7 +351,7 @@ def _backup_units(repo: Repo, values: dict) -> list[Managed]:
     for kind in ("full", "diff"):
         unit_values = dict(values, repo=repo.index, repo_type=repo.type, process_max=repo.process_max,
                            backup_lock=BACKUP_LOCK, backup_lock_dir=BACKUP_LOCK_DIR,
-                           backup_lock_wait=BACKUP_LOCK_WAIT_SECS,
+                           backup_lock_wait=BACKUP_LOCK_WAIT_SECS, backup_timeouts=BACKUP_TIMEOUTS,
                            oncalendar=repo.full_on_calendar if kind == "full" else repo.diff_on_calendar)
         for ext in ("service", "timer"):
             out.append(Managed(f"/etc/systemd/system/qontinui-pg-backup-{kind}-repo{repo.index}.{ext}",

@@ -322,6 +322,22 @@ MUTATIONS = {
         "    if False:\n",
         ["test_installer.PgBackRestReposTest.test_15_a_planted_conf_d_file_that_turns_checks_off_fails_check"],
     ),
+    # 2026-12-26: backups fall back to pgBackRest's 60 s timeouts, which fail a
+    # whole run on one slow file sync.
+    "backup-default-timeouts": (
+        "lib/qpg/hostcfg.py",
+        'BACKUP_TIMEOUTS = "--io-timeout=900 --protocol-timeout=3600 --archive-timeout=1800"',
+        'BACKUP_TIMEOUTS = ""',
+        ["test_installer.PgBackRestReposTest.test_01_two_sftp_repos_and_a_disabled_s3_one"],
+    ),
+    # 2026-12-26: a long timeout reaches archive-push, so one stalled repository
+    # holds WAL back from the healthy ones.
+    "archive-push-long-timeout": (
+        "lib/qpg/hostcfg.py",
+        '        "archive-async=y",\n',
+        '        "archive-async=y",\n        "io-timeout=900",\n',
+        ["test_installer.PgBackRestReposTest.test_01_two_sftp_repos_and_a_disabled_s3_one"],
+    ),
     # 2026-12-24: the version floor drops to a version whose archive-push stops
     # for every repository when one is down.
     "pgbackrest-floor-lowered": (

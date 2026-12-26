@@ -303,8 +303,13 @@ class PgBackRestReposTest(unittest.TestCase):
         self.assertFalse([u for u in units if "repo3" in u])
         full1 = self.read("etc/systemd/system/qontinui-pg-backup-full-repo1.service")
         diff2 = self.read("etc/systemd/system/qontinui-pg-backup-diff-repo2.service")
-        self.assertIn("--repo=1 --process-max=8 --type=full backup", full1)
-        self.assertIn("--repo=2 --process-max=2 --type=diff backup", diff2)
+        # A slow repository must not fail the backup on pgBackRest's 60 s defaults...
+        slow = "--io-timeout=900 --protocol-timeout=3600 --archive-timeout=1800"
+        self.assertIn(f"--repo=1 --process-max=8 {slow} --type=full backup", full1)
+        self.assertIn(f"--repo=2 --process-max=2 {slow} --type=diff backup", diff2)
+        # ...but archive-push keeps them: one run pushes to every repository, so a longer
+        # timeout in the shared config would let a stalled one hold WAL from the others.
+        self.assertFalse([ln for ln in pgb if "timeout" in ln], pgb)
         for unit in (full1, diff2):
             self.assertIn("/usr/bin/flock -w 43200 /run/qontinui-pg-backup/backup.lock", unit)
             # postgres creates the lock, so the directory is the unit's own; Preserve keeps
