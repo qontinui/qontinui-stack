@@ -12,8 +12,8 @@ later edit could quietly break:
 * every secret the compose file interpolates is required (`:?`), so a missing
   value stops `up` instead of starting a service with an empty password;
 * the edge keeps the ALB's /metrics gate: coord's /metrics only with the token;
-* the env overrides switch off every AWS-observer worker coord would otherwise
-  run against an account it no longer lives in;
+* coord's check of its own switches is on, although coord.env switches the
+  AWS-observer workers off;
 * coord's three PEM private keys are compose file secrets, never env values,
   and deploy.sh / install.sh move them out of coord.env before coord is recreated;
 * every shell script is strict, LF-only, and executable in git (the
@@ -78,6 +78,10 @@ class Compose(unittest.TestCase):
             self.assertIn("pids_limit: 4096", block, name)
             self.assertIn("max-size:", block, f"{name} logs are uncapped")
             self.assertRegex(block, r"networks: \[qontinui-prod\]|networks:\n      qontinui-prod:", name)
+
+    def test_coord_checks_its_own_switches_here(self) -> None:
+        # coord.env carries a 0 from the move off AWS; environment: overrides env_file:.
+        self.assertRegex(SERVICES["coord"], r'(?m)^      QONTINUI_COORD_CONFIG_OBSERVER_ENABLED: "1"\s*$')
 
     def test_no_merge_keys(self) -> None:
         self.assertNotRegex(COMPOSE, r"(?m)^\s*<<:", "test_published_ports cannot read ports through a merge key")

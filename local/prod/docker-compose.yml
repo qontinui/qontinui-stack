@@ -104,6 +104,11 @@ services:
       # tests read and no deploy does.
       COORD_MERGE_CI_TIMEOUT_BY_REPO: "qontinui/qontinui-runner=15600,qontinui/qontinui-web=14400,qontinui/qontinui-claude-config=3600,qontinui/qontinui-coord=10800"
       COORD_MERGE_CANDIDATE_CI_HARD_CAP_SECS: "19500"
+      # coord checks every 5 minutes which of its own switches are set but have
+      # no effect. coord.env switched this check off together with the AWS
+      # watchers when coord moved to Nilan. Outside ECS it makes no AWS call: it
+      # reads coord's own process and database. environment: overrides env_file:.
+      QONTINUI_COORD_CONFIG_OBSERVER_ENABLED: "1"
       # coord's three private keys are FILES, never environment values: any env
       # print of the container (docker inspect, /proc/<pid>/environ, a crash
       # dump) used to print them (coord findings 0f7c4890, 6b4e87c6). coord

@@ -425,7 +425,10 @@ systemctl start qontinui-prod-deploy-runner@{coord,web,stack}.service
   them. Renaming them is a separate change.
 - **coord's AWS-observer workers are switched off** in `coord.env`.
   They watch ECS, RDS and the ALB, which no longer serve anything. The Cognito
-  and auth observers stay on.
+  and auth observers stay on. So does `config_observation_watcher`, coord's
+  check of its own switches: `docker-compose.yml` sets
+  `QONTINUI_COORD_CONFIG_OBSERVER_ENABLED` to `1`, and outside ECS it makes no
+  AWS call.
 - **web's `REDIS_URL` points at Nilan's local Redis, db 1** (coord uses db 0
   on the same server). Upstash is no longer used: operator decision
   2026-12-17, no external services. Two consequences: Redis keeps nothing
