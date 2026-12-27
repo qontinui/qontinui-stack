@@ -164,6 +164,32 @@ class InstallerTest(unittest.TestCase):
         for sub in ("opt", "opt/qontinui-pg", "usr/local/bin"):
             self.assertEqual(os.stat(os.path.join(root, sub)).st_mode & 0o777, 0o755, sub)
 
+    def test_01g_a_private_file_beside_the_installed_code_stays_private(self):
+        private = os.path.join(self.root, "opt/qontinui-pg/notes")
+        with open(private, "w", encoding="utf-8") as fh:
+            fh.write("private\n")
+        os.chmod(private, 0o600)
+        res = sh("--root", self.root, "--config", self.conf)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(os.stat(private).st_mode & 0o777, 0o600)
+        res = self.check()
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+    def test_01h_a_linked_install_directory_is_checked(self):
+        dest = os.path.join(self.root, "opt/qontinui-pg")
+        real = os.path.join(self.tmp, "elsewhere")
+        os.rename(dest, real)
+        os.symlink(real, dest)
+        res = self.check()
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        for name in ("", "lib/qpg/hostcfg.py"):
+            with self.subTest(name or "the install directory"):
+                path = os.path.join(real, name).rstrip("/")
+                was = os.stat(path).st_mode & 0o777
+                os.chmod(path, was & 0o750)
+                self.assert_check_fails(f"postgres cannot read {os.path.join(dest, name).rstrip('/')}")
+                os.chmod(path, was)
+
     def test_02_non_tls_for_another_role_fails(self):
         self.edit(self.hba, lambda t: t.replace(
             "# Every other client", "host all all 100.64.0.0/10 scram-sha-256\n# Every other client"))

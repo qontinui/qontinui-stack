@@ -425,9 +425,23 @@ MUTATIONS = {
     # 2026-12-27: a narrow checkout or umask installs code that postgres cannot read.
     "install-keeps-narrow-code-modes": (
         "install.sh",
-        '  run chmod -R u=rwX,go=rX "$dest"\n',
+        '  run chmod -R u=rwX,go=rX "$dest/lib" "$dest/templates" "$dest/qontinui-pg"\n',
         "",
         ["test_installer.InstallerTest.test_01e_a_restrictive_umask_and_checkout_still_install_readable_code"],
+    ),
+    # 2026-12-27: a re-install opens a private file someone keeps in /opt/qontinui-pg.
+    "install-opens-private-files": (
+        "install.sh",
+        '  run chmod -R u=rwX,go=rX "$dest/lib" "$dest/templates" "$dest/qontinui-pg"\n',
+        '  run chmod -R u=rwX,go=rX "$dest"\n',
+        ["test_installer.InstallerTest.test_01g_a_private_file_beside_the_installed_code_stays_private"],
+    ),
+    # 2026-12-27: --check does not look behind a linked /opt/qontinui-pg.
+    "check-ignores-linked-install-dir": (
+        "install.sh",
+        'find -H "$dest" -maxdepth 0',
+        'find "$dest" -maxdepth 0',
+        ["test_installer.InstallerTest.test_01h_a_linked_install_directory_is_checked"],
     ),
     "install-keeps-root-umask": (
         "install.sh",

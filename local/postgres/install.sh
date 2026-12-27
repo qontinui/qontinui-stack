@@ -203,8 +203,10 @@ check_code() {
   if cmp -s "$HERE/qontinui-pg" "$dest/qontinui-pg"; then echo "OK   /opt/qontinui-pg/qontinui-pg matches this checkout"
   else echo "FAIL /opt/qontinui-pg/qontinui-pg differs from this checkout (re-run install.sh)"; rc=1; fi
   # Read as the mode bits, not tried: root reads everything, and postgres is
-  # neither the owner nor the group of these files.
-  if ! closed="$(find "$dest" -name __pycache__ -prune -o \( -type d ! -perm -005 -o -type f ! -perm -004 \) -print)"; then
+  # neither the owner nor the group of these files. Only what install_code puts
+  # there: another file under $dest may be private. -H: $dest may be a link.
+  if ! closed="$(find -H "$dest" -maxdepth 0 -type d ! -perm -005 -print &&
+      find "$dest/lib" "$dest/templates" "$dest/qontinui-pg" -name __pycache__ -prune -o \( -type d ! -perm -005 -o -type f ! -perm -004 \) -print)"; then
     echo "FAIL the modes under /opt/qontinui-pg could not be read"; rc=1
   elif [ -n "$closed" ]; then
     echo "FAIL postgres cannot read ${closed%%$'\n'*} (re-run install.sh)"; rc=1
@@ -289,9 +291,11 @@ install_code() {
   run rm -rf "$dest/lib" "$dest/templates"
   run cp -r "$HERE/lib" "$HERE/templates" "$dest/"
   run install -m 0755 "$HERE/qontinui-pg" "$dest/qontinui-pg"
-  run find "$dest" -name __pycache__ -prune -exec rm -rf {} +
+  run find "$dest/lib" "$dest/templates" -name __pycache__ -prune -exec rm -rf {} +
   # cp takes its modes from the checkout and the umask; postgres must read these.
-  run chmod -R u=rwX,go=rX "$dest"
+  # Nothing else under $dest is touched: it may be private.
+  run chmod u=rwX,go=rX "$dest"
+  run chmod -R u=rwX,go=rX "$dest/lib" "$dest/templates" "$dest/qontinui-pg"
   run mkdir -p "$ROOT/usr/local/bin"
   run ln -sfn /opt/qontinui-pg/qontinui-pg "$ROOT/usr/local/bin/qontinui-pg"
 }
