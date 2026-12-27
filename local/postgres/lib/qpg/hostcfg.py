@@ -393,6 +393,22 @@ def _secret_file_checks(path: str, want_keys: list[str], root: str) -> list[tupl
     return out
 
 
+def _postgres_has(st: os.stat_result, bits: int) -> bool:
+    """Whether the mode gives the postgres user all of ``bits`` (an rwx digit)."""
+    shift = 0
+    try:
+        import grp
+        import pwd
+
+        if st.st_uid == pwd.getpwnam("postgres").pw_uid:
+            shift = 6
+        elif st.st_gid == grp.getgrnam("postgres").gr_gid:
+            shift = 3
+    except (ImportError, KeyError):
+        pass  # no postgres account: only the bits for others could admit it
+    return st.st_mode & (bits << shift) == bits << shift
+
+
 def _postgres_dir_check(path: str, root: str, listed: bool) -> list[tuple[bool, str]]:
     """Whether pgBackRest, running as postgres, can enter ``path`` (and, with
     ``listed``, list it). Read as the mode bits: --check runs as root. A missing
@@ -402,18 +418,8 @@ def _postgres_dir_check(path: str, root: str, listed: bool) -> list[tuple[bool, 
         st = os.stat(full)
     except OSError:
         return []
-    need = 0o005 if listed else 0o001
-    try:
-        import grp
-        import pwd
-
-        if st.st_uid == pwd.getpwnam("postgres").pw_uid:
-            need <<= 6
-        elif st.st_gid == grp.getgrnam("postgres").gr_gid:
-            need <<= 3
-    except (ImportError, KeyError):
-        pass  # no postgres account: only the bits for others could admit it
-    ok = st.st_mode & need == need
+    need = 0o5 if listed else 0o1
+    ok = _postgres_has(st, need)
     fix = "" if ok else " (chown root:postgres and chmod 0750)"
     return [(ok, f"{path}: postgres can {'read and enter' if listed else 'enter'} it "
                  f"[{oct(st.st_mode & 0o777)}]{fix}")]
@@ -497,9 +503,10 @@ def check_pgbackrest(cfg: Config, root: str, allow_placeholders: bool) -> list[t
             if name.endswith(".conf"):
                 try:
                     # 0600 root reads fine here and not as postgres.
-                    mode = os.stat(os.path.join(conf_d, name)).st_mode & 0o777
-                    if not mode & 0o044:
-                        out.append((False, f"{CONF_D}/{name}: postgres can read it [{oct(mode)}]"
+                    st = os.stat(os.path.join(conf_d, name))
+                    # A --root staging tree has no real owners: group-read will do there.
+                    if not (_postgres_has(st, 0o4) or (root and st.st_mode & 0o040)):
+                        out.append((False, f"{CONF_D}/{name}: postgres can read it [{oct(st.st_mode & 0o777)}]"
                                            " (chown root:postgres and chmod 0640)"))
                     with open(os.path.join(conf_d, name), encoding="utf-8") as fh:
                         sources.append((f"conf.d/{name}", fh.read()))

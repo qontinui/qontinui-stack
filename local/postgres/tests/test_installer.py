@@ -360,6 +360,16 @@ class PgBackRestReposTest(unittest.TestCase):
                     mock.patch("grp.getgrnam", return_value=group):
                 os.chmod(path, mode)
                 self.assertIs(hostcfg._postgres_dir_check(path, "", listed)[0][0], want)
+        for mode, user, group, want in (
+            (0o640, nobody, nobody, False),
+            (0o640, nobody, as_group, True),
+            (0o400, as_owner, nobody, True),
+        ):
+            with self.subTest(file_mode=oct(mode), want=want), \
+                    mock.patch("pwd.getpwnam", return_value=user), \
+                    mock.patch("grp.getgrnam", return_value=group):
+                os.chmod(path, mode)
+                self.assertIs(hostcfg._postgres_has(os.stat(path), 0o4), want)
         os.chmod(path, 0o755)
 
     def test_00c_an_unreadable_pgbackrest_conf_fails(self):

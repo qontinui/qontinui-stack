@@ -394,8 +394,8 @@ MUTATIONS = {
     ),
     "check-ignores-postgres-group": (
         "lib/qpg/hostcfg.py",
-        "            need <<= 3\n",
-        "            need <<= 0\n",
+        "            shift = 3\n",
+        "            shift = 0\n",
         ["test_installer.PgBackRestReposTest.test_00b_owner_and_group_bits_admit_postgres"],
     ),
     "check-ignores-unreadable-pgbackrest-conf": (
@@ -406,7 +406,7 @@ MUTATIONS = {
     ),
     "check-ignores-unreadable-conf-d-file": (
         "lib/qpg/hostcfg.py",
-        "                    if not mode & 0o044:\n",
+        "                    if not (_postgres_has(st, 0o4) or (root and st.st_mode & 0o040)):\n",
         "                    if False:\n",
         ["test_installer.PgBackRestReposTest.test_00d_an_unreadable_extra_conf_d_file_fails"],
     ),
