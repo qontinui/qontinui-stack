@@ -83,6 +83,14 @@ class Compose(unittest.TestCase):
         # coord.env carries a 0 from the move off AWS; environment: overrides env_file:.
         self.assertRegex(SERVICES["coord"], r'(?m)^      QONTINUI_COORD_CONFIG_OBSERVER_ENABLED: "1"\s*$')
 
+    def test_coord_runs_no_docker_inspect_it_cannot_make(self) -> None:
+        # Both checks default ON in coord, need a docker socket, and look for
+        # containers this stack does not run. If either fact changes, decide
+        # again whether they belong here.
+        self.assertNotIn("docker.sock", SERVICES["coord"])
+        for flag in ("ALEMBIC_STATUS", "NATS_HEALTH"):
+            self.assertRegex(SERVICES["coord"], rf'(?m)^      QONTINUI_COORD_{flag}_ENABLED: "0"\s*$', flag)
+
     def test_no_merge_keys(self) -> None:
         self.assertNotRegex(COMPOSE, r"(?m)^\s*<<:", "test_published_ports cannot read ports through a merge key")
 
