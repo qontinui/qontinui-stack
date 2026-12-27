@@ -1100,6 +1100,8 @@ class PgBackRestVersionTest(unittest.TestCase):
             in_tree = self.h.check_files(cfg, root, False)
         self.assertEqual([ok for ok, msg in on_host if "need 2.60.2" in msg], [False], on_host)
         self.assertEqual([msg for _, msg in in_tree if "need 2.60.2" in msg], [])
+        self.assertEqual(len([m for _, m in on_host if "pgbackrest.conf: group postgres" in m]), 1, on_host)
+        self.assertEqual([m for _, m in in_tree if "group postgres" in m], [])
 
     def require(self, before: str, after: str, timers: str = "(t.timer)", dry: str = "0", apt_rc: int = 0,
                 plan: str = "", sim_rc: int = 0, cwd: str | None = None):

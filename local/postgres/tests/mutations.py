@@ -410,6 +410,12 @@ MUTATIONS = {
         "    return True, ",
         ["test_installer.PgBackRestReposTest.test_00e_pgbackrest_conf_must_have_the_postgres_group"],
     ),
+    "check-skips-pgbackrest-conf-group": (
+        "lib/qpg/hostcfg.py",
+        "                out.append(_postgres_group_check(path, m.path))\n",
+        "                pass\n",
+        ["test_installer.PgBackRestVersionTest.test_03_check_reads_the_hosts_version_but_not_for_a_staging_tree"],
+    ),
     "check-ignores-unreadable-conf-d-file": (
         "lib/qpg/hostcfg.py",
         "                    if not (_postgres_has(st, 0o4) or (root and st.st_mode & 0o040)):\n",
