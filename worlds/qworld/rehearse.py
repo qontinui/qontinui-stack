@@ -3,7 +3,7 @@
 :func:`rehearse` takes a declaration (``qworld-effect/v2``) and runs, in order:
 
 1. **World.** A world database at the declaration's ``down_revision``, from the committed DDL
-   fixture (``coord/fixtures/<change>.sql``, the default) or from the migrator image (the
+   fixture (``fixtures/<change>.sql`` beside ``declarations/``, the default) or from the migrator image (the
    ``alembic`` lane), then ``truncate_all`` (G-VALUE-FREE).
 2. **Plants, generation, scenarios.** The oracle's witness rows for the declaration's mutants
    (``oracle.build_witnesses``), split into the scenarios the declaration needs: ``W_proceed``
@@ -136,7 +136,7 @@ class RehearsalError(QworldError):
 class Options:
     """What a rehearsal runs with. ``profile`` is a ``qworld-profile/v1`` document (default: the
     prior profile of the world's catalog, built on the fly; it holds no production information).
-    ``fixture`` defaults to ``coord/fixtures/<change>.sql`` next to the declarations; the
+    ``fixture`` defaults to ``fixtures/<change>.sql`` beside the declarations' directory; the
     ``alembic`` lane materializes with ``migrator_image`` instead and applies the declared
     revision through the migrator. ``change`` overrides the change file (default: the
     ``[rehearsal] confirm`` reference, else ``changes/<change>.sql``)."""
@@ -346,7 +346,8 @@ def _file_digest(path: Path | None) -> str | None:
 
 def default_base_dir(decl_path: Path) -> Path:
     """Where a declaration's relative file names resolve: ``coord/`` for a file in
-    ``coord/declarations/`` (CASES.md), else the declaration's own directory."""
+    ``coord/declarations/`` (CASES.md) and ``ahead/`` for one in ``ahead/declarations/``, else the
+    declaration's own directory."""
     decl_path = Path(decl_path).resolve()
     return decl_path.parent.parent if decl_path.parent.name == "declarations" else decl_path.parent
 
@@ -1375,7 +1376,7 @@ def input_paths(decl: fx.Declaration, options: Options) -> list[Path]:
     release, not a few files. Every module of the qworld package (the generator, values, classes,
     profile, oracle, expression language, recipes, and what runs them), the classifier overrides
     and the value patterns (``coord/overrides.toml``, ``coord/patterns.toml``), the schema fixture
-    materialised (the psql lane: ``options.fixture``, else ``coord/fixtures/<change>.sql``; the
+    materialised (the psql lane: ``options.fixture``, else ``fixtures/<change>.sql`` beside ``declarations/``; the
     alembic lane's schema comes from the migrator image, which the record's ``materialized``
     names), a given profile file, and the source file of every recipe the declaration's needs name
     (one from another registry may live outside the package). Absolute paths, sorted."""
