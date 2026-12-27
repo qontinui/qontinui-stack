@@ -390,16 +390,19 @@ host, and `check-record` (`hostcheck.check_record`, `qworld-host-check/v1`) does
 branch and its commit is on it (a commit the host merely serves may be a fork's); the inputs are the world release, its
 HEAD landed; the change's home, and its bytes at its path and head (paths and ids spelled as git spells them: the host
 would resolve another spelling); that the arm, `admissible`, `weight` and `firewall_status` agree; that the change's
-commits are in its head's history and touch its file; the declaration's commit landed, holding the declaration's digest;
-and the clock, read again over the change's history as the HOST tells it, not over the commits the record names. For
-`landing:github` (two repositories only) the declaration's move is in the log and its head holds the declaration's
-commit, and no head either default branch had had by then shows the change: its path in the head's history, or its blob
-in the head's tree. For `ancestry` (one repository only) the declaration's commit shows it no more, and every commit that
-touched the file descends from it. All three anchors are required. `held` exits 0, `refused` 6; a host that does not
-answer exits 2 and is neither. It shows that the anchors are real, not that the rehearsal ran or that `change_head` is
-the head under review: the evidence door runs the one and compares the other. It searches for no near copy, and for the
-change's bytes under another path only in each such head's tree, not through its history: a copy that landed elsewhere
-and was deleted before the declaration landed is the reader's to find (`landing.order`), not this check's.
+commits are in its head's history and one of them introduces its file; the declaration's commit landed, holding the
+declaration's digest, and its text allows the arm (the firewall's own caps: it names no change commit, carries no
+`[rehearsal]`, calls itself nothing lower and has an independent source); and the clock, read again over the change's
+history as the HOST tells it, not over the commits the record names. The histories are fetched with git, commits and
+trees only, by the ids the host's log gives (`host.Host.history`); the REST listing of a path's commits would leave out a
+change a merge undid. For `landing:github` (two repositories only) the declaration's move is in the log and its head
+holds the declaration's commit, and no head either default branch had had by then shows the change in its history: a
+file at its path, its bytes at any path, or a commit the record names as the change's. For `ancestry` (one repository
+only) the history of the declaration's commit shows it no more, and every commit that introduced the file descends from
+it. All three anchors are required. `held` exits 0, `refused` 6; a host that does not answer exits 2 and is neither. It
+shows that the anchors are real, not that the rehearsal ran or that `change_head` is the head under review: the evidence
+door runs the one and compares the other. It searches for no near copy: an edited copy that landed under another path,
+in a commit the record does not name, is the reader's to find (`landing.order`), not this check's.
 
 ## 14. record.py
 

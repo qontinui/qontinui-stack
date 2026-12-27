@@ -95,8 +95,11 @@ here in precedence order, highest first:
 `check-record RECORD` asks github.com whether it holds what a record rests on (the commits its
 declaration, change and world inputs were read at, their bytes, and the clock that ordered them): it
 exits 0 when held, 6 when refused, and 2 when the host did not answer, which is neither. It and
-`--host-landings` read public repositories without a token; for a private one set
-`QWORLD_GITHUB_TOKEN` (else `GH_TOKEN`, `GITHUB_TOKEN`), which is sent to api.github.com alone.
+`--host-landings` read the log of a branch's moves over the REST API, which a busy repository's log
+can take to its hourly limit for a reader without a token: set `QWORLD_GITHUB_TOKEN` (else `GH_TOKEN`,
+`GITHUB_TOKEN`), which a private repository needs anyway and which is sent to github.com and
+api.github.com alone. `check-record` also fetches the two repositories' commits and trees with git into
+a temporary directory.
 
 A Confirmed verdict is capped at Partial, with the reason in the record's `caps`, when a world it
 rests on could not be made, when the change reads its environment (a system catalog,
@@ -597,9 +600,7 @@ The record is cloud_twin-aligned (`qworld/record.py`):
   one without, it was set by hand and shows nothing landed); a CI checkout takes both from the
   host. The record's anchors (`anchors` for the declaration's and the change's checkouts,
   `inputs_basis` for the inputs: each default-branch ref, its commit and the origin URL) are what
-  a consumer of the record checks against the host: the plan's Phase 5 names that work for its
-  evidence door, which checks each record's anchors and inputs_basis against the host before
-  counting it.
+  a consumer of the record checks against the host, with `check-record`, before counting it.
 - The six recorded cases are all `retrospective`: each declaration was written after its change
   shipped and names its commit, and no clock orders them offline. In a `[rehearsal]` case the
   Confirmed subject is a reference written with the declaration, so such a case is at most a

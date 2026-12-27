@@ -59,7 +59,7 @@ def first_landing(repo: str | Path, commit: str, log: BranchLog, present: set[st
     return None
 
 
-def _heads_by(log: BranchLog, until: dt.datetime) -> list[str]:
+def heads_by(log: BranchLog, until: dt.datetime) -> list[str]:
     """Every head the branch had by ``until``, as far as the log shows, oldest first: a head it skips is
     counted from the move before it, and a branch created later counts with the head it was created with
     (what another default branch may have held by then)."""
@@ -179,7 +179,7 @@ def _order(decl: fx.Declaration, top: Path, holders: Sequence[str], change: fw.C
         if log_c.read_at <= first.latest:
             return None, f"{said}; {what}, which is no later: which lands first is not known"
     for (_, log, heads), whose in zip(sides, ("change", "declaration")):
-        lost = [h for h in _heads_by(log, first.latest) if h not in heads]
+        lost = [h for h in heads_by(log, first.latest) if h not in heads]
         if lost:
             block["unseen"][log.repository] = lost
             return None, (f"{said}; {what}; but the {whose}'s checkout does not hold {len(lost)} head(s) "
@@ -188,4 +188,4 @@ def _order(decl: fx.Declaration, top: Path, holders: Sequence[str], change: fw.C
     return "before", f"{said}; {what}"
 
 
-__all__: Sequence[str] = ["Landed", "first_landing", "order"]
+__all__: Sequence[str] = ["Landed", "first_landing", "heads_by", "order"]
