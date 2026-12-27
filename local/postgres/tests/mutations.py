@@ -443,6 +443,13 @@ MUTATIONS = {
         'find "$dest" -maxdepth 0',
         ["test_installer.InstallerTest.test_01h_a_linked_install_directory_is_checked"],
     ),
+    # 2026-12-27: --check does not judge the directories above a link's target.
+    "check-ignores-parents-of-linked-dir": (
+        "install.sh",
+        'if [ -L "$dest" ] && d=',
+        'if false && d=',
+        ["test_installer.InstallerTest.test_01i_a_closed_directory_above_a_linked_install_directory_fails"],
+    ),
     "install-keeps-root-umask": (
         "install.sh",
         "\numask 022\n",

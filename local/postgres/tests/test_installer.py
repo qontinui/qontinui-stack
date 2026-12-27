@@ -89,6 +89,17 @@ class InstallerTest(unittest.TestCase):
         fails = [ln for ln in res.stdout.splitlines() if ln.startswith("FAIL")]
         self.assertTrue(any(needle in ln for ln in fails), f"no FAIL line mentions {needle!r}:\n{res.stdout}")
 
+    def assert_linked_check_passes(self):
+        """Nothing fails but directories above self.tmp, which are the test machine's own."""
+        res = self.check()
+        self.assertIn("SKIP live checks", res.stdout, res.stderr)
+        above, d = set(), os.path.realpath(self.tmp)
+        while d != "/":
+            d = os.path.dirname(d)
+            above.add(f"FAIL postgres cannot pass through {d} to the target of the link /opt/qontinui-pg (chmod o+x it)")
+        fails = [ln for ln in res.stdout.splitlines() if ln.startswith("FAIL") and ln not in above]
+        self.assertEqual(fails, [], res.stdout + res.stderr)
+
     def test_01_staging_install_checks_green(self):
         res = self.check()
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
@@ -178,10 +189,10 @@ class InstallerTest(unittest.TestCase):
     def test_01h_a_linked_install_directory_is_checked(self):
         dest = os.path.join(self.root, "opt/qontinui-pg")
         real = os.path.join(self.tmp, "elsewhere")
+        os.chmod(self.tmp, 0o755)  # mkdtemp makes it 0700, and it is above the link's target
         os.rename(dest, real)
         os.symlink(real, dest)
-        res = self.check()
-        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assert_linked_check_passes()
         for name in ("", "lib/qpg/hostcfg.py"):
             with self.subTest(name or "the install directory"):
                 path = os.path.join(real, name).rstrip("/")
@@ -189,6 +200,21 @@ class InstallerTest(unittest.TestCase):
                 os.chmod(path, was & 0o750)
                 self.assert_check_fails(f"postgres cannot read {os.path.join(dest, name).rstrip('/')}")
                 os.chmod(path, was)
+
+    def test_01i_a_closed_directory_above_a_linked_install_directory_fails(self):
+        dest = os.path.join(self.root, "opt/qontinui-pg")
+        outer = os.path.join(self.tmp, "outer")
+        os.makedirs(os.path.join(outer, "inner"))
+        real = os.path.join(outer, "inner/qpg")
+        os.rename(dest, real)
+        os.symlink(real, dest)
+        os.chmod(self.tmp, 0o755)
+        self.assert_linked_check_passes()
+        for closed in (outer, os.path.join(outer, "inner")):
+            with self.subTest(closed):
+                os.chmod(closed, 0o750)
+                self.assert_check_fails(f"postgres cannot pass through {os.path.realpath(closed)} to the target")
+                os.chmod(closed, 0o755)
 
     def test_02_non_tls_for_another_role_fails(self):
         self.edit(self.hba, lambda t: t.replace(

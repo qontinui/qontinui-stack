@@ -217,6 +217,15 @@ check_code() {
       echo "FAIL postgres cannot pass through /$d (chmod o+x it)"; rc=1
     fi
   done
+  # If /opt/qontinui-pg is a link, also those above its target.
+  if [ -L "$dest" ] && d="$(readlink -f "$dest")"; then
+    while [ "$d" != / ]; do
+      d="$(dirname "$d")"
+      if [ -n "$(find "$d" -maxdepth 0 ! -perm -001 2>/dev/null)" ]; then
+        echo "FAIL postgres cannot pass through $d to the target of the link /opt/qontinui-pg (chmod o+x it)"; rc=1
+      fi
+    done
+  fi
   # The exact mode: the units run it as postgres, and `test -x` under root is
   # true with any one execute bit.
   if [ "$(stat -c %a "$dest/qontinui-pg" 2>/dev/null)" != 755 ]; then echo "FAIL /opt/qontinui-pg/qontinui-pg is not mode 755 (re-run install.sh)"; rc=1; fi
