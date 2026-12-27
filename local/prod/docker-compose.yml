@@ -92,6 +92,18 @@ services:
       # (environment: overrides env_file:). Keep it equal to qontinui-coord's
       # DEFAULT_MAX_INFLIGHT_PER_DEVICE (spawn_admission.rs).
       COORD_AUTODISPATCH_MAX_INFLIGHT_PER_DEVICE: "6"
+      # How long coord waits for a merge candidate's CI, per repo, and the hard
+      # cap over it. runner 12600 -> 15600 and web 2700 -> 14400 are the p90
+      # candidate walls of 2026-12-13 to 2026-12-27; the older values ended
+      # candidates whose CI had not finished (plan
+      # 2026-12-03-merge-ci-timeout-is-below-the-candidate-envelope-p90).
+      # coord.env still carries the older pair. Change the two together: coord
+      # drops an entry at or above the cap, and the cap keeps 25% headroom over
+      # the largest entry (scripts/tests/test_prod_coord_ci_timeouts.py). Keep
+      # them equal to qontinui-coord's deploy/taskdef.json, which coord's own
+      # tests read and no deploy does.
+      COORD_MERGE_CI_TIMEOUT_BY_REPO: "qontinui/qontinui-runner=15600,qontinui/qontinui-web=14400,qontinui/qontinui-claude-config=3600,qontinui/qontinui-coord=10800"
+      COORD_MERGE_CANDIDATE_CI_HARD_CAP_SECS: "19500"
       # coord's three private keys are FILES, never environment values: any env
       # print of the container (docker inspect, /proc/<pid>/environ, a crash
       # dump) used to print them (coord findings 0f7c4890, 6b4e87c6). coord
