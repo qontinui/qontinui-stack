@@ -65,7 +65,7 @@ class Hub:
         return sha
 
     def git(self, name: str, *args: str) -> subprocess.CompletedProcess[bytes]:
-        return subprocess.run(["git", "-C", str(self.repos[name].dir), *args], capture_output=True)
+        return subprocess.run(["git", f"--git-dir={self.repos[name].dir}/.git", *args], capture_output=True)
 
     def __call__(self, url: str, headers: Mapping[str, str]) -> host.Answer:
         self.asked.append((url, dict(headers)))
@@ -320,6 +320,27 @@ class LandingOrderTests(Pair):
         self.assertIn("the branch was created with it", result["landing"]["why"])
         self.assertIsNone(result["landing"]["change"]["earliest"])
 
+    def recreated(self) -> str:
+        """The default branch is deleted at T1; the change lands on the one that stands in for it; the
+        declaration lands at T2; the branch is created again at T3 from the stand-in."""
+        self.hub.move(COORD, host.ZERO, T1, kind="branch_deletion", fetched=False)
+        self.hub.move(STACK, self.declare(), T2)
+        return self.hub.move(COORD, self.change(), T3, kind="branch_creation")
+
+    def test_a_branch_created_again_with_the_change_does_not_say_when_it_landed(self) -> None:
+        """Review round 3, finding 1."""
+        self.recreated()
+        result = self.judge()
+        self.assertEqual(self.arm(result), UNORDERED, F.evidence(result))
+        self.assertIsNone(result["landing"]["change"]["earliest"])
+
+    def test_a_branch_created_again_without_the_change_costs_nothing(self) -> None:
+        self.hub.move(COORD, host.ZERO, T1, kind="branch_deletion", fetched=False)
+        self.hub.move(STACK, self.declare(), T2)
+        self.hub.move(COORD, self.base_c, T3, kind="branch_creation")
+        self.hub.move(COORD, self.change(), T4)
+        self.assertEqual(self.arm(self.judge()), TEMPORAL)
+
     def test_a_shallow_checkout_orders_nothing(self) -> None:
         self.hub.move(STACK, self.declare(), T1)
         self.hub.move(COORD, self.change(), T2)
@@ -435,8 +456,15 @@ class HostTests(Pair):
         def another_branch() -> None:
             self.hub.moves[COORD][1]["ref"] = "refs/heads/feature"
 
-        for spoil, why in ((dropped, "does not start with"), (backwards, "not in the order"),
-                           (lagging, "does not name its head"), (another_branch, "not a move of that branch")):
+        def lagging_behind_a_force_push() -> None:
+            """Review round 3, finding 5: the branch is back at a head the log has, by a move it has not."""
+            log = self.hub.moves[COORD]
+            log.append({**log[-1], "id": 1, "timestamp": T3, "after": self.base_c})
+            self.hub.answers[f"/repos/{COORD}/git/ref/heads/main"] = self.hub.reply(
+                {"ref": "refs/heads/main", "object": {"sha": log[1]["after"]}})
+
+        for spoil, why in ((lagging_behind_a_force_push, "does not end at"), (dropped, "does not start with"), (backwards, "not in the order"),
+                           (lagging, "does not end at its head"), (another_branch, "not a move of that branch")):
             with self.subTest(spoil.__name__):
                 self.setUp()
                 self.hub.move(COORD, self.change(), T1)
@@ -549,13 +577,15 @@ class HostTests(Pair):
 
     def test_the_token_reaches_git_by_the_environment_for_github_alone(self) -> None:
         asked = self.hub.host(GH_TOKEN="spare-token")
-        with mock.patch.object(host.subprocess, "run", side_effect=OSError) as run, self.assertRaises(host.HostError):
+        with (mock.patch.object(host.subprocess, "run", side_effect=OSError) as run,
+              mock.patch.dict("os.environ", {"SSH_ASKPASS": "/bin/helper"}), self.assertRaises(host.HostError)):
             asked._git(".", "fetch", "x")
         (argv,), env = run.call_args.args, run.call_args.kwargs["env"]
         keys = {env[f"GIT_CONFIG_KEY_{i}"]: env[f"GIT_CONFIG_VALUE_{i}"] for i in range(int(env["GIT_CONFIG_COUNT"]))}
         basic = base64.b64encode(b"x-access-token:spare-token").decode()
         self.assertEqual(keys["http.https://github.com/.extraHeader"], f"Authorization: Basic {basic}")
         self.assertEqual(keys["http.followRedirects"], "false")
+        self.assertNotIn("SSH_ASKPASS", env)
         self.assertFalse([a for a in argv if basic in a or "spare-token" in a])
 
     def test_a_reader_that_sees_only_the_name_never_hears_a_no(self) -> None:
@@ -605,7 +635,7 @@ class CheckRecordTests(Pair):
         self.assertEqual({row["check"] for row in result["checks"]},
                          {"record", "arm", "clock", "change", "change_commits", "declaration", "declaration.landed",
                           "declaration.arm", "clock.repositories", "landing.declaration", "landing.change",
-                          "inputs_basis.home", "inputs_basis.head", "anchors.change.home"}
+                          "inputs_basis.home", "inputs_basis.head", "anchors.change.home", "declaration.home"}
                          | {f"{a}.{b}" for a in ("anchors.declaration", "anchors.change", "inputs_basis")
                             for b in ("ref", "ref_commit")})
         self.assertEqual((result["format"], result["record"]), (hostcheck.FORMAT, record.digest(self.doc)))
@@ -632,6 +662,8 @@ class CheckRecordTests(Pair):
             "a declaration commit without its bytes": (("declaration_commit",), self.base_d, "declaration"),
             "another commit in the landing block": (("landing", "declaration", "commit"), self.base_d,
                                                     "landing.declaration"),
+            "an origin with a space": (("anchors", "change", "origin_url"), "https://github.com/a b/c", "anchors.change"),
+            "the other order": (("landing", "order"), "after", "landing.declaration"),
             "a clock the caller supplied": (("clock",), "landing:file", "clock"),
             "a move the log does not have": (("landing", "declaration", "move", "at"), "2026-05-02T00:00:00+00:00",
                                              "landing.declaration"),
@@ -705,7 +737,8 @@ class CheckRecordTests(Pair):
                            ("has only the change's docstring", F.text().replace(source, 'authored_from = "revision docstring"')),
                            ("no declaration", "x = 1\n")):
             with self.subTest(name):
-                self.assertEqual(self.refused(self.redeclared(text)), {"declaration.arm"})
+                self.assertEqual(self.refused(self.redeclared(text)),
+                                 {"declaration.home" if name == "no declaration" else "declaration.arm"})
         self.assertEqual(self.refused(self.redeclared(F.text() + "# more\n")), set())
 
     def redeclared(self, text: str) -> dict:
@@ -763,7 +796,8 @@ class CheckRecordTests(Pair):
         """Review round 1, A10."""
         for fields in ({"independence": "none"}, {"independence": "certain"}, {"independence": ["temporal"]},
                        {"weight": 0.5}, {"weight": True}, {"admissible": False}, {"admissible": 1},
-                       {"independence": "retrospective"}, {"independence": "none", "clock": "none"}):
+                       {"independence": "retrospective"}, {"independence": "none", "clock": "none"},
+                       {"session": {**self.doc["firewall"]["session"], "inputs": "shared"}}, {"session": None}):
             with self.subTest(fields):
                 self.assertIn("arm", self.refused(self.forged(**fields)))
         doc = self.forged()
@@ -828,6 +862,96 @@ class CheckRecordTests(Pair):
         self.hub.move(COORD, self.c, T2)
         self.assertEqual(self.refused(self.doc), {"landing.change"})
 
+    def test_a_branch_created_again_with_the_change_is_refused(self) -> None:
+        """Review round 3, finding 1."""
+        doc = self.forged()
+        self.hub.moves[COORD] = self.hub.moves[COORD][:1]
+        self.hub.move(COORD, host.ZERO, T0, kind="branch_deletion", fetched=False)
+        self.hub.move(COORD, self.c, T2, kind="branch_creation")
+        self.assertEqual(self.refused(doc), {"landing.change"})
+
+    def test_a_copy_in_another_home_is_refused(self) -> None:
+        """Review round 3, finding 3: the declaration's lane lives in one repository; its copy in another
+        landed late."""
+        web = self.hub.add(WEB, F.Repo(self, origin=F.COORD_ORIGIN.replace("coord", "web")))
+        self.hub.move(WEB, web.write("README", "web\n", F.OTHER), T0)
+        late = self.hub.move(WEB, web.write(self.PATH, F.CHANGE_SQL, F.CHANGER), T4)
+        doc = self.forged(change_home=WEB, change_head=late, change_commits=[late], change_commit=late)
+        doc["firewall"]["anchors"]["change"].update(origin_url=f"https://github.com/{WEB}", ref_commit=late)
+        self.assertEqual(self.refused(doc), {"declaration.home"})
+
+    def test_anything_at_the_changes_path_is_the_change(self) -> None:
+        """Review round 3, finding 4: an empty file or a symbolic link stood at the path first."""
+        for name in ("empty", "link"):
+            with self.subTest(name):
+                self.setUp()
+                self.coord.git("checkout", "-q", "-B", "main", self.base_c)
+                if name == "empty":
+                    early = self.coord.write(self.PATH, "", F.OTHER)
+                else:
+                    self.coord.write("staged/v1.txt", F.OLD_REV, F.OTHER)
+                    (self.coord.dir / self.PATH).parent.mkdir(exist_ok=True)
+                    (self.coord.dir / self.PATH).symlink_to("../staged/v1.txt")
+                    early = self.coord.write("NOTES", "linked\n", F.OTHER)
+                self.coord.git("rm", "-q", self.PATH)
+                gone = self.coord.write("NOTES", "gone\n", F.OTHER)
+                self.assertEqual(self.refused(self.again([(early, T1, "push"), (gone, T2, "push")])), {"landing.change"})
+
+    def test_another_empty_file_is_not_an_empty_change(self) -> None:
+        self.coord.git("checkout", "-q", "-B", "main", self.base_c)
+        empty = self.coord.write("pkg/__init__.py", "", F.OTHER)
+        doc = self.again([(empty, T1, "push")])
+        again = self.hub.move(COORD, self.coord.write(self.PATH, "", F.CHANGER), T4)
+        doc["firewall"].update(change_head=again, change_commits=[again], change_blob=host.blob_id(b""))
+        self.assertEqual(self.refused(doc), set())
+
+    def test_a_declaration_forced_off_and_landed_again_is_held(self) -> None:
+        """Review round 3, finding 6: the reader names the commit that landed first, which a force push
+        took off the branch; the host's log still says that it landed."""
+        self.stack.git("branch", "kept", self.d)
+        self.stack.git("checkout", "-q", "-B", "main", self.base_d)
+        self.hub.move(STACK, self.base_d, T2, kind="force_push")
+        self.stack.write("NOTES", "again\n", F.OTHER)
+        self.hub.move(STACK, self.stack.write("d.effect.toml", F.text(), F.AUTHOR), T3)
+        self.hub.moves[COORD][-1]["timestamp"] = T4
+        fire = self.judge(inputs_basis=self.doc["firewall"]["inputs_basis"])
+        self.assertEqual((fire["independence"], fire["declaration_commit"]), ("temporal", self.d), F.evidence(fire))
+        tip = self.hub.moves[STACK][-1]["after"]
+        fire["inputs_basis"]["ref_commit"] = tip
+        doc = {**copy.deepcopy(self.doc), "firewall": json.loads(json.dumps(fire))}
+        self.assertEqual(self.refused(doc), set())
+        doc["firewall"]["landing"]["declaration"]["commit"] = tip
+        self.assertEqual(self.refused(doc), {"declaration.landed"})
+
+    def one_repository(self, early: list[tuple[str, str, str]], at: str) -> dict:
+        """A record in the change's repository alone: the moves ``early``, then the declaration on ``at``,
+        then the change on it, as the one commit the record names."""
+        self.hub.moves[COORD] = self.hub.moves[COORD][:1]
+        for sha, when, kind in early:
+            self.hub.move(COORD, sha, when, kind=kind)
+        self.coord.git("checkout", "-q", "-B", "work", at)
+        d = self.coord.write("d.effect.toml", F.text(), F.AUTHOR)
+        self.coord.git("checkout", "-q", "-B", "main", early[-1][0])
+        self.coord.git("merge", "-q", "--no-edit", d)
+        self.hub.move(COORD, self.coord.git("rev-parse", "HEAD"), T3)
+        self.coord.git("checkout", "-q", d)
+        return self.by_ancestry(d, self.change(), self.PATH)
+
+    def test_a_change_the_declaration_merged_beside_is_refused_by_ancestry(self) -> None:
+        """Review round 3, findings 2 and 7: the histories of the declaration and of the head the record
+        names show nothing; the branch the declaration landed on had had the change."""
+        self.assertEqual(self.refused(self.one_repository([(self.c, T2, "push")], self.base_c)), {"ancestry"})
+        forced = [(self.c, T1, "push"), (self.base_c, T2, "force_push")]
+        self.assertEqual(self.refused(self.one_repository(forced, self.base_c)), {"ancestry"})
+        self.assertEqual(self.refused(self.one_repository([(self.base_c, T2, "push")], self.base_c)), set())
+
+    def test_the_callers_git_environment_changes_nothing(self) -> None:
+        """Review round 3: a git hook's environment names another repository."""
+        reader = self.hub.host()
+        with mock.patch.dict("os.environ", {"GIT_DIR": str(self.stack.dir / ".git"), "GIT_INDEX_FILE": "/nowhere"}):
+            result = hostcheck.check_record(self.doc, reader)
+        self.assertEqual(result["verdict"], "held", result["checks"])
+
     def test_a_declaration_with_other_bytes_is_refused(self) -> None:
         doc = copy.deepcopy(self.doc)
         doc["declaration"]["sha256"] = "sha256:" + "0" * 64
@@ -882,7 +1006,12 @@ class CheckRecordTests(Pair):
         d = self.coord.write("d.effect.toml", F.text(), F.AUTHOR)
         self.coord.git("merge", "-q", "--no-edit", "side")
         merged = self.coord.write("beside.sql", F.OLD_REV + "-- edited\n", F.CHANGER)
-        self.assertEqual(self.refused(self.by_ancestry(d, merged, "beside.sql")), {"ancestry"})
+        doc = self.by_ancestry(d, merged, "beside.sql")
+        self.assertEqual(self.refused(doc), {"ancestry"})
+        # the same when the declaration had landed before that merge did
+        self.hub.moves[COORD].insert(-1, {**self.hub.moves[COORD][-1], "id": 1, "after": d})
+        self.hub.moves[COORD][-1].update(before=d, timestamp=T4)
+        self.assertEqual(self.refused(doc), {"ancestry"})
 
     def test_an_unverifiable_record_has_nothing_to_hold(self) -> None:
         doc = json.loads(json.dumps(record.rehearsal_record(R.world(), None, scenarios=[], change="x",

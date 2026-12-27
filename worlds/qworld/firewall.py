@@ -280,16 +280,22 @@ def normalise_session(text: str) -> str:
 # --------------------------------------------------------------------------------------------
 
 
+#: What makes git read another repository than the one ``-C`` names.
+_GIT_REPOSITORY_ENV = {"GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_NAMESPACE", "GIT_PREFIX",
+                       "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"}
+
+
 def _git_raw(repo: str | Path, *args: str, stdin: bytes | None = None,
              env: Mapping[str, str] | None = None) -> tuple[int, bytes]:
     """git in ``repo``; every path is literal (no glob or ``:(...)`` magic in a file's name).
     ``env`` adds variables to git's environment (:func:`near_copies`' temporary index and object
-    directory)."""
+    directory); a repository the caller's own environment names (a git hook's does) is not read."""
+    clean = {k: v for k, v in os.environ.items() if k not in _GIT_REPOSITORY_ENV}
     try:
         proc = subprocess.run(["git", "--literal-pathspecs", "-c", "log.showSignature=false", "-C", str(repo), *args],
                               capture_output=True, timeout=120, input=stdin,
                               stdin=subprocess.DEVNULL if stdin is None else None,
-                              env=None if env is None else {**os.environ, **env})
+                              env={**clean, **(env or {})})
     except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
         raise FirewallError(f"git is not usable for {repo}: {exc}") from None
     return proc.returncode, proc.stdout
@@ -783,7 +789,7 @@ class NearCopy:
 
 
 def introductions(repo: str | Path, suffix: str | None = None,
-                  also: Sequence[str] = ()) -> list[tuple[str, str, str]] | None:
+                  also: Sequence[str] = (), *, every: bool = False) -> list[tuple[str, str, str]] | None:
     """Every file a commit reachable from any ref of ``repo``, or from a commit of ``also``, INTRODUCES, as ``(commit, path,
     blob)``: a regular file of the commit's tree at a path whose blob in a parent's tree is not that
     one. One pass of ``git log --all --root --diff-merges=separate --no-renames --raw`` (statuses A,
@@ -791,7 +797,8 @@ def introductions(repo: str | Path, suffix: str | None = None,
     ``-m`` means unless a user's ``log.diffMerges`` says otherwise; this spelling ignores that
     setting), and a moved file is introduced at its new path. With ``suffix`` (the change's, such as
     ``.py``) only the paths that end with it; without one, every file. The empty blob is left out:
-    every empty file holds it. A path is git's bytes, decoded with ``surrogateescape`` (one that is
+    every empty file holds it. With ``every``, it is kept, and so is what is no regular file (a symbolic
+    link, a submodule). A path is git's bytes, decoded with ``surrogateescape`` (one that is
     not UTF-8 keeps its bytes; evidence shows it with :func:`_shown`). None when git cannot list
     them (a timeout included)."""
     try:
@@ -820,8 +827,8 @@ def introductions(repo: str | Path, suffix: str | None = None,
                 return None
             path, i = tokens[i + 1], i + 2
             _, mode, old, new, status = meta
-            if (status[:1] in (b"A", b"M", b"T") and mode in _REGULAR_FILE_MODES and new != old
-                    and (tail is None or path.endswith(tail)) and new.decode("ascii") != empty):
+            if (status[:1] in (b"A", b"M", b"T") and new != old and (tail is None or path.endswith(tail))
+                    and (every or (mode in _REGULAR_FILE_MODES and new.decode("ascii") != empty))):
                 found[(commit, path.decode("utf-8", "surrogateescape"), new.decode("ascii"))] = None
             continue
         text = token.decode("ascii", "replace")
