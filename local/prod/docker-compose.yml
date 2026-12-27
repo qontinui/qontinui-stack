@@ -114,6 +114,14 @@ services:
       # watchers when coord moved to Nilan. Outside ECS it makes no AWS call: it
       # reads coord's own process and database. environment: overrides env_file:.
       QONTINUI_COORD_CONFIG_OBSERVER_ENABLED: "1"
+      # Two checks are off because all they do is `docker inspect`: coord gets no
+      # docker socket here, and this stack does not run the containers they look
+      # for (qontinui-canonical-alembic-status, qontinui-canonical-nats-1..3).
+      # Both are on by default in coord. Read the migration state with
+      # coord_query_migration_state; a failed migration fails its deploy, which
+      # logs migrate-failed in deploys.log.
+      QONTINUI_COORD_ALEMBIC_STATUS_ENABLED: "0"
+      QONTINUI_COORD_NATS_HEALTH_ENABLED: "0"
       # coord's three private keys are FILES, never environment values: any env
       # print of the container (docker inspect, /proc/<pid>/environ, a crash
       # dump) used to print them (coord findings 0f7c4890, 6b4e87c6). coord

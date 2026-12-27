@@ -429,6 +429,13 @@ systemctl start qontinui-prod-deploy-runner@{coord,web,stack}.service
   check of its own switches: `docker-compose.yml` sets
   `QONTINUI_COORD_CONFIG_OBSERVER_ENABLED` to `1`, and outside ECS it makes no
   AWS call.
+- **coord's `alembic_status_watcher` and `jetstream_health_watcher` are
+  switched off** in `docker-compose.yml` (`QONTINUI_COORD_ALEMBIC_STATUS_ENABLED`
+  and `QONTINUI_COORD_NATS_HEALTH_ENABLED` are `0`). All they do is
+  `docker inspect`: coord's container has no docker socket, and this stack does
+  not run the containers they look for. Read the migration state with
+  `coord_query_migration_state`; a failed migration fails its deploy and leaves
+  a `migrate-failed` line in `/data/prod/logs/deploys.log`.
 - **web's `REDIS_URL` points at Nilan's local Redis, db 1** (coord uses db 0
   on the same server). Upstash is no longer used: operator decision
   2026-12-17, no external services. Two consequences: Redis keeps nothing
