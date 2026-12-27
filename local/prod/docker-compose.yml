@@ -166,6 +166,13 @@ services:
     image: qontinui-prod-web:${WEB_TAG:?}
     container_name: qontinui-prod-web
     env_file: [/data/prod/secrets/web.env]
+    # web may hold 2000 Redis subscription sockets on top of its client sockets.
+    # Set here because the Docker daemon's default differs between hosts and
+    # versions, down to 1024.
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
     # Three values the retired Terraform task definition declared that web.env
     # does not carry, set here so they are pinned in git (environment:
     # overrides env_file:).
