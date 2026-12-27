@@ -200,10 +200,15 @@ def _parser() -> argparse.ArgumentParser:
                      help="qworld-landings/v1 JSON: when commits (full 40-hex ids) first landed on their repository's "
                           "default branch. A CLAIM, recorded and never a clock: it orders no pair, either way, since "
                           "the order of first landing counts only as coord's mirror or the repository host records "
-                          "it and this release reads neither. The firewall records what the file says as the "
+                          "it (--host-landings reads the host). The firewall records what the file says as the "
                           "landing claim (clock landing:file, the file's path, sha256 and claimed_source), so a pair "
                           "in two repositories reads retrospective when the declaration names its change commit, "
                           "else none (exit 6). Author and committer dates are never a clock")
+    reh.add_argument("--host-landings", action="store_true",
+                     help="for a declaration and a change in two repositories, ask github.com for its own log of each "
+                          "default branch's moves and order the pair by first landing (clock landing:github; the "
+                          "record's landing block says what the log showed). Public repositories need no token; for a "
+                          "private one set QWORLD_GITHUB_TOKEN (else GH_TOKEN, GITHUB_TOKEN). No answer orders nothing")
     reh.add_argument("--inputs-repo", type=Path,
                      help="a full-history checkout whose top level holds worlds/, whose origin remote names "
                           "qontinui/qontinui-stack on github.com (the world release's own repository), and whose "
@@ -254,6 +259,17 @@ def _parser() -> argparse.ArgumentParser:
     probe.add_argument("--sql-out", type=Path, help="write the compiled statement here")
     _world_options(probe)
     _server_options(probe)
+
+    check = sub.add_parser(
+        "check-record", help="check a rehearsal record's anchors against github.com (exit 6 when refused)",
+        description="Ask the repository host whether it holds what a rehearsal record rests on: the default-branch "
+                    "commits its declaration, change and world inputs were read at, the bytes of the declaration and "
+                    "the change, and the clock that ordered them. Prints qworld-host-check/v1 JSON. Exit codes: 0 "
+                    "held; 6 refused, the host says no to at least one; 2 usage, or the host did not answer (UNKNOWN, "
+                    "neither held nor refused). A private repository needs QWORLD_GITHUB_TOKEN (else GH_TOKEN, "
+                    "GITHUB_TOKEN).")
+    check.add_argument("record", type=Path)
+    check.add_argument("--out", type=Path, help="write the check here (default stdout)")
     return parser
 
 
@@ -368,6 +384,7 @@ def _rehearse(args: argparse.Namespace) -> int:
                   file=sys.stderr)
             return EXIT_USAGE
     from . import firewall as firewall_mod
+    from . import host as host_mod
 
     try:
         landings = firewall_mod.load_landings(args.landings) if args.landings is not None else None
@@ -398,7 +415,8 @@ def _rehearse(args: argparse.Namespace) -> int:
                                  mutants=not args.no_mutants, probe=args.probe,
                                  lane="alembic" if args.alembic else "psql", migrator_image=args.migrator_image,
                                  change_repo=args.change_repo, change_commit=args.change_commit,
-                                 change_path=args.change_path, landings=landings, inputs_repo=args.inputs_repo)
+                                 change_path=args.change_path, landings=landings, inputs_repo=args.inputs_repo,
+                                 host=host_mod.Host() if args.host_landings else None)
         if args.declaration is None:
             result = rh.unverifiable_record(psql, args.fixture, args.change, opts)
         else:
@@ -514,8 +532,29 @@ def _probe(args: argparse.Namespace) -> int:
     return 0
 
 
+def _check_record(args: argparse.Namespace) -> int:
+    from .host import Host
+    from .hostcheck import EXIT_REFUSED, check_record
+
+    try:
+        record = json.loads(args.record.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        print(f"qworld check-record: {args.record}: not JSON: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    if not isinstance(record, dict):
+        print(f"qworld check-record: {args.record}: not a record", file=sys.stderr)
+        return EXIT_USAGE
+    result = check_record(record, Host())
+    _write_json(result, args.out)
+    for row in result["checks"]:
+        if not row["ok"]:
+            print(f"qworld check-record: refused: {row['check']}: {row['why']}", file=sys.stderr)
+    print(f"qworld check-record: {result['verdict']}, {len(result['checks'])} check(s)", file=sys.stderr)
+    return 0 if result["verdict"] == "held" else EXIT_REFUSED
+
+
 VERBS = {"catalog": _catalog, "build": _build, "rehearse": _rehearse, "profile": _profile,
-         "validate-profile": _validate_profile, "probe": _probe}
+         "validate-profile": _validate_profile, "probe": _probe, "check-record": _check_record}
 
 
 def _left_behind(exc: BaseException) -> str:

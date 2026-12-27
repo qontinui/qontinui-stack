@@ -92,6 +92,12 @@ here in precedence order, highest first:
 | 7 | Confirmed, but the firewall admits the rehearsal only as a demonstration (weight 0, a `retrospective` declaration): not evidence about the change |
 | 0 | otherwise |
 
+`check-record RECORD` asks github.com whether it holds what a record rests on (the commits its
+declaration, change and world inputs were read at, their bytes, and the clock that ordered them): it
+exits 0 when held, 6 when refused, and 2 when the host did not answer, which is neither. It and
+`--host-landings` read public repositories without a token; for a private one set
+`QWORLD_GITHUB_TOKEN` (else `GH_TOKEN`, `GITHUB_TOKEN`), which is sent to api.github.com alone.
+
 A Confirmed verdict is capped at Partial, with the reason in the record's `caps`, when a world it
 rests on could not be made, when the change reads its environment (a system catalog,
 `information_schema` view or column, or function other than those describing the schema a world
@@ -514,7 +520,7 @@ The record is cloud_twin-aligned (`qworld/record.py`):
 - The firewall (DESIGN.md §13, as corrected by the vetted plan) computes the declaration's arm
   from a clock the change's author does not set, never from a date:
   - `temporal`: a commit holding the declaration's exact bytes came first. In one repository (the
-    only pairs this release orders, so only when the declaration's file lives in the change's
+    only pairs ancestry orders, so only when the declaration's file lives in the change's
     home: the declaration's `home`, else its lane's only home) it is on the default branch (`origin/HEAD`, else `origin/main` or `origin/master`,
     beside an `origin` remote), it is an ancestor of every commit of the change, every commit that
     adds the change's file or holds a version of the change's bytes descends from it, and every commit
@@ -526,11 +532,15 @@ The record is cloud_twin-aligned (`qworld/record.py`):
     declaration committed with its change, or with a draft of it, is not before it; when no commit
     holding the declaration's digest admits, a commit that introduced a near copy at or before one
     of them orders the declaration after the change. Across two repositories the clock is the order of first landing as
-    coord's mirror or the repository host records it, and this release reads neither: `--landings`
+    coord's mirror or the repository host records it. `--host-landings` reads the host's: github.com's
+    own log of each default branch's moves, whose times the server sets (clock `landing:github`; the
+    record's `landing` keeps both moves). The declaration must have landed strictly before every version
+    of the change that landed, or while none had; no answer, or one that does not settle it, orders
+    nothing. `--landings`
     data is the caller's word and orders nothing, either way. The record keeps what it says as
     `landing_claim` (the declaration's first landing against the change's, or a change not yet
     landed, and a near copy found in the change repository's tree as it stood then), with the
-    file's path, sha256 and `claimed_source`, and such a pair is `retrospective` when the
+    file's path, sha256 and `claimed_source`, and a pair no clock orders is `retrospective` when the
     declaration names its change's commit, else `none` (exit 6). A declaration that names its
     change's commit in its own text was written after it and is at most `retrospective`.
   - `retrospective`: a clock orders the declaration after the change, or none orders the pair and
