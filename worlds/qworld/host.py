@@ -23,6 +23,7 @@ import binascii
 import datetime as dt
 import email.utils
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -39,7 +40,7 @@ API = "https://api.github.com"
 CLOCK = "landing:github"
 TOKEN_ENV = ("QWORLD_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN")
 PAGE = 100
-#: A bound on one listing (100,000 moves): past it the log is UNKNOWN, never cut short.
+#: A bound on one listing, far past any branch's log: past it the log is UNKNOWN, never cut short.
 MAX_PAGES = 1000
 ZERO = "0" * 40
 _REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
@@ -107,8 +108,9 @@ def _https(url: str, headers: Mapping[str, str], timeout: float = 60.0) -> Answe
     except urllib.error.HTTPError as exc:
         with exc:
             return Answer(exc.code, {k.lower(): v for k, v in exc.headers.items()}, exc.read())
-    except (OSError, ValueError) as exc:  # URLError and a timeout are OSErrors
-        raise HostError(f"no answer from {API}: {getattr(exc, 'reason', exc)}") from None
+    except (OSError, ValueError, http.client.HTTPException) as exc:  # URLError and a timeout are OSErrors
+        # the kind alone: a ValueError quotes the header it refuses, which may be the token's
+        raise HostError(f"no answer from {API} ({type(exc).__name__})") from None
 
 
 def _instant(text: Any) -> dt.datetime:
@@ -128,7 +130,11 @@ class Host:
     def __init__(self, fetch: Fetch | None = None, *, environ: Mapping[str, str] | None = None) -> None:
         env = os.environ if environ is None else environ
         self._fetch: Fetch = fetch or _https
-        self._token = next((env[name] for name in TOKEN_ENV if env.get(name)), None)
+        name = next((name for name in TOKEN_ENV if env.get(name, "").strip()), None)
+        self._token = env[name].strip() if name is not None else None
+        if self._token is not None and not re.fullmatch(r"[!-~]+", self._token):
+            raise HostError(f"${name} is not a token: it holds a space or a control character")
+        self._readable: set[str] = set()
         self._logs: dict[str, BranchLog] = {}
         self._branches: dict[str, str] = {}
 
@@ -192,7 +198,7 @@ class Host:
         answer = self._get(f"/repos/{repository}/git/ref/heads/{urllib.parse.quote(branch)}")
         doc = self._json(answer, what)
         obj = doc.get("object") if isinstance(doc, dict) else None
-        if doc.get("ref") != f"refs/heads/{branch}" or not isinstance(obj, dict) or not _SHA.fullmatch(str(obj.get("sha"))):
+        if not isinstance(doc, dict) or doc.get("ref") != f"refs/heads/{branch}" or not isinstance(obj, dict) or not _SHA.fullmatch(str(obj.get("sha"))):
             raise HostError(f"{what}: the host answered for another ref")
         tip = obj["sha"]
         try:
@@ -232,6 +238,36 @@ class Host:
             raise HostError(f"the log of {what}: an entry that is not a move of that branch")
         return Move(row["id"], row["before"], row["after"], _instant(row.get("timestamp")), row["activity_type"])
 
+    def _absent(self, repository: str) -> None:
+        """The host's "not found" is a no only from a repository whose CONTENTS this reader can read: its default
+        branch's head is asked for, under the same permission as every commit, tree and file. Anything
+        else raises: UNKNOWN."""
+        if repository not in self._readable:
+            branch = self.default_branch(repository)
+            self._json(self._get(f"/repos/{repository}/git/ref/heads/{urllib.parse.quote(branch)}"),
+                       f"the default branch of {repository}")
+            self._readable.add(repository)
+
+    def path_commits(self, repository: str, head: str, path: str) -> list[str]:
+        """The commits in the history of ``head`` that touched ``path``, newest first: a file deleted
+        since is still told of. More than one page is UNKNOWN."""
+        what = f"the history of {path} in {repository} {head[:12]}"
+        answer = self._get(f"/repos/{self._named(repository)}/commits",
+                           {"sha": self._commit(head), "path": self._path(path), "per_page": PAGE})
+        rows = self._json(answer, what)
+        if not isinstance(rows, list) or not all(isinstance(r, dict) and _SHA.fullmatch(str(r.get("sha"))) for r in rows):
+            raise HostError(f"{what}: not a list of commits")
+        if _NEXT.search(answer.headers.get("link", "")):
+            raise HostError(f"{what}: more than {PAGE} commits")
+        return [r["sha"] for r in rows]
+
+    @staticmethod
+    def _path(path: str) -> str:
+        """``path`` as git spells it. The host resolves dot segments, even into another repository."""
+        if not plain_path(path):
+            raise HostError(f"{path!r} is not a path in a repository")
+        return path
+
     def contains(self, repository: str, head: str, commit: str) -> bool:
         """Whether ``head`` (a full commit id, or a branch name) is ``commit`` or descends from it. A
         commit the host merely serves is not enough: it serves a fork's commits under the parent's
@@ -242,7 +278,7 @@ class Host:
         answer = self._get(f"/repos/{self._named(repository)}/compare/{self._commit(commit)}..."
                            f"{urllib.parse.quote(head, safe='')}", {"per_page": 1})
         if answer.status == 404:
-            self.default_branch(repository)  # a repository this reader cannot see raises: UNKNOWN, never a no
+            self._absent(repository)
             return False
         doc = self._json(answer, what)
         status = doc.get("status") if isinstance(doc, dict) else None
@@ -263,10 +299,10 @@ class Host:
     def file(self, repository: str, commit: str, path: str) -> bytes | None:
         """The bytes at ``path`` in ``commit``; None when the host says that commit has no such file."""
         what = f"{path} in {repository} {commit[:12]}"
-        answer = self._get(f"/repos/{self._named(repository)}/contents/{urllib.parse.quote(path)}",
+        answer = self._get(f"/repos/{self._named(repository)}/contents/{urllib.parse.quote(self._path(path))}",
                            {"ref": self._commit(commit)})
         if answer.status == 404:
-            self.default_branch(repository)
+            self._absent(repository)
             return None
         doc = self._json(answer, what)
         if not isinstance(doc, dict) or doc.get("type") != "file":
@@ -282,9 +318,16 @@ class Host:
         return data
 
 
+def plain_path(path: Any) -> bool:
+    """Whether ``path`` is spelled as a git tree spells one: relative, with no empty, ``.`` or ``..``
+    segment."""
+    return isinstance(path, str) and not {"", ".", ".."} & set(path.split("/"))
+
+
 def blob_id(data: bytes) -> str:
     """The git blob id of ``data``."""
     return hashlib.sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest()
 
 
-__all__: Sequence[str] = ["API", "Answer", "BranchLog", "CLOCK", "Host", "HostError", "Move", "TOKEN_ENV", "blob_id"]
+__all__: Sequence[str] = ["API", "Answer", "BranchLog", "CLOCK", "Host", "HostError", "Move", "TOKEN_ENV", "blob_id",
+                          "plain_path"]

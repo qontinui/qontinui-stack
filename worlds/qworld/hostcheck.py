@@ -9,18 +9,24 @@ when the record says, and was the change absent from its branch then. The answer
 check passes and ``refused`` when the host says no to any, each with its reason. A host that does not
 answer raises :class:`qworld.host.HostError`: UNKNOWN, neither.
 
+The record's clock is not believed, it is read again, over the change's history as the HOST tells it and
+not over the commits the record names: at the declaration's landing, no head either repository's default
+branch had had may hold the change's file or its bytes, or have a history that touched that file.
+
 It says the record's anchors are real, not that its verdict is right: that the rehearsal ran is shown by
 running it (the plan's rehearsal job), and that ``change_head`` is the head under review is the door's
-to compare."""
+to compare. A near copy of the change is the reader's to find (:mod:`qworld.landing`, over a checkout):
+this check does not repeat that search."""
 
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from . import firewall as fw
 from . import record as record_mod
-from .host import CLOCK, ZERO, Host, blob_id
+from .host import CLOCK, ZERO, BranchLog, Host, blob_id, plain_path
 
 FORMAT = "qworld-host-check/v1"
 EXIT_REFUSED = fw.EXIT_INADMISSIBLE  # 6
@@ -64,45 +70,88 @@ def _anchor(checks: _Checks, host: Host, name: str, anchor: Mapping[str, Any]) -
 
 
 def _bytes(checks: _Checks, host: Host, name: str, repository: str, commit: str | None, path: Any,
-           holds: str) -> bool:
-    """Whether the host's file at ``path`` in ``commit`` has the digest ``holds``: a blob id, or
-    ``sha256:<hex>``."""
-    if commit is None or not isinstance(path, str) or not path or not isinstance(holds, str) or not holds:
-        return checks.say(name, False, "the record names no commit, path and digest to look for")
+           digest: Callable[[bytes], str], holds: Any) -> bool:
+    """Whether the host's file at ``path`` in ``commit`` has the digest ``holds``."""
+    if commit is None or not plain_path(path) or not isinstance(holds, str):
+        return checks.say(name, False, "the record names no commit, plain path and digest to look for")
     data = host.file(repository, commit, path)
     if data is None:
         return checks.say(name, False, f"{repository} {commit[:12]} holds no file {path}")
-    found = "sha256:" + hashlib.sha256(data).hexdigest() if holds.startswith("sha256:") else blob_id(data)
-    return checks.say(name, found == holds, f"{path} in {repository} {commit[:12]} is {found[:19]}; the record's is "
-                                            f"{holds[:19]}")
+    return checks.say(name, digest(data) == holds, f"{path} in {repository} {commit[:12]} is {digest(data)[:19]}; the "
+                                                   f"record's is {holds[:19]}")
 
 
-def _landing(checks: _Checks, host: Host, fire: Mapping[str, Any], decl_repo: str, change_repo: str,
-             commits: Sequence[str]) -> None:
-    """The two-repository clock, read again: the declaration's move is in the host's log and first
-    brought its commit, and at that instant the change's branch held none of the change."""
+def _sha256(data: bytes) -> str:
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def _holds_change(host: Host, repository: str, head: str, path: str, blob: str) -> str | None:
+    """How the history of ``head`` shows the change; None when it does not."""
+    touched = host.path_commits(repository, head, path)
+    if touched:
+        return f"{repository} {head[:12]} has {path} in its history (commit {touched[-1][:12]})"
+    there = next((p for p, held in host.tree(repository, head).items() if held == blob), None)
+    return None if there is None else f"{repository} {head[:12]} holds the change's bytes at {there}"
+
+
+def _heads_at(log: BranchLog, at: dt.datetime) -> list[str]:
+    """Heads whose histories together hold every head the branch had had at ``at``: the last one, each a
+    force push took off, each the log skips (or lists out of order: moves of one second can be), and the
+    head of a branch created later."""
+    moves = log.moves
+    by = [m for m in moves if m.at <= at]
+    if not by:
+        return [moves[0].after]
+    heads = {by[-1].after: None}
+    for last, move in zip(moves, moves[1:]):
+        if last.at <= at and (move.before != last.after or move.kind == "force_push"):
+            heads.update({last.after: None, move.before: None})
+    heads.pop(ZERO, None)
+    return list(heads)
+
+
+def _clock(checks: _Checks, host: Host, fire: Mapping[str, Any], decl_repo: str, change_repo: str, at: str) -> None:
+    """The clock of a temporal reading, read again from the host."""
+    head, path, blob = _sha(fire.get("change_head")), fire.get("change_path"), _sha(fire.get("change_blob"))
+    named = fire.get("change_commits")
+    if head is None or blob is None or not plain_path(path) or not isinstance(named, list) or not named or not all(
+            _sha(c) for c in named):
+        checks.say("change_commits", False, "the record names no full list of the change's commits, head, path and blob")
+        return
+    touched = host.path_commits(change_repo, head, str(path))
+    strange = next((c for c in named if not host.contains(change_repo, head, c)), None)
+    if not checks.say("change_commits", strange is None and bool(set(named) & set(touched)),
+                      f"{len(named)} commit(s) in the history of {head[:12]}, touching {path}" if strange is None else
+                      f"{strange[:12]} is not in the history of {change_repo} {head[:12]}"):
+        return
+    one = decl_repo == change_repo  # which clock orders the pair
+    if not checks.say("clock.repositories", one == (fire.get("clock") != CLOCK),
+                      f"the declaration is in {decl_repo}, the change in {change_repo}: ancestry orders a pair in one "
+                      f"repository, {CLOCK} a pair in two"):
+        return
+    if one:
+        late = next((c for c in dict.fromkeys([*named, *touched]) if c == at or not host.contains(change_repo, c, at)), None)
+        held = _holds_change(host, change_repo, at, str(path), blob)
+        checks.say("ancestry", late is None and held is None,
+                   f"{late[:12]} of the change does not descend from {at[:12]}" if late is not None else
+                   held or f"{at[:12]} precedes every commit of the change")
+        return
     side = _block(_block(fire.get("landing")).get("declaration"))
-    commit, moved = _sha(fire.get("declaration_commit")), side.get("move")
-    move = next((m for m in host.branch_log(decl_repo).moves if m.describe() == moved), None)
-    if move is None or commit is None or side.get("commit") != commit:
+    move = next((m for m in host.branch_log(decl_repo).moves if m.describe() == side.get("move")), None)
+    if move is None or side.get("commit") != at:
         checks.say("landing.declaration", False, f"the log of {decl_repo} has no such move for the declaration's commit")
         return
-    brought = host.contains(decl_repo, move.after, commit) and (
-        move.before == ZERO or not host.contains(decl_repo, move.before, commit))
-    if not checks.say("landing.declaration", brought, f"move {move.id} at {move.at.isoformat()} "
-                                                      f"{'first brought' if brought else 'did not bring'} {commit[:12]}"):
+    if not checks.say("landing.declaration", host.contains(decl_repo, move.after, at),
+                      f"{at[:12]} had landed by the move {move.id} at {move.at.isoformat()}"):
         return
-    then = [m for m in host.branch_log(change_repo).moves if m.at <= move.at]
-    if not then or then[-1].after == ZERO:
-        checks.say("landing.change", True, f"{change_repo} had no default branch at {move.at.isoformat()}")
-        return
-    head = then[-1].after
-    inside = next((c for c in commits if host.contains(change_repo, head, c)), None)
-    tree = host.tree(change_repo, head) if inside is None else {}
-    there = inside is not None or fire.get("change_path") in tree or fire.get("change_blob") in tree.values()
-    checks.say("landing.change", not there, f"{change_repo} was at {head[:12]} when the declaration landed "
-                                            f"({move.at.isoformat()}), which "
-                                            + ("already held the change" if there else "holds nothing of the change"))
+    for repository in (change_repo, decl_repo):
+        for had in _heads_at(host.branch_log(repository), move.at):
+            found = _holds_change(host, repository, had, str(path), blob)
+            if found is not None:
+                checks.say("landing.change", False, f"{found}, a head its default branch had had when the declaration "
+                                                    f"landed ({move.at.isoformat()})")
+                return
+    checks.say("landing.change", True, f"no head either default branch had had by {move.at.isoformat()} shows the change")
 
 
 def check_record(record: Mapping[str, Any], host: Host) -> dict[str, Any]:
@@ -116,6 +165,14 @@ def check_record(record: Mapping[str, Any], host: Host) -> dict[str, Any]:
     if checks.say("record", not problems and record.get("format") == record_mod.REHEARSAL_RECORD_FORMAT and bool(fire),
                   "; ".join(problems) or ("a rehearsal record with a firewall result" if fire
                                           else "no firewall result: nothing was rehearsed against a declaration")):
+        arm, admissible, weight = fire.get("independence"), fire.get("admissible"), fire.get("weight")
+        # what the firewall can say (firewall.admissibility): an arm it knows, a weight only when admitted
+        agree = (isinstance(arm, str) and arm in fw.WEIGHT and isinstance(admissible, bool)
+                 and not (admissible and arm == "none") and not isinstance(weight, bool)
+                 and weight == (fw.WEIGHT[arm] if admissible else 0.0)
+                 and record.get("firewall_status") == fw.firewall_status(dict(fire)))
+        checks.say("arm", agree, f"independence {arm!r}, admissible {admissible!r}, weight {weight!r}, firewall_status "
+                                 f"{record.get('firewall_status')!r}")
         anchors, inputs = _block(fire.get("anchors")), _block(fire.get("inputs_basis"))
         decl_repo = _anchor(checks, host, "anchors.declaration", _block(anchors.get("declaration")))
         change_repo = _anchor(checks, host, "anchors.change", _block(anchors.get("change")))
@@ -127,32 +184,22 @@ def check_record(record: Mapping[str, Any], host: Host) -> dict[str, Any]:
             held = head is not None and host.contains(inputs_repo, host.default_branch(inputs_repo), head)
             checks.say("inputs_basis.head", held, f"the world release {str(head)[:12]} is {'' if held else 'not '}on the "
                                                   f"default branch of {inputs_repo}")
-        commits = [c for c in fire.get("change_commits") or [] if _sha(c)]
         if change_repo is not None:
             home = str(fire.get("change_home") or "").lower()
             checks.say("anchors.change.home", change_repo == home and home in _CHANGE_HOMES,
                        f"the change was read in {change_repo}; its home is {home or 'not named'}")
-            _bytes(checks, host, "change", change_repo, _sha(fire.get("change_head")), fire.get("change_path"),
-                   str(fire.get("change_blob") or ""))
-        clock, arm = fire.get("clock"), fire.get("independence")
+            _bytes(checks, host, "change", change_repo, _sha(fire.get("change_head")), fire.get("change_path"), blob_id,
+                   fire.get("change_blob"))
         at = _sha(fire.get("declaration_commit"))
         if arm == "temporal":
-            checks.say("clock", clock in ("ancestry", CLOCK) and bool(commits),
-                       f"a temporal reading by {clock} over {len(commits)} commit(s) of the change")
-        if decl_repo is not None and (arm == "temporal" or at is not None):
-            branch = host.default_branch(decl_repo)
-            held = at is not None and host.contains(decl_repo, branch, at)
+            checks.say("clock", fire.get("clock") in ("ancestry", CLOCK), f"a temporal reading by {fire.get('clock')!r}")
+        if decl_repo is not None and (arm == "temporal" or fire.get("declaration_commit") is not None):
+            held = at is not None and host.contains(decl_repo, host.default_branch(decl_repo), at)
             if checks.say("declaration.landed", held, f"the declaration's commit {str(at)[:12]} is "
-                                                      f"{'' if held else 'not '}on {decl_repo} {branch}"):
-                _bytes(checks, host, "declaration", decl_repo, at, fire.get("declaration_path"), str(declared or ""))
+                                                      f"{'' if held else 'not '}on the default branch of {decl_repo}"):
+                _bytes(checks, host, "declaration", decl_repo, at, fire.get("declaration_path"), _sha256, declared)
                 if arm == "temporal" and change_repo is not None and at is not None:
-                    if clock == CLOCK:
-                        _landing(checks, host, fire, decl_repo, change_repo, commits)
-                    else:
-                        late = next((c for c in commits if not host.contains(change_repo, c, at)), None)
-                        checks.say("ancestry", decl_repo == change_repo and late is None and at not in commits,
-                                   f"{at[:12]} is an ancestor of every commit of the change" if late is None
-                                   else f"commit {late[:12]} of the change does not descend from {at[:12]}")
+                    _clock(checks, host, fire, decl_repo, change_repo, at)
     return {"format": FORMAT, "record": record_mod.digest(record), "host": fw.CANONICAL_HOST,
             "verdict": "held" if all(r["ok"] for r in checks.rows) else "refused", "checks": checks.rows}
 

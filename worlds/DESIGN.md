@@ -341,10 +341,11 @@ The declaration's arm:
   (`landing.first_landing`). `before`: the declaration's digest first landed strictly before every version of the change
   that landed in either repository (the change's commits, those adding its path or holding one of its blobs, and those
   introducing a near copy), or while none had landed by the host's head, read no earlier. `after`: the change landed no
-  later; a tie is `after`. A head the checkout does not hold (a force push orphaned it, or the fetch is older) up to the
-  declaration's landing is asked of the host, one tree per run of fast-forwards: the change's path or one of its
-  versions there leaves the pair unordered; so does a landing the log only brackets, because it skips a head. A host
-  that does not answer orders nothing. The result's `landing` block keeps both moves (id, heads, time). Landing data handed over
+  later; a tie is `after`. The checkout must hold every head the log shows up to the declaration's landing, those a force
+  push took off the branch included (the host still serves them: `landing.unseen` names the ones to fetch), and the
+  searches for the change read them whether or not a ref still reaches them; one it lacks leaves the pair unordered. So
+  does a landing the log only brackets, because it skips a head or because the branch was created with it (another
+  branch may have been the default before). A host that does not answer orders nothing. The result's `landing` block keeps both moves (id, heads, time). Landing data handed over
   (`--landings`, `qworld-landings/v1`, or `firewall.Landings` in code) is the caller's word and orders nothing,
   either way: the result's `landing_claim` records what it says (the earliest landed commit holding the
   declaration's digest against the change's first landing, or a change that has not landed, read through its
@@ -377,8 +378,8 @@ near copy with the change's suffix that any commit of any ref introduced; ancest
 checkout reaches (one never committed there, or on a deleted branch, as after a rebase onto the declaration), a
 version of the change outside its home (in another repository, or the other home of a query), a copy rewritten below `firewall.COPY_THRESHOLD` percent similarity to every version of the change, or a near copy
 under another suffix than the change's. Across two
-repositories a draft on a branch that never landed is not seen (the clock is first landing), nor a file an orphaned run
-both added and deleted. Every ref and remote the firewall reads is
+repositories a draft on a branch that never landed is not seen (the clock is first landing), nor one that landed only on a former
+default branch the current one was not created from. Every ref and remote the firewall reads is
 the checkout's word, the `origin` URL that names a lane's home or the world's home included: a throwaway checkout
 can name the canonical URL and set its refs by hand, so an origin shows which repository a checkout says it is,
 never that it is one. A default-branch remote-tracking ref counts only in a repository with an `origin` remote
@@ -387,13 +388,18 @@ record's anchors (`anchors` for the declaration's and the change's checkouts, `i
 each default-branch ref, its commit and the origin URL) are what a consumer of the record checks against the
 host, and `check-record` (`hostcheck.check_record`, `qworld-host-check/v1`) does: each anchor's ref is the host's default
 branch and its commit is on it (a commit the host merely serves may be a fork's); the inputs are the world release, its
-HEAD landed; the change's home, and its bytes at its path and head; the declaration's commit landed, holding the
-declaration's digest; and the clock, read again: for `landing:github` the declaration's move is in the log and first
-brought its commit, and the head the change's branch had at that instant held none of its commits, its path or its
-blob; for `ancestry`, every commit of the change descends from the declaration's. All three anchors are required.
-`held` exits 0, `refused` 6; a host that does not answer exits 2 and is neither. It shows that the anchors are real, not
-that the rehearsal ran or that `change_head` is the head under review: the evidence door runs the one and compares the
-other. It does not repeat the ancestry clock's search for near copies.
+HEAD landed; the change's home, and its bytes at its path and head (paths and ids spelled as git spells them: the host
+would resolve another spelling); that the arm, `admissible`, `weight` and `firewall_status` agree; that the change's
+commits are in its head's history and touch its file; the declaration's commit landed, holding the declaration's digest;
+and the clock, read again over the change's history as the HOST tells it, not over the commits the record names. For
+`landing:github` (two repositories only) the declaration's move is in the log and its head holds the declaration's
+commit, and no head either default branch had had by then shows the change: its path in the head's history, or its blob
+in the head's tree. For `ancestry` (one repository only) the declaration's commit shows it no more, and every commit that
+touched the file descends from it. All three anchors are required. `held` exits 0, `refused` 6; a host that does not
+answer exits 2 and is neither. It shows that the anchors are real, not that the rehearsal ran or that `change_head` is
+the head under review: the evidence door runs the one and compares the other. It searches for no near copy, and for the
+change's bytes under another path only in each such head's tree, not through its history: a copy that landed elsewhere
+and was deleted before the declaration landed is the reader's to find (`landing.order`), not this check's.
 
 ## 14. record.py
 
@@ -752,4 +758,4 @@ Append-only, one line each: what differs from the text above, and why.
 - [round-78] §3/§15 the [round-77] line's CHECKPOINT rule matched the word at any statement start, which the check reads after THEN, ELSE and BEGIN too, so a world column named checkpoint in a CASE (coord has one) or a PL/pgSQL variable so named was refused (round-78 review R1 finding 1, R2 finding 0, measured: the server runs both); it reads the word as a whole statement, followed by its end (an option list, which the pinned server does not take, read too until round seventy-nine: the [round-79] line). README names CHECKPOINT as a statement beside the whole-server functions, not among them (R1 finding 0, R2 finding 1). §12: the cap reason names a relation's storage too, as `pg_relation_filepath` reads (R3 finding 0). Held by `tests/test_pg.py` `RehearsableTests` and `tests/test_sufficiency.py`.
 - [round-79] §3/§15 the [round-78] line's CHECKPOINT rule also read the word followed by `(` or a quote, arms that guard nothing the pinned server runs (it takes no option list) and that refused a world function named checkpoint called after THEN (round-79 review R2 finding 0, measured); the rule reads the word followed by `;` or the text's end alone. §12: the cap reason names a relation, tablespace or database, the one noun its comment, docstring and message use (R3 finding 0). Held by `tests/test_pg.py` `RehearsableTests` and `tests/test_sufficiency.py`.
 - [round-80] §3/§15 the [round-79] line's CHECKPOINT rule read the word before `;` or the text's end alone, so a PL/pgSQL `CHECKPOINT INTO x`, which the server runs as a checkpoint before it raises 'INTO used with a command that cannot return data', passed, under an EXCEPTION block silently (round-80 review R2 finding 0, a major, measured: the server's requested-checkpoint count rose); a following INTO ends it too, a narrowing of round seventy-eight's that rounds seventy-eight and seventy-nine left open, and README says so. §12: `pg_statistics_obj_is_visible`, a search-path read, is routed with its `*_is_visible` siblings to the server's list, and the size cap's reason names a value as `pg_column_size` reads, its comment statistics acted on as a reset does (R3 finding 0; the line said the reason named the reset until round eighty-one, R1 finding 0). README names the rule's false refusals, its end arm's and its INTO arm's: the word checkpoint read at a statement's start and followed by its end or INTO is refused whatever it names, a column, variable or alias so placed (round-81 review R2 finding 0; stated in general at round eighty-two, R1 finding 0 and R2 finding 0, where it named a column in a CASE alone; its end named beside INTO at round eighty-three, R2 finding 0). Held by `tests/test_pg.py` `RehearsableTests` and `tests/test_sufficiency.py`.
-- [phase-5] §13 the two-repository clock and the check against the host (the plan's Phase 5; supersedes the [round-3] and [round-4] §13 lines where they say that this release reads neither coord's mirror nor the host, and that the anchors' check is still to be built): `host.py`, `landing.py` and `hostcheck.py`, the `rehearse --host-landings` option and the `check-record` verb. The host was chosen over coord's mirror because anyone can repeat the reading: the public repositories' logs answer without a credential, and the log is complete (measured 2026-12-27: 196 moves of qontinui-stack's main, 2,796 of qontinui-web's and 3,622 of qontinui-coord's, each from the branch's creation, in time order). What it is not: qontinui-web's names 132 heads and qontinui-coord's 12 that no ref reaches now (force pushes), and skips a head at 2 places in qontinui-web's and 1 in qontinui-coord's (the other breaks are moves of one second listed out of order), so a landing is an interval and an unseen head is asked for. `--landings` data stays a claim that orders nothing. The result gained `landing`, `declaration_path` and `change_home`. Tests: `tests/test_host.py`.
+- [phase-5] §13 the two-repository clock and the check against the host (the plan's Phase 5; supersedes the [round-3] and [round-4] §13 lines where they say that this release reads neither coord's mirror nor the host, and that the anchors' check is still to be built): `host.py`, `landing.py` and `hostcheck.py`, the `rehearse --host-landings` option and the `check-record` verb. The host was chosen over coord's mirror because its log is complete (every move from the branch's creation, with the server's times) and because a reader needs no deployment of ours: a public repository's log answers without a credential, a private one's to a token that may read it. What the log is not: heads that force pushes took off the branch are in it and in no clone, it can skip a head, and moves of one second can be listed out of order, so a landing is an interval and the checkout must hold every head up to the declaration's. `--landings` data stays a claim that orders nothing. The result gained `landing`, `declaration_path` and `change_home`. Tests: `tests/test_host.py`.

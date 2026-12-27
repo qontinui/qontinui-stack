@@ -536,7 +536,8 @@ The record is cloud_twin-aligned (`qworld/record.py`):
     own log of each default branch's moves, whose times the server sets (clock `landing:github`; the
     record's `landing` keeps both moves). The declaration must have landed strictly before every version
     of the change that landed, or while none had; no answer, or one that does not settle it, orders
-    nothing. `--landings`
+    nothing. Each checkout must hold every head its branch had by then, those a force push took off
+    included: `landing.unseen` names the ones to `git fetch origin <commit>`. `--landings`
     data is the caller's word and orders nothing, either way. The record keeps what it says as
     `landing_claim` (the declaration's first landing against the change's, or a change not yet
     landed, and a near copy found in the change repository's tree as it stood then), with the

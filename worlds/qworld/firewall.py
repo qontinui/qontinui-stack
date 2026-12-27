@@ -649,14 +649,14 @@ def commits_holding(repo: str | Path, relpath: str, digest: str, revs: Sequence[
     return held
 
 
-def adding_commits(repo: str | Path, paths: Sequence[str]) -> list[str] | None:
-    """Every commit reachable from any ref (``--all``) that ADDS one of ``paths``: no rename
+def adding_commits(repo: str | Path, paths: Sequence[str], also: Sequence[str] = ()) -> list[str] | None:
+    """Every commit reachable from any ref (``--all``), or from a commit of ``also``, that ADDS one of ``paths``: no rename
     detection (a rename adds its new name) and every parent of a merge compared
     (``--diff-merges=separate``, which a user's ``log.diffMerges`` does not change as it changes
     ``-m``; ``--no-patch`` keeps the output to commit ids). None when git cannot read them."""
     if not paths:
         return []
-    code, out = _git(repo, "log", "--all", "--no-renames", "--diff-merges=separate", "--no-patch", "--diff-filter=A",
+    code, out = _git(repo, "log", "--all", *also, "--no-renames", "--diff-merges=separate", "--no-patch", "--diff-filter=A",
                      "--format=%H", "--", *paths)
     if code != 0:
         return None
@@ -782,8 +782,9 @@ class NearCopy:
     score: int  # git's similarity, in percent
 
 
-def introductions(repo: str | Path, suffix: str | None = None) -> list[tuple[str, str, str]] | None:
-    """Every file a commit reachable from any ref of ``repo`` INTRODUCES, as ``(commit, path,
+def introductions(repo: str | Path, suffix: str | None = None,
+                  also: Sequence[str] = ()) -> list[tuple[str, str, str]] | None:
+    """Every file a commit reachable from any ref of ``repo``, or from a commit of ``also``, INTRODUCES, as ``(commit, path,
     blob)``: a regular file of the commit's tree at a path whose blob in a parent's tree is not that
     one. One pass of ``git log --all --root --diff-merges=separate --no-renames --raw`` (statuses A,
     M and T): a root commit introduces every file, a merge is compared with every parent (what
@@ -794,7 +795,7 @@ def introductions(repo: str | Path, suffix: str | None = None) -> list[tuple[str
     not UTF-8 keeps its bytes; evidence shows it with :func:`_shown`). None when git cannot list
     them (a timeout included)."""
     try:
-        code, out = _git_raw(repo, "log", "--all", "--root", "--diff-merges=separate", "--no-renames", "--raw", "-z",
+        code, out = _git_raw(repo, "log", "--all", *also, "--root", "--diff-merges=separate", "--no-renames", "--raw", "-z",
                              "--no-abbrev", "--format=%x00%H", "--diff-filter=AMT")
     except FirewallError:
         return None
@@ -897,16 +898,17 @@ def near_versions(repos: Sequence[str | Path], versions: Sequence[str], blobs: S
 
 
 def history_copies(repos: Sequence[str | Path], versions: Sequence[str], *, threshold: int = COPY_THRESHOLD,
-                   suffix: str | None = None) -> tuple[list[NearCopy] | None, int, str]:
+                   suffix: str | None = None,
+                   also: Sequence[Sequence[str]] = ()) -> tuple[list[NearCopy] | None, int, str]:
     """Every near copy of a change that the history of ``repos`` (the checkouts it is read
-    through) shows: each file a commit of any ref introduced (:func:`introductions`, among the
+    through; ``also`` lists, for each, commits no ref reaches to read beside its refs) shows: each file a commit of any ref introduced (:func:`introductions`, among the
     files with ``suffix``, or every file without one) whose blob is at least ``threshold`` percent
     similar by git's own measure to one of ``versions`` (:func:`near_versions`: one comparison
     finds them all). ``(copies, n, "")``, ``n`` the number of distinct blobs compared;
     ``(None, n, why)`` when the search could not be made."""
     introduced: dict[tuple[str, str, str], None] = {}
-    for repo in repos:
-        found = introductions(repo, suffix)
+    for i, repo in enumerate(repos):
+        found = introductions(repo, suffix, also[i] if also else ())
         if found is None:
             return None, 0, f"git could not list the files the commits of {_shown(Path(repo).name)} introduce"
         introduced.update(dict.fromkeys(found))
