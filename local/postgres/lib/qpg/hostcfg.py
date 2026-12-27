@@ -409,6 +409,14 @@ def _postgres_has(st: os.stat_result, bits: int) -> bool:
     return st.st_mode & (bits << shift) == bits << shift
 
 
+def _postgres_group_check(path: str, listed_as: str) -> tuple[bool, str]:
+    """Real hosts only: a --root staging tree has no real owners."""
+    import grp
+
+    group = grp.getgrgid(os.stat(path).st_gid).gr_name
+    return group == "postgres", f"{listed_as}: group postgres [{group}]"
+
+
 def _postgres_dir_check(path: str, root: str, listed: bool) -> list[tuple[bool, str]]:
     """Whether pgBackRest, running as postgres, can enter ``path`` (and, with
     ``listed``, list it). Read as the mode bits: --check runs as root. A missing
@@ -696,10 +704,7 @@ def check_files(cfg: Config, root: str, allow_placeholders: bool = False) -> lis
             # pgBackRest reads it as postgres, so "no wider" is not enough.
             out.append((bool(mode & 0o040), f"{m.path}: group-readable [{oct(mode)}]"))
             if not root:
-                import grp
-
-                group = grp.getgrgid(os.stat(path).st_gid).gr_name
-                out.append((group == "postgres", f"{m.path}: group postgres [{group}]"))
+                out.append(_postgres_group_check(path, m.path))
     version, name = cluster(cfg)
     hba_path = os.path.join(root, f"etc/postgresql/{version}/{name}/pg_hba.conf") if root else \
         f"/etc/postgresql/{version}/{name}/pg_hba.conf"

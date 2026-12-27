@@ -378,6 +378,17 @@ class PgBackRestReposTest(unittest.TestCase):
         os.chmod(os.path.join(self.root, "etc/pgbackrest/pgbackrest.conf"), 0o600)
         self.assert_check_fails("/etc/pgbackrest/pgbackrest.conf: group-readable")
 
+    def test_00e_pgbackrest_conf_must_have_the_postgres_group(self):
+        sys.path.insert(0, os.path.join(SRC, "lib"))
+        from qpg import hostcfg
+
+        for name, want in (("postgres", True), ("root", False)):
+            with self.subTest(group=name), \
+                    mock.patch("grp.getgrgid", return_value=mock.Mock(gr_name=name)):
+                ok, line = hostcfg._postgres_group_check(__file__, "pgbackrest.conf")
+                self.assertIs(ok, want)
+                self.assertIn(f"group postgres [{name}]", line)
+
     def test_00d_an_unreadable_extra_conf_d_file_fails(self):
         res = self.install()
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
