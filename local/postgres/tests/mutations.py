@@ -373,6 +373,32 @@ MUTATIONS = {
         "if false; then",
         ["test_installer.InstallerTest.test_01c_unrunnable_installed_command_fails"],
     ),
+    # 2026-12-27: --check passes installed code that postgres cannot read.
+    "check-ignores-code-modes": (
+        "install.sh",
+        '  elif [ -n "$closed" ]; then',
+        "  elif false; then",
+        ["test_installer.InstallerTest.test_01d_unreadable_installed_code_fails"],
+    ),
+    "check-ignores-closed-parents": (
+        "install.sh",
+        "  for d in opt usr usr/local usr/local/bin; do\n",
+        "  for d in; do\n",
+        ["test_installer.InstallerTest.test_01f_a_closed_parent_directory_fails"],
+    ),
+    # 2026-12-27: a narrow checkout or umask installs code that postgres cannot read.
+    "install-keeps-narrow-code-modes": (
+        "install.sh",
+        '  run chmod -R u=rwX,go=rX "$dest"\n',
+        "",
+        ["test_installer.InstallerTest.test_01e_a_restrictive_umask_and_checkout_still_install_readable_code"],
+    ),
+    "install-keeps-root-umask": (
+        "install.sh",
+        "\numask 022\n",
+        "\n",
+        ["test_installer.InstallerTest.test_01e_a_restrictive_umask_and_checkout_still_install_readable_code"],
+    ),
     # 2026-12-24: install.sh leaves an old pgBackRest in place.
     "install-keeps-old-pgbackrest": (
         "install.sh",

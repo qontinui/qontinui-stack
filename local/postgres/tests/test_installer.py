@@ -134,6 +134,35 @@ class InstallerTest(unittest.TestCase):
         os.symlink("/opt/elsewhere/qontinui-pg", link)
         self.assert_check_fails(needle)
 
+    def test_01d_unreadable_installed_code_fails(self):
+        for name in ("", "lib", "lib/qpg", "lib/qpg/hostcfg.py", "templates/pg_hba.conf.tmpl"):
+            with self.subTest(name or "the install directory"):
+                path = os.path.join(self.root, "opt/qontinui-pg", name).rstrip("/")
+                was = os.stat(path).st_mode & 0o777
+                os.chmod(path, was & 0o750)
+                self.assert_check_fails(f"postgres cannot read {path}")
+                os.chmod(path, was)
+
+    def test_01f_a_closed_parent_directory_fails(self):
+        for name in ("opt", "usr", "usr/local", "usr/local/bin"):
+            with self.subTest(name):
+                path = os.path.join(self.root, name)
+                os.chmod(path, 0o750)
+                self.assert_check_fails(f"postgres cannot pass through /{name} ")
+                os.chmod(path, 0o755)
+
+    def test_01e_a_restrictive_umask_and_checkout_still_install_readable_code(self):
+        src = os.path.join(self.tmp, "src")
+        shutil.copytree(SRC, src, ignore=shutil.ignore_patterns("__pycache__"))
+        subprocess.run(["chmod", "-R", "go=", src], check=True)
+        root = os.path.join(self.tmp, "narrow")
+        for args in (["--config", self.conf], ["--check"]):
+            res = subprocess.run(["bash", os.path.join(src, "install.sh"), "--root", root, *args],
+                                 capture_output=True, text=True, preexec_fn=lambda: os.umask(0o077))
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        for sub in ("opt", "opt/qontinui-pg", "usr/local/bin"):
+            self.assertEqual(os.stat(os.path.join(root, sub)).st_mode & 0o777, 0o755, sub)
+
     def test_02_non_tls_for_another_role_fails(self):
         self.edit(self.hba, lambda t: t.replace(
             "# Every other client", "host all all 100.64.0.0/10 scram-sha-256\n# Every other client"))

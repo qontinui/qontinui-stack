@@ -81,6 +81,9 @@
 # last lines; the check still ran, and its own result is printed there);
 # 4 --allow-restart was given and the restart FAILED: the server may be DOWN.
 set -euo pipefail
+# The directories created below are read by postgres, whatever root's umask is.
+# Secrets get their modes set explicitly.
+umask 022
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MARKER='# managed-by: qontinui-stack/local/postgres/install.sh'
@@ -190,7 +193,7 @@ tree_sha() {
 
 # Everything install_code puts in place.
 check_code() {
-  local rc=0 d want have dest="$ROOT/opt/qontinui-pg"
+  local rc=0 d want have closed dest="$ROOT/opt/qontinui-pg"
   for d in lib templates; do
     want="$(tree_sha "$HERE/$d")"
     have="$(tree_sha "$dest/$d" 2>/dev/null || echo none)"
@@ -199,6 +202,19 @@ check_code() {
   done
   if cmp -s "$HERE/qontinui-pg" "$dest/qontinui-pg"; then echo "OK   /opt/qontinui-pg/qontinui-pg matches this checkout"
   else echo "FAIL /opt/qontinui-pg/qontinui-pg differs from this checkout (re-run install.sh)"; rc=1; fi
+  # Read as the mode bits, not tried: root reads everything, and postgres is
+  # neither the owner nor the group of these files.
+  if ! closed="$(find "$dest" -name __pycache__ -prune -o \( -type d ! -perm -005 -o -type f ! -perm -004 \) -print)"; then
+    echo "FAIL the modes under /opt/qontinui-pg could not be read"; rc=1
+  elif [ -n "$closed" ]; then
+    echo "FAIL postgres cannot read ${closed%%$'\n'*} (re-run install.sh)"; rc=1
+  else echo "OK   /opt/qontinui-pg is readable by postgres"; fi
+  # The directories the units pass through to get there.
+  for d in opt usr usr/local usr/local/bin; do
+    if [ -n "$(find -H "$ROOT/$d" -maxdepth 0 ! -perm -001 2>/dev/null)" ]; then
+      echo "FAIL postgres cannot pass through /$d (chmod o+x it)"; rc=1
+    fi
+  done
   # The exact mode: the units run it as postgres, and `test -x` under root is
   # true with any one execute bit.
   if [ "$(stat -c %a "$dest/qontinui-pg" 2>/dev/null)" != 755 ]; then echo "FAIL /opt/qontinui-pg/qontinui-pg is not mode 755 (re-run install.sh)"; rc=1; fi
@@ -274,6 +290,8 @@ install_code() {
   run cp -r "$HERE/lib" "$HERE/templates" "$dest/"
   run install -m 0755 "$HERE/qontinui-pg" "$dest/qontinui-pg"
   run find "$dest" -name __pycache__ -prune -exec rm -rf {} +
+  # cp takes its modes from the checkout and the umask; postgres must read these.
+  run chmod -R u=rwX,go=rX "$dest"
   run mkdir -p "$ROOT/usr/local/bin"
   run ln -sfn /opt/qontinui-pg/qontinui-pg "$ROOT/usr/local/bin/qontinui-pg"
 }
