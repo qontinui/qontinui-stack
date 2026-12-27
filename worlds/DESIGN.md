@@ -69,6 +69,7 @@ worlds/
   coord/
     overrides.toml, patterns.toml, profiles/prior.json
     fixtures/<rev>.sql, declarations/<rev>.effect.toml, changes/<rev>.sql, mutants/<rev>/<name>.sql
+  ahead/          declarations written before their change, with their fixtures and mutants (ahead/README.md)
   tests/          unit (no PG) + integration (PG; required when QWORLD_REQUIRE_PG=1)
 ```
 

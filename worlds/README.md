@@ -615,6 +615,7 @@ Resolving a red record later goes through `record.resolve`, with one of `change_
 |---|---|
 | `qworld/` | the package (DESIGN.md §2 lists every module) |
 | `coord/declarations/`, `changes/`, `mutants/`, `fixtures/` | the recorded cases (`coord/CASES.md`) |
+| `ahead/` | declarations written before their change, and where their mutants and fixtures go (`ahead/README.md`) |
 | `coord/overrides.toml`, `patterns.toml` | column classes and entity homes; the reviewed pattern catalogue |
 | `coord/catalog/`, `profiles/prior.json` | the head catalog and the prior profile built from it |
 | `tests/` | unit tests (no PostgreSQL) and integration tests (PostgreSQL) |

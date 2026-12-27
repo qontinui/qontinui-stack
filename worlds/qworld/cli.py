@@ -72,7 +72,7 @@ def _world_options(p: argparse.ArgumentParser) -> None:
                    help=f"the world's clock T0, an input (default {rh.DEFAULT_CLOCK.isoformat()})")
     p.add_argument("--profile", type=Path,
                    help="a qworld-profile/v1 document (default: the prior profile of the world's catalog)")
-    p.add_argument("--fixture", type=Path, help="schema DDL fixture (default coord/fixtures/<change>.sql)")
+    p.add_argument("--fixture", type=Path, help="schema DDL fixture (default fixtures/<change>.sql beside declarations/)")
     p.add_argument("--keep", action="store_true",
                    help="keep the world databases (needs a --dsn-env server; prints their names)")
 
