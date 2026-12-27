@@ -387,7 +387,7 @@ never that it is one. A default-branch remote-tracking ref counts only in a repo
 record's anchors (`anchors` for the declaration's and the change's checkouts, `inputs_basis` for the inputs:
 each default-branch ref, its commit and the origin URL) are what a consumer of the record checks against the
 host, and `check-record` (`hostcheck.check_record`, `qworld-host-check/v1`) does: each anchor's ref is the host's default
-branch and its commit is on it (a commit the host merely serves may be a fork's); the inputs are the world release, its
+branch and its commit is on it or was one of its heads (a commit the host merely serves may be a fork's); the inputs are the world release, its
 HEAD landed; the change's home, and its bytes at its path and head (paths and ids spelled as git spells them: the host
 would resolve another spelling); that the arm, `admissible`, `weight` (none unless the inputs' sessions are disjoint) and `firewall_status` agree; that the change's
 commits are in its head's history and one of them introduces its file; the declaration's commit landed, holding the
@@ -402,9 +402,9 @@ holds the declaration's commit (which a later force push may have taken off the 
 path (an empty file and a symbolic link too), its bytes at any path (but for an empty file's), or a commit the record
 names as the change's. For `ancestry` (one repository only) every commit that shows the change, in the history of the
 head the record names or of any head the default branch had had when the declaration landed, descends from the
-declaration's commit; the firewall reads no host for such a pair, so there this check is the stricter one. A branch
-created, or deleted and created again, after the declaration landed counts with the head it was created with: what
-the default branch before it held is not in this log. All three anchors are required. `held` exits 0, `refused` 6; a host that does not answer exits 2 and is neither. It
+declaration's commit; the firewall reads no host for such a pair, so there this check is the stricter one. A default
+branch that did not exist when the declaration landed counts with the head it was next created with: what the default
+branch before it held is not in this log. Of heads the log skips, only the last before a move can be seen. All three anchors are required. `held` exits 0, `refused` 6; a host that does not answer exits 2 and is neither. It
 shows that the anchors are real, not that the rehearsal ran or that `change_head` is the head under review: the evidence
 door runs the one and compares the other. What the record says beside
 these (the sessions and why they are disjoint, `landing.change` and the sentences) is the record's word, not checked. It

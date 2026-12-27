@@ -332,7 +332,14 @@ class LandingOrderTests(Pair):
         self.recreated()
         result = self.judge()
         self.assertEqual(self.arm(result), UNORDERED, F.evidence(result))
-        self.assertIsNone(result["landing"]["change"]["earliest"])
+        self.assertEqual(result["landing"]["change"]["earliest"], "2026-06-01T00:00:00+00:00")  # its deletion
+
+    def test_a_branch_created_again_after_both_landed_costs_nothing(self) -> None:
+        self.hub.move(STACK, self.declare(), T1)
+        c = self.change()
+        self.hub.move(COORD, host.ZERO, T2, kind="branch_deletion", fetched=False)
+        self.hub.move(COORD, c, T3, kind="branch_creation")
+        self.assertEqual(self.arm(self.judge()), TEMPORAL)
 
     def test_a_branch_created_again_without_the_change_costs_nothing(self) -> None:
         self.hub.move(COORD, host.ZERO, T1, kind="branch_deletion", fetched=False)
@@ -537,9 +544,11 @@ class HostTests(Pair):
 
     def test_a_body_cut_short_is_no_answer(self) -> None:
         """Review round 1, A13."""
-        url = self.serve(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort")
-        with self.assertRaisesRegex(host.HostError, "IncompleteRead"):
-            host._https(url + "/x", {})
+        for status in (b"200 OK", b"503 Service Unavailable"):
+            with self.subTest(status):
+                url = self.serve(b"HTTP/1.1 " + status + b"\r\nContent-Length: 100\r\n\r\nshort")
+                with self.assertRaisesRegex(host.HostError, "IncompleteRead"):
+                    host._https(url + "/x", {})
 
     def test_a_partial_or_mistaken_answer_is_unknown(self) -> None:
         def says(route: str, doc: object) -> None:
@@ -663,6 +672,7 @@ class CheckRecordTests(Pair):
             "another commit in the landing block": (("landing", "declaration", "commit"), self.base_d,
                                                     "landing.declaration"),
             "an origin with a space": (("anchors", "change", "origin_url"), "https://github.com/a b/c", "anchors.change"),
+            "an origin with dot segments": (("anchors", "change", "origin_url"), "https://github.com/a/..", "anchors.change"),
             "the other order": (("landing", "order"), "after", "landing.declaration"),
             "a clock the caller supplied": (("clock",), "landing:file", "clock"),
             "a move the log does not have": (("landing", "declaration", "move", "at"), "2026-05-02T00:00:00+00:00",
@@ -870,6 +880,26 @@ class CheckRecordTests(Pair):
         self.hub.move(COORD, self.c, T2, kind="branch_creation")
         self.assertEqual(self.refused(doc), {"landing.change"})
 
+    def test_a_branch_created_again_after_both_landed_is_held(self) -> None:
+        """Review round 4: the branch stood when the declaration landed, so what it held then is known."""
+        self.hub.move(COORD, host.ZERO, T3, kind="branch_deletion", fetched=False)
+        self.hub.move(COORD, self.c, T4, kind="branch_creation")
+        self.assertEqual(self.refused(self.doc), set())
+
+    def test_an_anchor_a_force_push_took_off_the_branch_was_real(self) -> None:
+        """Review round 4: the log names it as a head the branch had."""
+        self.coord.git("checkout", "-q", "-B", "main", self.base_c)
+        self.hub.move(COORD, self.coord.write("NOTES", "other\n", F.OTHER), T3, kind="force_push")
+        self.assertEqual(self.refused(self.doc), set())
+
+    def test_a_declaration_whose_move_the_log_skips_is_held(self) -> None:
+        """Review round 4: the reader names the move after it, which took it off the branch."""
+        log = self.hub.moves[STACK]
+        log[-1].update(before=self.d, after=self.base_d, activity_type="force_push")
+        doc = self.forged()
+        doc["firewall"]["landing"]["declaration"]["move"] = self.hub.host().branch_log(STACK).moves[-1].describe()
+        self.assertEqual(self.refused(doc), set())
+
     def test_a_copy_in_another_home_is_refused(self) -> None:
         """Review round 3, finding 3: the declaration's lane lives in one repository; its copy in another
         landed late."""
@@ -1038,6 +1068,8 @@ class CheckRecordTests(Pair):
             self.assertEqual(code, 6)
             self.assertIn("refused: inputs_basis.ref_commit", err)
             self.assertEqual(run([])[0], 2)
+            with mock.patch.object(json, "dumps", lambda doc: "[" * 200_000):
+                self.assertEqual(run(None)[0], 2)
             self.hub.answers[f"/repos/{COORD}"] = self.hub.reply({}, 503)
             code, out, err = run(self.doc)  # no answer is neither held nor refused
             self.assertEqual((code, out), (2, ""))

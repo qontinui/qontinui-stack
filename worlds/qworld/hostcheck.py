@@ -23,20 +23,18 @@ this check does not repeat that search."""
 from __future__ import annotations
 
 import hashlib
-import re
 from typing import Any, Callable, Mapping, Sequence
 
 from . import effects as fx
 from . import firewall as fw
 from . import record as record_mod
-from .host import CLOCK, ZERO, Host, Move, HostError, blob_id, plain_path
+from .host import CLOCK, ZERO, Host, HostError, Move, blob_id, is_repository, plain_path
 from .landing import first_landing, heads_by
 from .model import QworldError
 
 FORMAT = "qworld-host-check/v1"
 EXIT_REFUSED = fw.EXIT_INADMISSIBLE  # 6
 _PREFIX = "refs/remotes/origin/"
-_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _EMPTY = blob_id(b"")
 
 
@@ -61,7 +59,7 @@ def _anchor(checks: _Checks, host: Host, name: str, anchor: Mapping[str, Any]) -
     """The repository an anchor names, once the host confirms its ref and commit; None when refused."""
     url, ref, commit = anchor.get("origin_url"), anchor.get("ref"), _sha(anchor.get("ref_commit"))
     repository = fw.repository_named(url) if isinstance(url, str) else None
-    if (repository is None or not _NAME.fullmatch(repository) or commit is None or not isinstance(ref, str)
+    if (repository is None or not is_repository(repository) or commit is None or not isinstance(ref, str)
             or not ref.startswith(_PREFIX)):
         checks.say(name, False, f"names no repository on {fw.CANONICAL_HOST} with a landed default branch "
                                 f"({anchor.get('why') or 'no ref, commit or origin'})")
@@ -70,9 +68,11 @@ def _anchor(checks: _Checks, host: Host, name: str, anchor: Mapping[str, Any]) -
     if not checks.say(f"{name}.ref", ref == _PREFIX + branch,
                       f"the record read {ref}; the default branch of {repository} is {branch}"):
         return None
-    held = host.contains(repository, branch, commit)
+    held = host.contains(repository, branch, commit) or commit in {
+        head for move in host.branch_log(repository).moves for head in (move.before, move.after)}
     checks.say(f"{name}.ref_commit", held,
-               f"{commit[:12]} is {'' if held else 'not '}on {repository} {branch}, as the host records it")
+               f"{commit[:12]} is {'' if held else 'neither '}on {repository} {branch}{' or' if held else ' nor'} a head "
+               "it had, as the host records it")
     return repository if held else None
 
 
@@ -126,12 +126,14 @@ def _declaration(text: bytes) -> fx.Declaration | None:
 
 def _move(host: Host, fire: Mapping[str, Any], repository: str, at: str) -> Move | None:
     """The move of the default branch by which the record says the declaration's commit ``at`` landed, when
-    the host's log has it and its head holds ``at``."""
+    the host's log has it and either of its heads holds ``at``."""
     side = _block(_block(fire.get("landing")).get("declaration"))
     if fire.get("clock") != CLOCK or side.get("commit") != at:
         return None
     move = next((m for m in host.branch_log(repository).moves if m.describe() == side.get("move")), None)
-    return move if move is not None and move.after != ZERO and host.contains(repository, move.after, at) else None
+    # by the move the branch had had both its heads: the log may skip the move that brought ``before``
+    held = move is not None and any(host.contains(repository, h, at) for h in (move.after, move.before) if h != ZERO)
+    return move if held else None
 
 
 def _may_be_temporal(decl: fx.Declaration) -> tuple[bool, str]:
