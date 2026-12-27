@@ -96,6 +96,11 @@ class BranchLog:
     read_at: dt.datetime
 
 
+def is_repository(name: str) -> bool:
+    """Whether ``name`` is an ``owner/name`` the host could hold."""
+    return bool(_REPOSITORY.fullmatch(name)) and not set(name.split("/")) & {".", ".."}
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     """A redirect is the answer, not followed: it would carry the token elsewhere, and a repository
     that moved is not the one that was named."""
@@ -107,11 +112,12 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 def _https(url: str, headers: Mapping[str, str], timeout: float = 60.0) -> Answer:
     opener = urllib.request.build_opener(_NoRedirect)
     try:
-        with opener.open(urllib.request.Request(url, headers=dict(headers)), timeout=timeout) as reply:
+        try:
+            reply = opener.open(urllib.request.Request(url, headers=dict(headers)), timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            reply = exc  # an answer too
+        with reply:
             return Answer(reply.status, {k.lower(): v for k, v in reply.headers.items()}, reply.read())
-    except urllib.error.HTTPError as exc:
-        with exc:
-            return Answer(exc.code, {k.lower(): v for k, v in exc.headers.items()}, exc.read())
     except (OSError, ValueError, http.client.HTTPException) as exc:  # URLError and a timeout are OSErrors
         # the kind alone: a ValueError quotes the header it refuses, which may be the token's
         raise HostError(f"no answer from {API} ({type(exc).__name__})") from None
@@ -180,7 +186,7 @@ class Host:
 
     @staticmethod
     def _named(repository: str) -> str:
-        if not _REPOSITORY.fullmatch(repository) or set(repository.split("/")) & {".", ".."}:
+        if not is_repository(repository):
             raise HostError(f"{repository!r} is not an owner/name")
         return repository
 

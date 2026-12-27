@@ -538,7 +538,7 @@ def _check_record(args: argparse.Namespace) -> int:
 
     try:
         record = json.loads(args.record.read_text(encoding="utf-8"))
-    except ValueError as exc:
+    except (RecursionError, ValueError) as exc:
         print(f"qworld check-record: {args.record}: not JSON: {exc}", file=sys.stderr)
         return EXIT_USAGE
     if not isinstance(record, dict):
