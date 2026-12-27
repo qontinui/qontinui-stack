@@ -33,7 +33,7 @@ bytes that ran and its file's blob at each of its commits (:func:`change_blobs`)
 The declaration's arm:
 
 * ``temporal``: the declaration existed before the change, by a clock the change's author does
-  not set. In this release that clock is ANCESTRY, which decides when the change's commits are
+  not set. In one repository that clock is ANCESTRY, which decides when the change's commits are
   in the declaration's repository (so only when the declaration's file lives in the change's home:
   the declaration's ``home``, else its lane's only home, :func:`lane_home`): a commit holding the declaration's exact bytes (its digest) at its path, the holder, is
   reachable from that repository's default-branch remote-tracking ref (:func:`default_branch_ref`;
@@ -66,9 +66,11 @@ The declaration's arm:
   Across two repositories (the plan's main lane: a declaration in qontinui-stack, a web-alembic
   change in qontinui-web) section (i).2 orders the pair by the first landing on each
   repository's default branch, as coord's mirror or the repository host records it. This release
-  reads neither; the plan's Phase 5 names that work: a reader of the order of first landing on
-  each repository's default branch, from coord's mirror or the repository host, passed to the
-  firewall as its two-repository clock. Landing data
+  reads the host's record (:class:`qworld.host.Host`, handed to :func:`admissibility` as ``host``;
+  :mod:`qworld.landing` places the commits in it; the clock ``landing:github``): the declaration is
+  before the change when its digest first landed strictly before every version of the change that
+  has landed, or while none had. Not asked, or not settling the order, the host orders nothing.
+  Landing data
   handed over (``qworld-landings/v1``, :class:`Landings`: a caller's file, ``landing:file``, or
   data in code, ``landing:code``) is the word of whoever hands it over, so it orders NOTHING,
   either way. What it says is computed and recorded as the result's ``landing_claim``
@@ -76,8 +78,8 @@ The declaration's arm:
   commit, or a change that has not landed, read through its default branch's commit M; and a
   near copy of the change in the reference commit L, the change repository's latest commit in
   the data at or before the declaration's first landing, makes the claim ``after``), and the
-  evidence says it ordered nothing. Such a pair reads ``retrospective`` when its provenance names
-  its change commit, else ``none`` (exit 6). Author and committer dates are never read. A shallow
+  evidence says it ordered nothing. A pair no clock orders reads ``retrospective`` when its
+  provenance names its change commit, else ``none`` (exit 6). Author and committer dates are never read. A shallow
   checkout is UNKNOWN.
 * ``retrospective``: a clock orders the declaration after the change; or no clock orders the
   pair and the provenance names the change's commit, a change that had already landed (the reading
@@ -86,7 +88,7 @@ The declaration's arm:
   exits 0 (rehearse: exit 7).
 * ``none``: neither: inadmissible, exit 6.
 
-The result names a clock (``ancestry``) only when it ordered the pair; otherwise ``none``, with
+The result names a clock (``ancestry``, ``landing:github``) only when it ordered the pair; otherwise ``none``, with
 the reason in the evidence. Inside one repository a committed copy of the change keeps the
 declaration from reading ``before`` it: an exact copy at any path wherever a ref reaches it (one of
 the change's blobs), and a near copy with its suffix that a commit of any ref introduced, unless
@@ -164,10 +166,13 @@ import time
 import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, Sequence
 
 from . import effects as fx
 from .model import QworldError
+
+if TYPE_CHECKING:
+    from .host import Host
 
 EXIT_INADMISSIBLE = 6
 #: The weight of an admitted reading as evidence about fidelity. The session reading is recorded
@@ -1554,7 +1559,7 @@ class Landings:
     """What landing data handed over says: when commits first landed on their repository's default
     branch. It is the word of whoever hands it over, so it orders no pair (section (i).2 orders a
     pair in two repositories by a clock the change's author does not set, as coord's mirror or the
-    repository host records it, and this release reads neither): the firewall computes what it
+    repository host records it, which :mod:`qworld.host` reads for itself): the firewall computes what it
     says and records it as the result's ``landing_claim``. ``source`` is what the data says it came
     from (coord's mirror, the repository host): recorded as ``claimed_source``, never taken for the
     claim's clock, which names where the data was READ: ``landing:file`` (a caller's file, whose
@@ -1856,9 +1861,8 @@ def _landing_claim(top: Path, holders: list[str], change: Change, landings: Land
     """Two repositories: what landing data handed over SAYS of the order of first landing on each
     default branch (its keys are :data:`LANDING_CLAIM_KEYS`). It orders nothing: section (i).2
     asks for a clock the change's author does not set, as coord's mirror or the repository host
-    records it, and this release reads neither; data a caller hands over (a file, or code) is the
-    caller's word. The claim is computed and recorded as the data would order the pair once such
-    a reader exists.
+    records it (:func:`qworld.landing.order`); data a caller hands over (a file, or code) is the
+    caller's word. The claim is computed and recorded as the data would order the pair.
 
     Its ``order`` is ``before`` when the earliest landed commit holding the declaration's digest
     landed before the change first did (the earliest landed of its commits, of any commit of its
@@ -1879,7 +1883,7 @@ def _landing_claim(top: Path, holders: list[str], change: Change, landings: Land
         evidence.append(f"{landings.clock}: the landing data claims "
                         + (f"the declaration landed {order} the change" if order else "no order")
                         + f" ({why}); it orders nothing: (i).2 orders the pair by a clock the change's author does not "
-                        "set, as coord's mirror or the repository host records it, and this release reads neither; "
+                        "set, as coord's mirror or the repository host records it; "
                         "data handed over is the caller's word (the record keeps its path, sha256 and claimed_source)")
         return claim
 
@@ -1996,39 +2000,50 @@ def _claim_copies(claim: dict[str, Any], first_at: dt.datetime, change: Change, 
 
 
 def _read_clock(decl: fx.Declaration, change: Change, holders: list[str], landings: Landings | None,
-                evidence: list[str]) -> tuple[_Clock, dict[str, Any] | None]:
-    """The clock that orders the pair (ancestry, in one repository), and the landing claim (two
-    repositories, landing data given), which orders nothing."""
+                host: Host | None, evidence: list[str]) -> tuple[_Clock, dict[str, Any] | None, dict[str, Any] | None]:
+    """The clock that orders the pair (ancestry, in one repository; across two, the order of first
+    landing as ``host`` records it, :func:`qworld.landing.order`), the ``landing`` block saying what the
+    host's record showed, and the landing claim (two repositories, landing data given), which orders
+    nothing."""
     if change.commits is None:
         evidence.append(f"the change's commits are UNKNOWN ({change.why}): no clock can order the pair")
-        return _Clock(), None
+        return _Clock(), None, None
     where = _declaration_location(decl)
     if where is None:
         evidence.append(f"the declaration's file ({_shown(decl.source)}) is in no git checkout: no commit can be shown "
                         "to hold its digest")
-        return _Clock(), None
+        return _Clock(), None, None
     top, rel = where
     present = [c for c in change.commits if _full_sha(top, c) is not None]
     if present and len(present) < len(change.commits):
         evidence.append(f"only {len(present)} of the change's {len(change.commits)} commits are in the declaration's "
                         "repository: ancestry cannot be read: no order")
-        return _Clock(), None
+        return _Clock(), None, None
     if present:
         if change.repo is not None and change.repo != top:
             evidence.append(f"the change's commits are also in {_shown(top.name)}, the declaration's repository; "
                             "ancestry was read there")
         if landings is not None:
             evidence.append("the landing data was not read: the pair is in one repository, where ancestry decides")
-        return _ancestry(top, rel, holders, change, evidence), None
-    if landings is None:
-        evidence.append(f"the change's commits (the first {(change.first or '')[:12]}) are not in the declaration's "
-                        "repository: no clock orders the pair (this release reads no landing clock, and author and "
-                        "committer dates are not one)")
-        return _Clock(), None
+        if host is not None:
+            evidence.append("the host's landing record was not read: the pair is in one repository, where ancestry "
+                            "decides")
+        return _ancestry(top, rel, holders, change, evidence), None, None
     evidence.append(f"the change's commits (the first {(change.first or '')[:12]}) are not in the declaration's "
                     "repository: only the order of first landing, as coord's mirror or the repository host records "
-                    "it, could order the pair, and this release reads neither")
-    return _Clock(), _landing_claim(top, holders, change, landings, evidence)
+                    "it, can order the pair (author and committer dates are not a clock)")
+    claim = None if landings is None else _landing_claim(top, holders, change, landings, evidence)
+    if host is None:
+        evidence.append("the host's record was not read (--host-landings): no clock orders the pair")
+        return _Clock(), None, claim
+    from .landing import order  # imports this module
+
+    landing = order(decl, top, holders, change, host)
+    if landing["order"] is None:
+        evidence.append(f"{landing['clock']}: {landing['why']}: no order")
+        return _Clock(), landing, claim
+    evidence.append(f"{landing['clock']}: {landing['why']}")
+    return _Clock(landing["clock"], landing["order"], landing["declaration"]["commit"]), landing, claim
 
 
 # --------------------------------------------------------------------------------------------
@@ -2058,7 +2073,7 @@ def _declaration_side(decl: fx.Declaration, holders: list[str]) -> tuple[set[str
 def admissibility(decl: fx.Declaration, change_repo: str | Path | None = None, *,
                   change_commit: str | None = None, change_path: str | Path | None = None,
                   change_file: str | Path | None = None, ran: Ran | None = None, landings: Landings | None = None,
-                  input_sessions: Iterable[str] | None = None,
+                  host: Host | None = None, input_sessions: Iterable[str] | None = None,
                   inputs_basis: Mapping[str, Any] | str | None = None) -> dict[str, Any]:
     """``{independence, declared, clock, session, admissible, weight, evidence, ...}`` for a
     declaration (the module docstring states the rules).
@@ -2069,8 +2084,11 @@ def admissibility(decl: fx.Declaration, change_repo: str | Path | None = None, *
     ``change_path``: that path, when named (it must hold those bytes). ``change_commit``: the commit
     whose history is read (default: the checkout's HEAD); recorded, and never taken for the change's
     first commit. ``landings``: landing data handed over, for a pair in two repositories. It orders
-    nothing: what it says is the result's ``landing_claim`` (:func:`_landing_claim`), and such a pair
-    reads ``retrospective`` when its provenance names its change commit, else ``none``.
+    nothing: what it says is the result's ``landing_claim`` (:func:`_landing_claim`). ``host``: a
+    reader of the repository host (:class:`qworld.host.Host`), whose own record of first landings is the
+    clock of such a pair; what it showed is the result's ``landing`` (:func:`qworld.landing.order`).
+    Without it, or where the host's record does not settle the order, such a pair reads
+    ``retrospective`` when its provenance names its change commit, else ``none``.
     ``input_sessions``: the authoring sessions of the world's inputs (None: UNKNOWN), and
     ``inputs_basis`` how they were obtained (:func:`inputs_basis`). ``anchors`` keeps what the
     declaration's and the change's checkouts say of their default branch
@@ -2123,7 +2141,7 @@ def admissibility(decl: fx.Declaration, change_repo: str | Path | None = None, *
     holders = commits_holding(where[0], where[1], decl.digest, ["--all"]) if where is not None else []
     anchors = {"declaration": repository_anchors(where[0] if where is not None else None),
                "change": repository_anchors(change.repo)}
-    clock, claim = _read_clock(decl, change, holders, landings, evidence)
+    clock, landing, claim = _read_clock(decl, change, holders, landings, host, evidence)
     declaration_sessions, declaration_proven, declaration_why = _declaration_side(decl, holders)
     if not declaration_proven:
         evidence.append(f"the declaration's sessions are UNKNOWN: {declaration_why}")
@@ -2147,6 +2165,7 @@ def admissibility(decl: fx.Declaration, change_repo: str | Path | None = None, *
 
     def verdict(arm: str, admissible: bool, weight: float) -> dict[str, Any]:
         return {"independence": arm, "declared": declared, "clock": clock.name, "declaration_commit": clock.commit,
+                "declaration_path": _shown(where[1]) if where is not None else None, "change_home": change.home,
                 "change_commit": change.first, "change_commits": change.commits, "change_path": _shown(change.path),
                 "change_path_source": change.path_source, "change_blob": change.blob,
                 "change_ran": _shown(change.ran_where),
@@ -2157,6 +2176,7 @@ def admissibility(decl: fx.Declaration, change_repo: str | Path | None = None, *
                 "input_sessions": None if inputs is None else sorted(inputs),
                 "inputs_basis": dict(inputs_basis) if isinstance(inputs_basis, Mapping) else inputs_basis,
                 "landings": None if landings is None else landings.describe(), "landing_claim": claim,
+                "landing": landing,
                 "anchors": anchors}
 
     # the arm: the clock's, capped by what the declaration's own text shows and says

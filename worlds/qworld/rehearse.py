@@ -91,6 +91,7 @@ from . import schema as schema_mod
 from . import sufficiency as suff
 from .model import (Catalog, CellClass, MutantResult, MutantStatus, Outcome, QworldError, Scenario, State, Verdict,
                     encode_value, key_of)
+from .host import Host
 from .pg import Psql, check_rehearsable, new_world_id, world_db_name, world_id_of
 from .recipes import REGISTRY, Registry
 from .recipes import coord_cases as _coord_cases  # noqa: F401  (registers the case recipes)
@@ -175,6 +176,9 @@ class Options:
     change_commit: str | None = None
     change_path: Path | str | None = None
     landings: firewall_mod.Landings | None = None
+    #: a reader of the repository host (``qworld.host.Host``), whose own record of first landings is
+    #: the clock of a pair in two repositories; None asks no host
+    host: Host | None = None
     inputs_repo: Path | None = None
     input_sessions: frozenset[str] | None = None
     image_reader: Callable[[str, str], firewall_mod.Ran] | None = None
@@ -1341,7 +1345,8 @@ def rehearse(psql: Psql, decl_path: Path, options: Options | None = None) -> Res
         fw = firewall_mod.admissibility(decl, options.change_repo, change_commit=options.change_commit,
                                         change_path=options.change_path,
                                         ran=change_ran(decl, options, prepared, (shipped_subject or subject).path),
-                                        landings=options.landings, input_sessions=sessions, inputs_basis=basis)
+                                        landings=options.landings, host=options.host, input_sessions=sessions,
+                                        inputs_basis=basis)
         all_killed = all(mutant_expectation_met(m) for m in mutants) if options.mutants else None
         claims = suff.classify(decl, prepared.catalog, basis=prepared.profile, classes=prepared.classes,
                                change_sql=subject.sql, outcome=result.outcome,

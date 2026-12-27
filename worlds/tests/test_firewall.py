@@ -12,7 +12,7 @@ commit of the change and every commit holding one of the change's blobs, and str
 every commit that introduced a near copy of the change (a file with its suffix, of any ref's
 history, at least firewall.COPY_THRESHOLD percent alike to a version of it). Across two
 repositories that clock is the order of first landing as coord's mirror or the repository host
-records it, which this release does not read: landing data handed over orders nothing either way,
+records it (tests/test_host.py): landing data handed over orders nothing either way,
 and what it says is recorded as the result's landing claim (an unmerged change included, and a near
 copy in the reference commit's tree). Every ref and every origin is the checkout's word, and a
 remote-tracking ref counts only beside an ``origin`` remote. ``session`` is recorded beside the arm
@@ -692,7 +692,7 @@ def claim(result: dict) -> dict:
 
 class LandingTests(unittest.TestCase):
     """A declaration and a change in two repositories. Section (i).2 orders such a pair by first
-    landing as coord's mirror or the repository host records it, and this release reads neither:
+    landing as coord's mirror or the repository host records it (tests/test_host.py):
     landing data handed over (a file, or code) orders NOTHING, either way (review round 3, finding
     A5). What it says is the result's ``landing_claim``; the pair reads ``retrospective`` when the
     provenance names the change's commit, else ``none``. Each commit the claim rests on is landed in
@@ -770,7 +770,7 @@ class LandingTests(unittest.TestCase):
         result = self.judge(None)
         self.assertOrdersNothing(result)
         self.assertIsNone(result["landing_claim"])
-        self.assertIn("this release reads no landing clock", evidence(result))
+        self.assertIn("the host's record was not read (--host-landings): no clock orders the pair", evidence(result))
         for data, why in ((self.landings(**{self.d1: "2026-09-01T00:00:00"}), "neither is refs/remotes/origin/main"),
                           (self.landings(**{self.change: "2026-09-02T00:00:00"}), "no commit holding this declaration")):
             with self.subTest(landings=sorted(data.landed_at)):
@@ -2811,7 +2811,7 @@ class QueryHomeTests(unittest.TestCase):
         through_home = firewall.admissibility(load(decl), web.dir, change_file=original, input_sessions=INPUTS)
         self.assertEqual((through_home["independence"], through_home["clock"], through_home["change_commits"],
                           firewall.exit_code(through_home)), ("none", "none", [written], 6))
-        self.assertIn("are not in the declaration's repository: no clock orders the pair", evidence(through_home))
+        self.assertIn("are not in the declaration's repository: only the order of first landing", evidence(through_home))
         web, written, coord, decl, copy = self.pair("qontinui/qontinui-web", names_its_change=True)
         original = web.dir / "backend" / "queries" / "items_kind.sql"
         for checkout, ran in ((coord.dir, copy), (web.dir, original)):
