@@ -16,8 +16,9 @@ that does define production coord:
 * no second compose file sits beside it: the boot unit runs ``docker compose``
   without ``-f``, which would merge one in unseen.
 
-Each rule is also run against a broken copy of the real coord service, so a rule
-that stopped matching fails here instead of passing for good.
+Each rule on the services is also run against a broken copy of the real file, so a
+rule that stopped matching fails here instead of passing for good. The
+second-compose-file rule is checked on the real directory only.
 
 Offline and stdlib only: it parses the compose file as text, with no Docker.
 """
@@ -70,7 +71,9 @@ def violations(text: str) -> list[str]:
     # `extends` would bring in keys this file does not show.
     refused = ("entrypoint", "command", "extends", "stop_signal")
     found += [f"coord-sets-{key}" for key in refused if key in coord]
-    if coord.get("init", ("true", []))[0] != "true":
+    # Every occurrence: `coord` keeps the last, which would hide an earlier one.
+    inits = [value for key, value, _ in _entries(services["coord"], 4) if key == "init"]
+    if any(value != "true" for value in inits):
         found.append("coord-init-not-true")
 
     if coord.get("image", ("", []))[0] != IMAGE:
@@ -128,6 +131,8 @@ class ProdCoordInvariants(unittest.TestCase):
             with self.subTest(expected):
                 self.assertEqual(self.broken("image:", image + added), [expected])
         self.assertEqual(self.broken("image:", image + "    init: true\n"), [])
+        masked = image + "    init: false\n    init: true\n"
+        self.assertEqual(self.broken("image:", masked), ["coord-init-not-true"])
         other = "    image: qontinui-prod-coord:latest\n"
         self.assertEqual(self.broken("image:", other), ["coord-image"])
 
