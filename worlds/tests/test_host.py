@@ -332,14 +332,7 @@ class LandingOrderTests(Pair):
         self.recreated()
         result = self.judge()
         self.assertEqual(self.arm(result), UNORDERED, F.evidence(result))
-        self.assertEqual(result["landing"]["change"]["earliest"], "2026-06-01T00:00:00+00:00")  # its deletion
-
-    def test_a_branch_created_again_after_both_landed_costs_nothing(self) -> None:
-        self.hub.move(STACK, self.declare(), T1)
-        c = self.change()
-        self.hub.move(COORD, host.ZERO, T2, kind="branch_deletion", fetched=False)
-        self.hub.move(COORD, c, T3, kind="branch_creation")
-        self.assertEqual(self.arm(self.judge()), TEMPORAL)
+        self.assertIsNone(result["landing"]["change"]["earliest"])
 
     def test_a_branch_created_again_without_the_change_costs_nothing(self) -> None:
         self.hub.move(COORD, host.ZERO, T1, kind="branch_deletion", fetched=False)
@@ -656,6 +649,7 @@ class CheckRecordTests(Pair):
         cases = {
             "a commit the host has never seen": (("anchors", "change", "ref_commit"), made_up,
                                                  "anchors.change.ref_commit"),
+            "no commit at all": (("anchors", "change", "ref_commit"), host.ZERO, "anchors.change.ref_commit"),
             "a commit on no default branch": (("anchors", "change", "ref_commit"), branch, "anchors.change.ref_commit"),
             "the declaration's anchor": (("anchors", "declaration", "ref_commit"), made_up,
                                          "anchors.declaration.ref_commit"),
@@ -880,11 +874,12 @@ class CheckRecordTests(Pair):
         self.hub.move(COORD, self.c, T2, kind="branch_creation")
         self.assertEqual(self.refused(doc), {"landing.change"})
 
-    def test_a_branch_created_again_after_both_landed_is_held(self) -> None:
-        """Review round 4: the branch stood when the declaration landed, so what it held then is known."""
+    def test_a_branch_created_again_after_both_landed_is_refused(self) -> None:
+        """Review round 5: the log does not show that the branch was the default before its deletion, so
+        what it was created with may have landed elsewhere first. Strict, and said in DESIGN.md."""
         self.hub.move(COORD, host.ZERO, T3, kind="branch_deletion", fetched=False)
         self.hub.move(COORD, self.c, T4, kind="branch_creation")
-        self.assertEqual(self.refused(self.doc), set())
+        self.assertEqual(self.refused(self.doc), {"landing.change"})
 
     def test_an_anchor_a_force_push_took_off_the_branch_was_real(self) -> None:
         """Review round 4: the log names it as a head the branch had."""
