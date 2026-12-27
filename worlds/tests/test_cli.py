@@ -80,6 +80,14 @@ class SkeletonTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=True), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(cli.main(["catalog", "--db", "w_x_qworld"]), 2)
 
+    def test_check_record_refuses_what_names_nothing_the_host_could_hold(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "r.json"
+            path.write_text("{}", encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(cli.main(["check-record", str(path)]), 6)
+        self.assertEqual(json.loads(out.getvalue())["verdict"], "refused")
+
     def test_python_dash_m_runs_the_cli(self) -> None:
         proc = subprocess.run([sys.executable, "-m", "qworld", "--version"], cwd=_pg.WORLDS,
                               capture_output=True, text=True, timeout=60)
