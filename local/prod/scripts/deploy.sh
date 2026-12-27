@@ -95,6 +95,16 @@
 # A deploy that leaves the container in place counts it again next time: lines
 # with the same `container` are cumulative, so never add them up.
 # `ws_auth_carrier_tally.py --report DAYS` reads the file.
+#
+# FAILED WEB CONTAINER. A rollback of web recreates its container, and with it
+# discards the only evidence of why the new build did not answer. So before the
+# previous tag is started, one file /data/prod/logs/web-failed-<UTC time>.XXXXXX
+# (root only, the newest 10 kept) records the container's state and health
+# results, the host's load and pressure, a traceback of every thread when the
+# image can give one, and its last 5000 log lines (20 MB at most). It names no
+# environment variable, and nothing of it reaches the caller: application logs
+# can hold secrets. Best-effort: it never changes the exit code, usually takes about two
+# seconds, 7 s when docker does not answer at all, and 22 s at the very most.
 set -euo pipefail
 set -E   # the ERR trap below also covers functions
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -159,6 +169,60 @@ keep_carrier_tally() {
   printf '%s\n' "$line" >> "$LOGDIR/ws-auth-carrier.jsonl"
 }
 
+# docker_soon <docker arguments>: docker with a 5 s limit (7 s if it ignores TERM).
+# rollback ignores the signals, and a child inherits an ignored one: they are put
+# back to their defaults first, or uutils' timeout cannot end docker with TERM.
+docker_soon() ( trap - INT TERM HUP PIPE; exec timeout -k 2 5 docker "$@" )
+
+# keep_failed_web <container> <reason>: write the record described in the header
+# (FAILED WEB CONTAINER). Nothing is written when the container does not run
+# $tag: `up` failed before it replaced the old one, whose log says nothing here.
+# When docker cannot say, the host's load and pressure are kept alone: a host too
+# busy to answer is the case they explain. Call it in a subshell: not even a
+# fatal shell error in here may end the rollback.
+keep_failed_web() {
+  local seen image="" running="" dumps="" f p
+  # The label is the image's; a container inherits it. State, whose health output
+  # may be long, comes last and is not read back.
+  if seen="$(docker_soon inspect -f '{{.Config.Image}} {{.State.Running}} {{with index .Config.Labels "org.qontinui.web-candidate"}}{{.}}{{else}}0{{end}}
+id={{.Id}} image={{.Image}} restarts={{.RestartCount}}
+state={{json .State}}' "$1" 2>/dev/null)"; then
+    read -r image running dumps <<<"${seen%%$'\n'*}"
+    [ "$image" = "qontinui-prod-web:$tag" ] || return 0
+  else
+    seen="container state unknown: docker inspect failed or took over 5 s"
+  fi
+  f="$(umask 077; mktemp "$LOGDIR/web-failed-$(date -u +%Y%m%dT%H%M%SZ).XXXXXX")" || return 1
+  {
+    echo "web $tag, container $1: $2"
+    for p in /proc/loadavg /proc/pressure/cpu /proc/pressure/io /proc/pressure/memory; do
+      echo "$p:"; cat "$p"
+    done
+    printf '%s\n' "$seen"
+    if [ -n "$image" ]; then
+      # Only an image with the label has a SIGUSR1 handler (faulthandler, which
+      # prints and goes on); the signal would end any other.
+      if [ "$running" = true ] && [ "$dumps" = 1 ]; then
+        docker_soon kill -s USR1 "$1" && sleep 1
+      fi
+      echo "docker logs:"
+      docker_soon logs -t --tail 5000 "$1" 2>&1 | tail -c 20000000
+      echo "docker logs: exit ${PIPESTATUS[0]}"
+    fi
+    echo "end of record"
+  } >"$f" 2>&1 || {
+    # The last write failed: a full disk. What fits is kept, an empty file is
+    # not, and neither pushes out an older record.
+    [ -s "$f" ] || { rm -f "$f"; return 1; }
+    echo "deploy: kept part of a record of the failed container in $f" >&2
+    return 0
+  }
+  # The names sort by time.
+  find "$LOGDIR" -maxdepth 1 -type f -name 'web-failed-*' | sort -r | tail -n +11 \
+    | while read -r p; do rm -f "$p"; done
+  echo "deploy: kept a record of the failed container in $f" >&2
+}
+
 # rollback <reason>: put the previous tag back and exit 3 (healthy) or 1.
 # Runs with every signal ignored and errexit off: it must finish.
 rollback() {
@@ -177,6 +241,9 @@ rollback() {
   fi
   if ! set_tag "$key" "$prev"; then
     log rollback-failed "$1: could not record $key=$prev"; echo "deploy: could not record $key=$prev" >&2; exit 1
+  fi
+  if [ "$svc" = web ]; then
+    ( keep_failed_web qontinui-prod-web "$1" ) || echo "deploy: no record kept of the failed container" >&2
   fi
   if dc up -d --no-deps "$svc" && healthy; then
     log rolled-back "$1"; echo "deploy: $svc back on $prev and healthy" >&2; exit 3
