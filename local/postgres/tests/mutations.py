@@ -386,6 +386,30 @@ MUTATIONS = {
         "  for d in; do\n",
         ["test_installer.InstallerTest.test_01f_a_closed_parent_directory_fails"],
     ),
+    "check-ignores-closed-pgbackrest-dirs": (
+        "lib/qpg/hostcfg.py",
+        "    out += _postgres_dir_check(CONF_D, root, listed=True)\n",
+        "",
+        ["test_installer.PgBackRestReposTest.test_00_a_closed_pgbackrest_directory_fails"],
+    ),
+    "check-ignores-postgres-group": (
+        "lib/qpg/hostcfg.py",
+        "            need <<= 3\n",
+        "            need <<= 0\n",
+        ["test_installer.PgBackRestReposTest.test_00b_owner_and_group_bits_admit_postgres"],
+    ),
+    "check-ignores-unreadable-pgbackrest-conf": (
+        "lib/qpg/hostcfg.py",
+        '            out.append((bool(mode & 0o040), f"{m.path}: group-readable [{oct(mode)}]"))\n',
+        "",
+        ["test_installer.PgBackRestReposTest.test_00c_an_unreadable_pgbackrest_conf_fails"],
+    ),
+    "check-ignores-unreadable-conf-d-file": (
+        "lib/qpg/hostcfg.py",
+        "                    if not mode & 0o044:\n",
+        "                    if False:\n",
+        ["test_installer.PgBackRestReposTest.test_00d_an_unreadable_extra_conf_d_file_fails"],
+    ),
     # 2026-12-27: a narrow checkout or umask installs code that postgres cannot read.
     "install-keeps-narrow-code-modes": (
         "install.sh",

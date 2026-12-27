@@ -140,7 +140,7 @@ def render(cfg: Config, allow_placeholders: bool = False) -> list[Managed]:
                              _template(f"systemd/qontinui-pg-{unit}").format(**values), 0o644))
     if pgb:
         repos = pgbackrest_repos(cfg, allow_placeholders)
-        files.append(Managed("/etc/pgbackrest/pgbackrest.conf",
+        files.append(Managed(PGBACKREST_CONF,
                              render_pgbackrest(cfg, values, repos, allow_placeholders), 0o640))
         for repo in repos:
             files += _backup_units(repo, values)
@@ -199,6 +199,7 @@ BACKUP_LOCK_WAIT_SECS = 43200
 # timeout there would let a stalled repository hold WAL back from the healthy ones.
 BACKUP_TIMEOUTS = "--io-timeout=900 --protocol-timeout=3600 --archive-timeout=1800"
 CONF_D = "/etc/pgbackrest/conf.d"
+PGBACKREST_CONF = "/etc/pgbackrest/pgbackrest.conf"
 
 
 @dataclass
@@ -392,6 +393,32 @@ def _secret_file_checks(path: str, want_keys: list[str], root: str) -> list[tupl
     return out
 
 
+def _postgres_dir_check(path: str, root: str, listed: bool) -> list[tuple[bool, str]]:
+    """Whether pgBackRest, running as postgres, can enter ``path`` (and, with
+    ``listed``, list it). Read as the mode bits: --check runs as root. A missing
+    one is left to the file checks."""
+    full = os.path.join(root, path.lstrip("/")) if root else path
+    try:
+        st = os.stat(full)
+    except OSError:
+        return []
+    need = 0o005 if listed else 0o001
+    try:
+        import grp
+        import pwd
+
+        if st.st_uid == pwd.getpwnam("postgres").pw_uid:
+            need <<= 6
+        elif st.st_gid == grp.getgrnam("postgres").gr_gid:
+            need <<= 3
+    except (ImportError, KeyError):
+        pass  # no postgres account: only the bits for others could admit it
+    ok = st.st_mode & need == need
+    fix = "" if ok else " (chown root:postgres and chmod 0750)"
+    return [(ok, f"{path}: postgres can {'read and enter' if listed else 'enter'} it "
+                 f"[{oct(st.st_mode & 0o777)}]{fix}")]
+
+
 def _indexed_repo_options(text: str) -> list[tuple[int, str, str]]:
     """(index, full option name, value) for every repoN-* line of a pgBackRest
     file. An un-indexed ``repo-*`` name (pgBackRest's deprecated spelling, still
@@ -452,6 +479,8 @@ def check_pgbackrest(cfg: Config, root: str, allow_placeholders: bool) -> list[t
                                                          "WAL back from the others until the queue limit)"))
     if not root:
         out.append(check_pgbackrest_version(_pgbackrest_version_text()))
+    out += _postgres_dir_check(os.path.dirname(CONF_D), root, listed=False)
+    out += _postgres_dir_check(CONF_D, root, listed=True)
     for r in repos:
         out.append((f"repo{r.index}-cipher-type=aes-256-cbc" in pgb.splitlines(),
                     f"pgBackRest repo{r.index} ({r.type}) is encrypted (aes-256-cbc)"))
@@ -467,6 +496,11 @@ def check_pgbackrest(cfg: Config, root: str, allow_placeholders: bool) -> list[t
         for name in sorted(os.listdir(conf_d)):
             if name.endswith(".conf"):
                 try:
+                    # 0600 root reads fine here and not as postgres.
+                    mode = os.stat(os.path.join(conf_d, name)).st_mode & 0o777
+                    if not mode & 0o044:
+                        out.append((False, f"{CONF_D}/{name}: postgres can read it [{oct(mode)}]"
+                                           " (chown root:postgres and chmod 0640)"))
                     with open(os.path.join(conf_d, name), encoding="utf-8") as fh:
                         sources.append((f"conf.d/{name}", fh.read()))
                 except OSError as exc:
@@ -651,6 +685,14 @@ def check_files(cfg: Config, root: str, allow_placeholders: bool = False) -> lis
         out.append((current == m.content, f"{m.path}: matches the rendered content"))
         mode = os.stat(path).st_mode & 0o777
         out.append(((mode & ~m.mode) == 0, f"{m.path}: mode {oct(mode)} no wider than {oct(m.mode)}"))
+        if m.path == PGBACKREST_CONF:
+            # pgBackRest reads it as postgres, so "no wider" is not enough.
+            out.append((bool(mode & 0o040), f"{m.path}: group-readable [{oct(mode)}]"))
+            if not root:
+                import grp
+
+                group = grp.getgrgid(os.stat(path).st_gid).gr_name
+                out.append((group == "postgres", f"{m.path}: group postgres [{group}]"))
     version, name = cluster(cfg)
     hba_path = os.path.join(root, f"etc/postgresql/{version}/{name}/pg_hba.conf") if root else \
         f"/etc/postgresql/{version}/{name}/pg_hba.conf"

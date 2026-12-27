@@ -13,6 +13,7 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -324,6 +325,57 @@ class PgBackRestReposTest(unittest.TestCase):
         self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
         fails = [ln for ln in res.stdout.splitlines() if ln.startswith("FAIL")]
         self.assertTrue(any(needle in ln for ln in fails), f"no FAIL line mentions {needle!r}:\n{res.stdout}")
+
+    def test_00_a_closed_pgbackrest_directory_fails(self):
+        res = self.install()
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        for name in ("etc/pgbackrest", "etc/pgbackrest/conf.d"):
+            with self.subTest(name):
+                path = os.path.join(self.root, name)
+                os.chmod(path, 0o700)
+                verb = "read and enter" if name.endswith("conf.d") else "enter"
+                self.assert_check_fails(f"/{name}: postgres can {verb} it")
+                os.chmod(path, 0o755)
+
+    def test_00b_owner_and_group_bits_admit_postgres(self):
+        sys.path.insert(0, os.path.join(SRC, "lib"))
+        from qpg import hostcfg
+
+        path = os.path.join(self.tmp, "d")
+        os.mkdir(path)
+        st = os.stat(path)
+        nobody = mock.Mock(pw_uid=st.st_uid + 1, gr_gid=st.st_gid + 1)
+        as_owner = mock.Mock(pw_uid=st.st_uid)
+        as_group = mock.Mock(gr_gid=st.st_gid)
+        for mode, user, group, listed, want in (
+            (0o500, as_owner, nobody, True, True),
+            (0o050, as_owner, nobody, True, False),
+            (0o050, nobody, as_group, True, True),
+            (0o005, nobody, as_group, True, False),
+            (0o010, nobody, as_group, False, True),
+            (0o010, nobody, as_group, True, False),
+        ):
+            with self.subTest(mode=oct(mode), listed=listed, want=want), \
+                    mock.patch("pwd.getpwnam", return_value=user), \
+                    mock.patch("grp.getgrnam", return_value=group):
+                os.chmod(path, mode)
+                self.assertIs(hostcfg._postgres_dir_check(path, "", listed)[0][0], want)
+        os.chmod(path, 0o755)
+
+    def test_00c_an_unreadable_pgbackrest_conf_fails(self):
+        res = self.install()
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        os.chmod(os.path.join(self.root, "etc/pgbackrest/pgbackrest.conf"), 0o600)
+        self.assert_check_fails("/etc/pgbackrest/pgbackrest.conf: group-readable")
+
+    def test_00d_an_unreadable_extra_conf_d_file_fails(self):
+        res = self.install()
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        path = self.conf_d("operator.conf")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("[global]\n")
+        os.chmod(path, 0o600)
+        self.assert_check_fails("/etc/pgbackrest/conf.d/operator.conf: postgres can read it")
 
     def test_01_two_sftp_repos_and_a_disabled_s3_one(self):
         res = self.install()
