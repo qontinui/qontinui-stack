@@ -1,11 +1,11 @@
 """What the repository host itself records of a repository (DESIGN.md §13): its default branch, every
-move of that branch with the host's own time, and whether it holds a commit or a file.
+move of that branch with the host's own time, whether it holds a commit or a file, and a head's history.
 
 This is the clock section (i).2 of the vetted plan asks for across two repositories: *the order of first
 landing on each default branch, as the repository host records it*. GitHub logs each move of a branch
 (``GET /repos/{owner}/{repo}/activity``) with the head before it, the head after it and the time the
 SERVER saw it; whoever wrote a commit sets its dates, never that log. Everything here is read over HTTPS
-from :data:`API` (fixed in code: no option, variable or record names another host), and nothing read from
+from :data:`API` and github.com (fixed in code: no option, variable or record names another host), and nothing read from
 a checkout or a record is taken for the host's word.
 
 Three readings are kept apart: the host says yes, the host says no, and the host did not answer
@@ -13,8 +13,8 @@ Three readings are kept apart: the host says yes, the host says no, and the host
 that does not add up). The third is UNKNOWN: it orders nothing and holds nothing against a record.
 
 A token is optional (the public repositories answer without one) and comes only from the environment
-(:data:`TOKEN_ENV`); it is sent to :data:`API` alone (a redirect is refused, never followed) and is in
-no message, record or argument."""
+(:data:`TOKEN_ENV`); it is sent to :data:`API` and, to fetch a history with git, to github.com, and
+nowhere else (a redirect is refused, never followed), and is in no message, record or argument."""
 
 from __future__ import annotations
 
@@ -27,9 +27,13 @@ import http.client
 import json
 import os
 import re
+import shutil
+import subprocess
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+import weakref
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Sequence
 
@@ -113,6 +117,10 @@ def _https(url: str, headers: Mapping[str, str], timeout: float = 60.0) -> Answe
         raise HostError(f"no answer from {API} ({type(exc).__name__})") from None
 
 
+def _git_url(repository: str) -> str:
+    return f"https://github.com/{repository}.git"
+
+
 def _instant(text: Any) -> dt.datetime:
     try:
         at = dt.datetime.fromisoformat(str(text).replace("Z", "+00:00"))
@@ -124,10 +132,12 @@ def _instant(text: Any) -> dt.datetime:
 
 
 class Host:
-    """A reader of :data:`API`. ``fetch`` is the transport (tests hand one in; the CLI never does).
+    """A reader of :data:`API`. ``fetch`` is the transport and ``remote`` a repository's git URL
+    (tests hand them in; the CLI never does).
     Each branch log is read once per reader."""
 
-    def __init__(self, fetch: Fetch | None = None, *, environ: Mapping[str, str] | None = None) -> None:
+    def __init__(self, fetch: Fetch | None = None, *, environ: Mapping[str, str] | None = None,
+                 remote: Callable[[str], str] | None = None) -> None:
         env = os.environ if environ is None else environ
         self._fetch: Fetch = fetch or _https
         name = next((name for name in TOKEN_ENV if env.get(name, "").strip()), None)
@@ -135,6 +145,8 @@ class Host:
         if self._token is not None and not re.fullmatch(r"[!-~]+", self._token):
             raise HostError(f"${name} is not a token: it holds a space or a control character")
         self._readable: set[str] = set()
+        self._remote = remote or _git_url
+        self._histories: dict[str, str] = {}
         self._logs: dict[str, BranchLog] = {}
         self._branches: dict[str, str] = {}
 
@@ -248,19 +260,6 @@ class Host:
                        f"the default branch of {repository}")
             self._readable.add(repository)
 
-    def path_commits(self, repository: str, head: str, path: str) -> list[str]:
-        """The commits in the history of ``head`` that touched ``path``, newest first: a file deleted
-        since is still told of. More than one page is UNKNOWN."""
-        what = f"the history of {path} in {repository} {head[:12]}"
-        answer = self._get(f"/repos/{self._named(repository)}/commits",
-                           {"sha": self._commit(head), "path": self._path(path), "per_page": PAGE})
-        rows = self._json(answer, what)
-        if not isinstance(rows, list) or not all(isinstance(r, dict) and _SHA.fullmatch(str(r.get("sha"))) for r in rows):
-            raise HostError(f"{what}: not a list of commits")
-        if _NEXT.search(answer.headers.get("link", "")):
-            raise HostError(f"{what}: more than {PAGE} commits")
-        return [r["sha"] for r in rows]
-
     @staticmethod
     def _path(path: str) -> str:
         """``path`` as git spells it. The host resolves dot segments, even into another repository."""
@@ -286,15 +285,52 @@ class Host:
             raise HostError(f"{what}: the host answered {status!r}")
         return status in ("ahead", "identical")
 
-    def tree(self, repository: str, commit: str) -> dict[str, str]:
-        """``{path: blob}`` of a commit's whole tree."""
-        what = f"the tree of {repository} {commit[:12]}"
-        doc = self._json(self._get(f"/repos/{self._named(repository)}/git/trees/{self._commit(commit)}",
-                                   {"recursive": 1}), what)
-        rows = doc.get("tree") if isinstance(doc, dict) else None
-        if not isinstance(rows, list) or doc.get("truncated") is not False:
-            raise HostError(f"{what}: the host did not list all of it")
-        return {str(r.get("path")): str(r.get("sha")) for r in rows if isinstance(r, dict) and r.get("type") == "blob"}
+    def history(self, repository: str, heads: Sequence[str]) -> str:
+        """A bare git repository that holds every commit of the histories of ``heads`` with their trees
+        (never a file's bytes), fetched by commit id: git's own hashes make them the host's. The REST
+        listing of a path's commits is no substitute: at a merge it follows only a parent whose file is
+        the merge's, so it can leave out a change that landed and was reverted. The host serves a head
+        no branch reaches too; one it no longer serves is UNKNOWN."""
+        if repository not in self._histories:
+            made = tempfile.mkdtemp(prefix="qworld-history-")
+            weakref.finalize(self, shutil.rmtree, made, True)  # removed with this reader
+            self._git(made, "init", "-q", "--bare")
+            self._histories[repository] = made
+        where = self._histories[repository]
+        wanted = list(dict.fromkeys(self._commit(h) for h in heads))
+        # the newest first: it holds most of the others
+        for some in (wanted[-1:], wanted):
+            held = self._git(where, "cat-file", "--batch-check=%(objecttype)", stdin="".join(f"{h}\n" for h in some))
+            missing = [h for h, kind in zip(some, held.splitlines()) if kind != "commit"]
+            if missing:
+                self._git(where, "fetch", "-q", "--no-tags", "--no-write-fetch-head", "--filter=blob:none", "--stdin",
+                          self._remote(self._named(repository)), stdin="".join(f"{h}\n" for h in missing),
+                          what=f"the history of {repository}")
+                # nothing is fetched later behind a read's back
+                self._git(where, "config", "--remove-section", f"remote.{self._remote(repository)}")
+        return where
+
+    def _git(self, where: str, *args: str, stdin: str = "", what: str = "a history") -> str:
+        """git in ``where`` under no configuration but this one. The token goes to github.com alone,
+        by the environment: an argument list is readable by every process."""
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0")
+        config = {"http.followRedirects": "false", "gc.auto": "0", "maintenance.auto": "false"}
+        if self._token:
+            basic = base64.b64encode(f"x-access-token:{self._token}".encode()).decode()
+            config["http.https://github.com/.extraHeader"] = f"Authorization: Basic {basic}"
+        env["GIT_CONFIG_COUNT"] = str(len(config))
+        for i, (key, value) in enumerate(config.items()):
+            env.update({f"GIT_CONFIG_KEY_{i}": key, f"GIT_CONFIG_VALUE_{i}": value})
+        try:
+            done = subprocess.run(["git", "-C", where, *args], input=stdin.encode(), capture_output=True, env=env,
+                                  timeout=600)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise HostError(f"{what}: git {args[0]} did not run to an end ({type(exc).__name__})") from None
+        if done.returncode != 0:
+            raise HostError(f"{what}: git {args[0]} exited {done.returncode} (the host does not serve it to this reader, "
+                            f"or did not answer; a private repository needs ${TOKEN_ENV[0]})")
+        return done.stdout.decode("ascii", "replace")
 
     def file(self, repository: str, commit: str, path: str) -> bytes | None:
         """The bytes at ``path`` in ``commit``; None when the host says that commit has no such file."""
