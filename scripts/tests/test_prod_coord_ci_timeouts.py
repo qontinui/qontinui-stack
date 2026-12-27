@@ -4,8 +4,8 @@ Plan 2026-12-03-merge-ci-timeout-is-below-the-candidate-envelope-p90. coord
 drops a ``COORD_MERGE_CI_TIMEOUT_BY_REPO`` entry that is malformed, at or below
 its 900 s candidate-CI heal delay, or at or above
 ``COORD_MERGE_CANDIDATE_CI_HARD_CAP_SECS``; the repo then falls back to 1800 s
-with only a boot warning. qontinui-coord tests this against its
-``deploy/taskdef.json``, which no deploy reads, so the live pair is checked here.
+with only a boot warning. The live pair is set in the compose file, so it is
+checked here.
 
 Offline and stdlib only: it parses the compose file as text, with no Docker.
 """
