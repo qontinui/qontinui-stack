@@ -69,7 +69,7 @@ def _anchor(checks: _Checks, host: Host, name: str, anchor: Mapping[str, Any]) -
                       f"the record read {ref}; the default branch of {repository} is {branch}"):
         return None
     held = host.contains(repository, branch, commit) or commit in {
-        head for move in host.branch_log(repository).moves for head in (move.before, move.after)}
+        head for move in host.branch_log(repository).moves for head in (move.before, move.after) if head != ZERO}
     checks.say(f"{name}.ref_commit", held,
                f"{commit[:12]} is {'' if held else 'neither '}on {repository} {branch}{' or' if held else ' nor'} a head "
                "it had, as the host records it")
@@ -198,7 +198,7 @@ def _clock(checks: _Checks, host: Host, fire: Mapping[str, Any], decl_repo: str,
         if shown:
             commit, how = next(iter(shown.items()))
             checks.say("landing.change", False, f"{repository} {commit[:12]} {how}, and its default branch had had it when "
-                                                f"the declaration landed ({move.at.isoformat()})")
+                                                f"the declaration landed ({move.at.isoformat()}), or was created with it later")
             return
     checks.say("landing.change", True, f"no head either default branch had had by {move.at.isoformat()} shows the change")
 

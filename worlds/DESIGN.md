@@ -342,7 +342,7 @@ The declaration's arm:
   that landed in either repository (the change's commits, those adding its path or holding one of its blobs, and those
   introducing a near copy), or while none had landed by the host's head, read no earlier. `after`: the change landed no
   later; a tie is `after`. The checkout must hold every head the log shows up to the declaration's landing, those a force
-  push took off the branch included (the host still serves them: `landing.unseen` names the ones to fetch), and the
+  push took off the branch included (`landing.unseen` names the ones to fetch; a host that has dropped one leaves the pair unordered), and the
   searches for the change read them whether or not a ref still reaches them; one it lacks leaves the pair unordered. So
   does a landing the log only brackets, because it skips a head or because the branch was created with it (another
   branch may have been the default before). A host that does not answer orders nothing. The result's `landing` block keeps both moves (id, heads, time). Landing data handed over
@@ -395,16 +395,17 @@ declaration's digest, and its text allows the arm (the firewall's own caps: it n
 `[rehearsal]`, calls itself nothing lower and has an independent source) and names, by its lane and home, the repository
 the change was read in; and the clock, read again over the change's
 history as the HOST tells it, not over the commits the record names. The histories are fetched with git, commits and
-trees only, by the ids the host's log gives (`host.Host.history`); the REST listing of a path's commits would leave out a
-change a merge undid. For `landing:github` (two repositories only) the declaration's move is in the log and its head
+trees only, by the ids the host's log gives (`host.Host.history`); the REST listing of a path's commits leaves out a
+change a merge undid (pallets/flask lists none for `docs/_static/flask-logo-sidebar.png`, which its history adds). For `landing:github` (two repositories only) the declaration's move is in the log and one of its two heads
 holds the declaration's commit (which a later force push may have taken off the branch), the record orders the pair
 `before`, and no head either default branch had had by then shows the change in its history: anything introduced at its
 path (an empty file and a symbolic link too), its bytes at any path (but for an empty file's), or a commit the record
 names as the change's. For `ancestry` (one repository only) every commit that shows the change, in the history of the
 head the record names or of any head the default branch had had when the declaration landed, descends from the
 declaration's commit; the firewall reads no host for such a pair, so there this check is the stricter one. A default
-branch that did not exist when the declaration landed counts with the head it was next created with: what the default
-branch before it held is not in this log. Of heads the log skips, only the last before a move can be seen. All three anchors are required. `held` exits 0, `refused` 6; a host that does not answer exits 2 and is neither. It
+branch created, or created again, after the declaration landed counts with the head it was created with: the log does
+not say whether that branch was the default before, nor what the default branch then held. So a record is refused once
+its branch is deleted and created again, though the reader ordered it before that. Of heads the log skips, only the last before a move can be seen. All three anchors are required. `held` exits 0, `refused` 6; a host that does not answer exits 2 and is neither. It
 shows that the anchors are real, not that the rehearsal ran or that `change_head` is the head under review: the evidence
 door runs the one and compares the other. What the record says beside
 these (the sessions and why they are disjoint, `landing.change` and the sentences) is the record's word, not checked. It

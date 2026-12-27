@@ -7,8 +7,9 @@ checkout says which head descends from which commit; the host says when each hea
 not meet, nothing is guessed:
 
 - the checkout must hold every head up to the declaration's landing, or the change may have landed in one
-  it cannot show and the pair is not ordered. The host serves the heads a force push took off the branch
-  too: ``unseen`` in the block names what to ``git fetch origin <commit>``. The searches for the change
+  it cannot show and the pair is not ordered. That includes the heads a force push took off the
+  branch, which the host serves for as long as it keeps them: ``unseen`` in the block names what to
+  ``git fetch origin <commit>``. The searches for the change
   read every head held, whether or not a ref still reaches it;
 - a head the log skips (a move whose ``before`` is not the last ``after``) landed somewhere between
   the two moves around it, and what the branch was created with landed at a time the log does not know
@@ -54,7 +55,7 @@ def first_landing(repo: str | Path, commit: str, log: BranchLog, present: set[st
     for move in log.moves:
         skipped = last is not None and move.before != last.after and move.before in holds
         if skipped or move.after in holds:
-            earliest = move.at if not skipped and move.before != ZERO else None if last is None else last.at
+            earliest = last.at if skipped and last is not None else None if move.before == ZERO else move.at
             return Landed(commit, earliest, move.at, move)
         last = move
     return None
@@ -62,14 +63,14 @@ def first_landing(repo: str | Path, commit: str, log: BranchLog, present: set[st
 
 def heads_by(log: BranchLog, until: dt.datetime) -> list[str]:
     """Every head the branch had by ``until``, as far as the log shows, oldest first: a head it skips is
-    counted from the move before it, and a branch that did not exist at ``until`` counts with the head it was
-    next created with (what another default branch may have held by then)."""
+    counted from the move before it, and a branch created (or created again) later counts with the head it was
+    created with: another branch may have been the default before, and have held it by then."""
     heads: dict[str, None] = {}
     last: Move | None = None
     for move in log.moves:
         if last is None or last.at <= until:
             heads[move.before] = None
-        if move.at <= until or move.before == ZERO and (last is None or last.at <= until):
+        if move.at <= until or move.before == ZERO:
             heads[move.after] = None
         last = move
     heads.pop(ZERO, None)
