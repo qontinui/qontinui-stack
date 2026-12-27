@@ -379,7 +379,8 @@ checkout reaches (one never committed there, or on a deleted branch, as after a 
 version of the change outside its home (in another repository, or the other home of a query), a copy rewritten below `firewall.COPY_THRESHOLD` percent similarity to every version of the change, or a near copy
 under another suffix than the change's. Across two
 repositories a draft on a branch that never landed is not seen (the clock is first landing), nor one that landed only on a former
-default branch the current one was not created from. Every ref and remote the firewall reads is
+default branch the current one was not created from; and the log is that of today's default branch, so a declaration that
+landed on it before it was the default reads as landed then. Every ref and remote the firewall reads is
 the checkout's word, the `origin` URL that names a lane's home or the world's home included: a throwaway checkout
 can name the canonical URL and set its refs by hand, so an origin shows which repository a checkout says it is,
 never that it is one. A default-branch remote-tracking ref counts only in a repository with an `origin` remote
@@ -405,7 +406,7 @@ head the record names or of any head the default branch had had when the declara
 declaration's commit; the firewall reads no host for such a pair, so there this check is the stricter one. A default
 branch created, or created again, after the declaration landed counts with the head it was created with: the log does
 not say whether that branch was the default before, nor what the default branch then held. So a record is refused once
-its branch is deleted and created again, though the reader ordered it before that. Of heads the log skips, only the last before a move can be seen. All three anchors are required. `held` exits 0, `refused` 6; a host that does not answer exits 2 and is neither. It
+the change's branch is deleted and created again with the change, though the reader ordered it before that. Of heads the log skips, only the last before a move can be seen. All three anchors are required. `held` exits 0, `refused` 6; a host that does not answer exits 2 and is neither. It
 shows that the anchors are real, not that the rehearsal ran or that `change_head` is the head under review: the evidence
 door runs the one and compares the other. What the record says beside
 these (the sessions and why they are disjoint, `landing.change` and the sentences) is the record's word, not checked. It
