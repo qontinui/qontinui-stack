@@ -54,21 +54,22 @@ def first_landing(repo: str | Path, commit: str, log: BranchLog, present: set[st
     for move in log.moves:
         skipped = last is not None and move.before != last.after and move.before in holds
         if skipped or move.after in holds:
-            return Landed(commit, None if last is None else last.at if skipped else move.at, move.at, move)
+            return Landed(commit, last.at if skipped and last is not None else None if move.before == ZERO else move.at,
+                          move.at, move)
         last = move
     return None
 
 
 def heads_by(log: BranchLog, until: dt.datetime) -> list[str]:
     """Every head the branch had by ``until``, as far as the log shows, oldest first: a head it skips is
-    counted from the move before it, and a branch created later counts with the head it was created with
-    (what another default branch may have held by then)."""
+    counted from the move before it, and a branch created (or created again) later counts with the head it was
+    created with (what another default branch may have held by then)."""
     heads: dict[str, None] = {}
     last: Move | None = None
     for move in log.moves:
         if last is None or last.at <= until:
             heads[move.before] = None
-        if last is None or move.at <= until:
+        if move.before == ZERO or move.at <= until:
             heads[move.after] = None
         last = move
     heads.pop(ZERO, None)

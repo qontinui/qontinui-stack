@@ -202,15 +202,16 @@ class Host:
 
     def branch_log(self, repository: str) -> BranchLog:
         """Every move of the default branch, oldest first. The head is read BEFORE the log, and the log
-        must name it: a log that lags the branch is UNKNOWN, as is one that does not start with the
-        branch's creation or is out of order."""
+        must end at it (but for moves made since): a log that lags the branch is UNKNOWN, as is one that does
+        not start with the branch's creation or is out of order."""
         if repository in self._logs:
             return self._logs[repository]
         branch, what = self.default_branch(repository), f"the default branch of {repository}"
         answer = self._get(f"/repos/{repository}/git/ref/heads/{urllib.parse.quote(branch)}")
         doc = self._json(answer, what)
         obj = doc.get("object") if isinstance(doc, dict) else None
-        if not isinstance(doc, dict) or doc.get("ref") != f"refs/heads/{branch}" or not isinstance(obj, dict) or not _SHA.fullmatch(str(obj.get("sha"))):
+        if (not isinstance(doc, dict) or doc.get("ref") != f"refs/heads/{branch}" or not isinstance(obj, dict)
+                or not _SHA.fullmatch(str(obj.get("sha")))):
             raise HostError(f"{what}: the host answered for another ref")
         tip = obj["sha"]
         try:
@@ -237,8 +238,9 @@ class Host:
                             "may be missing from it")
         if any(later.at < earlier.at for earlier, later in zip(moves, moves[1:])):
             raise HostError(f"the log of {what} is not in the order of its times")
-        if tip not in {m.after for m in moves}:
-            raise HostError(f"the log of {what} does not name its head {tip[:12]} yet")
+        named = max((m.at for m in moves if m.after == tip), default=None)
+        if named is None or any(named < m.at < read_at for m in moves):
+            raise HostError(f"the log of {what} does not end at its head {tip[:12]} yet")
         self._logs[repository] = BranchLog(repository, branch, tuple(moves), tip, read_at)
         return self._logs[repository]
 
@@ -313,7 +315,7 @@ class Host:
     def _git(self, where: str, *args: str, stdin: str = "", what: str = "a history") -> str:
         """git in ``where`` under no configuration but this one. The token goes to github.com alone,
         by the environment: an argument list is readable by every process."""
-        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k != "SSH_ASKPASS"}
         env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0")
         config = {"http.followRedirects": "false", "gc.auto": "0", "maintenance.auto": "false"}
         if self._token:
