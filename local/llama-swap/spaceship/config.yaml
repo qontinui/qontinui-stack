@@ -1,12 +1,12 @@
 # RENDERED by docker/llama-swap/render_deploy_config.py - do not edit; re-render instead.
-# source: 18a180dcf20081276877461b319bc5f374f3e089:docker/llama-swap/config.yaml blob 9db71830f28ae0d765a24ddb75b378f863a95c47; dropped: qontinui-imagegen, Aria-UI/Aria-UI-base; absent: Aria-UI/Aria-UI-context-aware; rendered_at: 2026-12-15T12:36:00Z
+# source: 9396379b99ae8c0baaf99b977e300ee1a0985959:docker/llama-swap/config.yaml blob 4492b96fc4952c81438a33e604a8c218754e4d81; dropped: qontinui-imagegen, Aria-UI/Aria-UI-base; absent: Aria-UI/Aria-UI-context-aware; rendered_at: 2026-12-28T19:28:53Z
 healthCheckTimeout: 900
 logLevel: info
 logToStdout: both
 startPort: 5800
 models:
   ByteDance-Seed/UI-TARS-2B-SFT:
-    cmd: "/opt/venvs/vllm/bin/vllm serve ByteDance-Seed/UI-TARS-2B-SFT --host 127.0.0.1 --port ${PORT} --dtype bfloat16 --max-model-len 8192 --trust-remote-code\n"
+    cmd: "/opt/venvs/vllm/bin/vllm serve ByteDance-Seed/UI-TARS-2B-SFT --host 127.0.0.1 --port ${PORT} --dtype bfloat16 --max-model-len 8192\n"
     proxy: http://127.0.0.1:${PORT}
     checkEndpoint: /health
     ttl: 300
@@ -14,7 +14,7 @@ models:
     aliases:
     - ui-tars-2b
   ByteDance-Seed/UI-TARS-7B-SFT:
-    cmd: "/opt/venvs/vllm/bin/vllm serve ByteDance-Seed/UI-TARS-7B-SFT --host 127.0.0.1 --port ${PORT} --dtype bfloat16 --max-model-len 8192 --trust-remote-code\n"
+    cmd: "/opt/venvs/vllm/bin/vllm serve ByteDance-Seed/UI-TARS-7B-SFT --host 127.0.0.1 --port ${PORT} --dtype bfloat16 --max-model-len 8192\n"
     proxy: http://127.0.0.1:${PORT}
     checkEndpoint: /health
     ttl: 300
@@ -22,7 +22,7 @@ models:
     aliases:
     - ui-tars-7b
   ByteDance-Seed/UI-TARS-1.5-7B:
-    cmd: "/opt/venvs/vllm/bin/vllm serve ByteDance-Seed/UI-TARS-1.5-7B --host 127.0.0.1 --port ${PORT} --dtype bfloat16 --max-model-len 8192 --trust-remote-code\n"
+    cmd: "/opt/venvs/vllm/bin/vllm serve ByteDance-Seed/UI-TARS-1.5-7B --host 127.0.0.1 --port ${PORT} --dtype bfloat16 --max-model-len 8192\n"
     proxy: http://127.0.0.1:${PORT}
     checkEndpoint: /health
     ttl: 300
@@ -30,7 +30,7 @@ models:
     aliases:
     - ui-tars-1.5-7b
   qontinui-grounding-v1:
-    cmd: "/opt/venvs/vllm/bin/vllm serve /models/qontinui-grounding-v1 --served-model-name qontinui-grounding-v1 --host 127.0.0.1 --port ${PORT} --dtype bfloat16 --max-model-len 8192 --trust-remote-code\n"
+    cmd: "/opt/venvs/vllm/bin/vllm serve /models/qontinui-grounding-v1 --served-model-name qontinui-grounding-v1 --host 127.0.0.1 --port ${PORT} --dtype bfloat16 --max-model-len 8192\n"
     proxy: http://127.0.0.1:${PORT}
     checkEndpoint: /health
     ttl: 300
@@ -39,7 +39,7 @@ models:
     - qontinui-grounding
     - grounding-v1
   qontinui-grounding-v5:
-    cmd: "/opt/venvs/vllm/bin/vllm serve /models/qontinui-grounding-v5 --served-model-name qontinui-grounding-v5 --host 127.0.0.1 --port ${PORT} --dtype bfloat16 --max-model-len 8192 --trust-remote-code\n"
+    cmd: "/opt/venvs/vllm/bin/vllm serve /models/qontinui-grounding-v5 --served-model-name qontinui-grounding-v5 --host 127.0.0.1 --port ${PORT} --dtype bfloat16 --max-model-len 8192\n"
     proxy: http://127.0.0.1:${PORT}
     checkEndpoint: /health
     ttl: 300
@@ -55,7 +55,7 @@ models:
     - paddle-ocr
     - ocr
   Zery/CUA_World_State_Model:
-    cmd: "/opt/venvs/vllm/bin/vllm serve Zery/CUA_World_State_Model --host 127.0.0.1 --port ${PORT} --dtype bfloat16 --max-model-len 16384 --limit-mm-per-prompt '{\"image\":2}' --trust-remote-code\n"
+    cmd: "/opt/venvs/vllm/bin/vllm serve Zery/CUA_World_State_Model --host 127.0.0.1 --port ${PORT} --dtype bfloat16 --max-model-len 16384 --limit-mm-per-prompt '{\"image\":2}'\n"
     proxy: http://127.0.0.1:${PORT}
     checkEndpoint: /health
     ttl: 300

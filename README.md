@@ -593,9 +593,8 @@ graph) and `qontinui-schemas/` (the pydantic-only path dep that models
 import for `utc_now` etc.).
 
 The migrator deliberately does **not** install qontinui-web/backend's full
-Poetry env. That env transitively pulls the heavy `qontinui` ML library
-(torch + CUDA from the pytorch-cu128 wheel index, ~3 GB) which env.py and the
-model graph don't need. Instead, `migrator/pyproject.toml` lists the curated
+Poetry env, which holds the whole web service. (Until 2026-05-17 that env also
+pulled the `qontinui` ML library, with ~3 GB of torch and CUDA.) Instead, `migrator/pyproject.toml` lists the curated
 dep set — alembic, sqlalchemy, psycopg2-binary, pydantic + pydantic-settings,
 fastapi-users[sqlalchemy], pgvector, email-validator, python-dotenv, plus
 the `qontinui-schemas` path dep. Final image is ~110 MB content / ~460 MB

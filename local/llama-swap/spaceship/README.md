@@ -30,20 +30,19 @@ No single in-repo deploy location gets both right. This standalone compose uses
 
 ## What this deploys
 
-- **Image:** `qontinui-llama-swap:18a180dcf200` — a first-party image, built
-  from qontinui `docker/llama-swap/` at `18a180dcf20081276877461b319bc5f374f3e089`
-  (qontinui `main` after plan
-  `2026-12-13-llama-swap-vision-entries-refuse-full-frames-and-the-ab-cannot-judge-them`
-  Phases 1–2 landed: the UI-TARS entries serve an 8192-token context; CI run
-  49540736489 green on that sha).
-  It is image id `sha256:8eaef9003df6…`: vLLM 0.34.0 in a hash-locked CPython
-  3.12 venv, torch 2.14.0 on CUDA 13.0, llama.cpp `v1.1.0`
+- **Image:** `qontinui-llama-swap:9396379b99ae` — a first-party image, built
+  from qontinui `docker/llama-swap/` at `9396379b99ae8c0baaf99b977e300ee1a0985959`
+  (qontinui `main` after qontinui#206 landed; CI run 52361322899 green on that
+  sha). It is image id `sha256:091a4b10cb3f…`: vLLM 0.34.0 in a hash-locked CPython
+  3.12 venv with torch 2.14.0 on CUDA 13.0; the `imagegen` and `aria-ui` venvs
+  with torch 2.15.0 and torchvision 0.29.2 on CUDA 13.2; llama.cpp `v1.1.0`
   (`171527522610996f5f0acf12334e185156ca8f44`, RPC off), llama-swap 277, and
   PaddleOCR's det/rec/cls models baked in (a recreate fetches nothing).
 - **Config:** `config.yaml` here is a RENDER, not a copy: line 1 is the
   `RENDERED` marker and line 2 names its source,
-  `18a180dcf20081276877461b319bc5f374f3e089:docker/llama-swap/config.yaml`,
-  the same sha the image is built from. The render dropped
+  `9396379b99ae8c0baaf99b977e300ee1a0985959:docker/llama-swap/config.yaml`,
+  the same sha the image is built from. No server in it starts with
+  `--trust-remote-code` (qontinui#206). The render dropped
   `qontinui-imagegen` (its capability is not armed on this box) and
   `Aria-UI/Aria-UI-base` (OOMs on the 32 GB GPU); `Aria-UI/Aria-UI-context-aware`
   was already absent from the source. Every kept entry's weights are licensed
@@ -167,9 +166,11 @@ the audited build, so such a PR updates those literals too.
 ## Rollback
 
 The previous spec is the previous commit of this directory: export the three
-files from that commit (`REF=<sha>` in the export block above) and recreate. The pre-2026-12-07 image stays on the box under
-`qontinui-llama-swap:pre-2026-12-07` (id `sha256:f0bd9fdd4bc0…`); do not remove
-that tag while a later image is on trial. Confirm the rollback with
+files from that commit (`REF=<sha>` in the export block above) and recreate. Two
+older images stay on the box: `qontinui-llama-swap:18a180dcf200` (id
+`sha256:8eaef9003df6…`), which the previous spec runs, and
+`qontinui-llama-swap:pre-2026-12-07` (id `sha256:f0bd9fdd4bc0…`). Do not remove
+either tag while a later image is on trial. Confirm the rollback with
 `docker inspect llama-swap-llama-swap-1 --format '{{.Image}}'`.
 
 ## Do NOT redeploy from the in-repo compose
@@ -192,3 +193,7 @@ UI-TARS context): Aria-UI is not deployed (dropped from the
 render); paddleocr, grounding-v1/v5, UI-TARS (2B/7B/1.5-7B), CUA-WSM and the
 GGUF entries `gemma-4-26b-a4b`, `qwen3-coder-30b-a3b` and `gpt-oss-20b` are. No
 `shm_size` or compile-cache setting was added.
+
+Since image `9396379b99ae` (built 2026-12-28), the spec has the same entries. torch in the
+`imagegen` and `aria-ui` venvs moved to 2.15.0 on CUDA 13.2, and no vLLM server
+starts with `--trust-remote-code`.
