@@ -17,9 +17,10 @@ names; the kept resources are named after them.
 | `cost_control` | monthly AWS budget, the `qontinui-<env>-budget-alerts` email topic | the budget; the pager relay's email leg; the relay/DLQ alarms |
 | `operator_pager` | the `qontinui-<env>-operator-pager` topic and policy, the relay Lambda, its DLQ, and the alarms on the relay and DLQ | coord on Nilan pages the operator through it |
 | `nilan_service_users` | IAM users `qontinui-prod-coord` and `qontinui-prod-web` and their policies (inline; web's spend grants are a managed policy) | coord on Nilan (pager publish, Cognito describes); web on Nilan (Cognito admin, SES send, spend vault and Cost Explorer) |
+| `acceptance_mailbox` | SES inbound for `acceptance-mail.staging.qontinui.io`: its domain identity, TXT and MX records, the active receipt rule set, and a private bucket that empties within about 2 days | the business-customer acceptance run reads the synthetic client's mail from it |
 
-Plus two `aws_ssm_parameter` reads in eu-central-1 (the budget alert address
-and the signup allowlist; see `staging/main.tf`).
+Plus three `aws_ssm_parameter` reads in eu-central-1 (the budget alert address,
+the signup allowlist and the acceptance mailbox's readers; see `staging/main.tf`).
 
 The IAM users' access keys are not managed here (they would land in state):
 `local/prod/scripts/iam-keys.sh` makes them.
@@ -49,7 +50,8 @@ aws/
    ├─ cross-idp-linking/
    ├─ cost-control/
    ├─ operator-pager/
-   └─ nilan-service-users/
+   ├─ nilan-service-users/
+   └─ acceptance-mailbox/
 ```
 
 ## Running it

@@ -25,3 +25,8 @@ output "nilan_service_user_names" {
     web   = module.nilan_service_users.web_user_name
   }
 }
+
+output "acceptance_mailbox_bucket" {
+  description = "Bucket mail to acceptance-mail.<domain_name> lands in, under inbox/. Only the principals in SSM /qontinui/ops/acceptance-mailbox-reader-arns can read it."
+  value       = module.acceptance_mailbox.bucket_name
+}

@@ -198,6 +198,13 @@ services:
       # (request.client), the rate limiter the second.
       FORWARDED_ALLOW_IPS: 172.30.0.0/24
       RATE_LIMIT_TRUSTED_PROXY_CIDRS: 172.30.0.0/24
+      # The synthetic acceptance tenant (plan
+      # 2026-12-09-business-customers-acceptance-run): the one tenant that may
+      # report its readiness as an acceptance tenant and whose team digests are
+      # suppressed. No value: compose leaves it unset, so no tenant is. Set it
+      # here, to a tenant uuid, and never in compose.env, which would fill in
+      # this bare key unseen. Not "": web is to parse it as a UUID.
+      BUSINESS_ACCEPTANCE_TENANT_ID:
     # web's REDIS_URL is this compose's redis (db 1) since 2026-12-17, not
     # Upstash: start it only once Redis answers.
     depends_on:

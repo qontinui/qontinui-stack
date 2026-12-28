@@ -14,7 +14,8 @@
 #   * operator_pager      - the pager topic, its relay Lambda and DLQ, and the
 #                           alarms on the relay and DLQ themselves;
 #   * nilan_service_users - IAM users qontinui-prod-coord / qontinui-prod-web,
-#                           the identities coord and web on Nilan call AWS as.
+#                           the identities coord and web on Nilan call AWS as;
+#   * acceptance_mailbox  - SES inbound for the synthetic acceptance client.
 #
 # Not in Terraform and not touched here: the Cognito user pool (and its
 # auth.qontinui.io domain), the SES identity, the Route 53 zone, the OIDC
@@ -86,6 +87,21 @@ module "nilan_service_users" {
   pager_topic_arn         = module.operator_pager.pager_topic_arn
 }
 
+# ─── Acceptance mailbox ─────────────────────────────────────────────────
+# Mail to any address at acceptance-mail.<domain_name> lands in a private bucket
+# that empties within about 2 days, for the business-customer acceptance run to read.
+# Plan 2026-12-09-business-customers-acceptance-run (F5).
+
+module "acceptance_mailbox" {
+  source = "../modules/acceptance-mailbox"
+
+  environment         = var.environment
+  region              = var.region
+  domain_name         = var.domain_name
+  route53_zone_id     = var.route53_zone_id
+  mailbox_reader_arns = split(",", data.aws_ssm_parameter.acceptance_mailbox_reader_arns.insecure_value)
+}
+
 # ─── Operator-staged, out-of-region ─────────────────────────────────────
 #
 # budget_alert_email is PII (a personal address) and this repo is PUBLIC, so it
@@ -145,4 +161,15 @@ data "aws_ssm_parameter" "budget_alert_email" {
 data "aws_ssm_parameter" "signup_allowlist" {
   provider = aws.ssm
   name     = "/qontinui/ops/signup-allowlist"
+}
+
+# The principals that may read the acceptance mailbox, comma-separated. Every
+# identity that plans or applies this root must be one of them. Not a
+# credential, but an IAM user's ARN can name a person and this repo is PUBLIC, so
+# it is staged like the two values above:
+#   aws ssm put-parameter --region eu-central-1 \
+#     --name /qontinui/ops/acceptance-mailbox-reader-arns --type String --value '<arn,arn>'
+data "aws_ssm_parameter" "acceptance_mailbox_reader_arns" {
+  provider = aws.ssm
+  name     = "/qontinui/ops/acceptance-mailbox-reader-arns"
 }

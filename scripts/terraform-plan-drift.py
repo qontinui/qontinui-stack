@@ -181,6 +181,9 @@ SECURITY_SENSITIVE_CREATE_TYPES = frozenset(
         "aws_iam_role_policy_attachment",
         "aws_iam_role",
         "aws_lb_listener_rule",
+        # Planned as a create when someone deleted it: the policy is what keeps
+        # account administrators out of the acceptance mailbox.
+        "aws_s3_bucket_policy",
     }
 )
 
@@ -208,6 +211,10 @@ NEGATING_ATTRIBUTES: dict[tuple[str, str], str] = {
     ),
     ("aws_ecs_service", "desired_count"): (
         "ECS desired count change — a drop to 0 is an outage expressed as an update"
+    ),
+    ("aws_s3_bucket_policy", "policy"): (
+        "bucket policy change - on the acceptance mailbox the policy is the only "
+        "thing keeping sign-in codes from every account administrator"
     ),
     ("aws_lambda_function", "environment"): (
         "Lambda environment change — PR #66 found a SIGNUP_ALLOWLIST fail-open "

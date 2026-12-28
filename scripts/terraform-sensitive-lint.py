@@ -34,7 +34,7 @@ miss ``signup_allowlist``; these fire on where a value provably came from.
 
     ``aws_ssm_parameter``'s ``insecure_value`` is the accessor that *deliberately
     drops* terraform's sensitivity marking — ``aws/staging/main.tf`` uses it
-    twice, on purpose, because ``.value`` is unconditionally sensitive and would
+    on purpose, because ``.value`` is unconditionally sensitive and would
     demand a KMS grant and produce a perpetual cosmetic diff. Dropping the marker
     there is only safe because it is re-applied at the module boundary. R1 is
     that debt made checkable: exactly the fix PR #70 applied to ``alert_email``

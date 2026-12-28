@@ -10,6 +10,20 @@ variable "environment" {
   default     = "staging"
 }
 
+# ─── DNS ─────────────────────────────────────────────────────────────────
+
+variable "domain_name" {
+  description = "Base domain the acceptance mailbox receives under (acceptance-mail.<domain_name>). Must be served by route53_zone_id."
+  type        = string
+  default     = "staging.qontinui.io"
+}
+
+variable "route53_zone_id" {
+  description = "The manually-managed Route 53 zone for domain_name (not in Terraform; referenced by id only)."
+  type        = string
+  default     = "Z02792161EHR967BO9804"
+}
+
 # ─── Cognito ─────────────────────────────────────────────────────────────
 
 variable "cognito_user_pool_arn" {

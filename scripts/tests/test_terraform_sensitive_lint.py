@@ -397,7 +397,7 @@ class RealTreeTests(unittest.TestCase):
                     for _, expr, _ in lint.body_attributes(src, mask, block)
                     if ".insecure_value" in expr
                 )
-        self.assertEqual(sites, 2, "aws/staging passes .insecure_value to exactly two modules")
+        self.assertEqual(sites, 3, "aws/staging passes .insecure_value to exactly three modules")
 
     def test_insecure_value_appears_nowhere_the_module_rule_cannot_see(self):
         # Pairs with the count above. `.insecure_value` outside a `module` block

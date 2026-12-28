@@ -262,6 +262,10 @@ class SecuritySensitiveCreateTests(unittest.TestCase):
         self.assertIn("security-sensitive", reason)
 
     def test_a_new_inline_iam_policy_is_not_benign(self):
+        cls, _, _ = tpd.classify_change("aws_s3_bucket_policy", ["create"], [])
+        self.assertEqual(cls, tpd.IN_PLACE_CHANGE)
+        cls, _, _ = tpd.classify_change("aws_s3_bucket_policy", ["update"], ["policy"])
+        self.assertEqual(cls, tpd.ACTIVE_NEGATION)
         cls, _, _ = tpd.classify_change("aws_iam_role_policy", ["create"], [])
         self.assertEqual(cls, tpd.IN_PLACE_CHANGE)
 
