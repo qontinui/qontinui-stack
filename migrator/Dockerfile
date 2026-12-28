@@ -17,10 +17,9 @@
 #     entire qontinui-root tree.
 #
 # Why we don't `poetry install --only main` against qontinui-web/backend:
-#   qontinui-web/backend depends on the `qontinui` path dep, which pins torch
-#   and torchvision from the pytorch-cu128 wheel index (RTX 5090 / Blackwell
-#   sm_120). Installing those runs to ~3 GB of ML mass — none of it needed to
-#   apply alembic migrations. We instead use a curated `migrator/pyproject.toml`
+#   that env holds the whole web service, and applying alembic migrations needs
+#   only a small part of it. (Until 2026-05-17 it also pulled the `qontinui` ML
+#   library, with ~3 GB of torch and CUDA.) We instead use a curated `migrator/pyproject.toml`
 #   that lists exactly the deps env.py + the model graph need (see that file's
 #   header comment for the rationale). Image stays well under the 500 MB target.
 

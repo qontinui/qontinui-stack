@@ -10,10 +10,9 @@ package-mode = false
 # qontinui-web/backend/pyproject.toml so resolution lines up with the host
 # environment if you ever need to compare schemas. See migrator/README in the
 # Dockerfile commentary for why we don't `poetry install --only main` against
-# qontinui-web/backend directly: doing so drags `qontinui` (the ML library)
-# in via path dep, which pulls torch+CUDA from the pytorch-cu128 wheel index
-# (~3 GB) — far over the 500 MB image-size target. None of that mass is
-# needed to run `alembic upgrade head`.
+# qontinui-web/backend directly: that env holds the whole web service, and
+# `alembic upgrade head` needs only the packages below. (Until 2026-05-17 it
+# also pulled the `qontinui` ML library, with ~3 GB of torch and CUDA.)
 
 [tool.poetry.dependencies]
 python = ">=3.12,<3.14.1 || >3.14.1,<3.15"

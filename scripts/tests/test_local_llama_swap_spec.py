@@ -10,6 +10,8 @@ a PR must keep true:
 * the config is mounted read-only from the box's export directory, never from
   a checkout or an agent worktree;
 * every model upstream binds loopback, and no entry advertises a capability;
+* no line passes ``--trust-remote-code``, so no server runs a model
+  repository's own Python;
 * the spec names no host address other than ``127.0.0.1`` (this repository is
   public);
 * the config is a render of qontinui's ``docker/llama-swap/config.yaml`` at the
@@ -55,10 +57,11 @@ DROPPED_ENTRIES = (
     "Aria-UI/Aria-UI-base",
     "Aria-UI/Aria-UI-context-aware",
 )
-# The audited build: qontinui main at the Phase 9 A/B. A later spec PR moves
+# The audited build: qontinui main once the vLLM entries stopped passing
+# --trust-remote-code (qontinui/qontinui#206). A later spec PR moves
 # both literals together with the spec.
-AUDITED_BUILD_SHA = "18a180dcf20081276877461b319bc5f374f3e089"
-AUDITED_IMAGE = "qontinui-llama-swap:18a180dcf200"
+AUDITED_BUILD_SHA = "9396379b99ae8c0baaf99b977e300ee1a0985959"
+AUDITED_IMAGE = "qontinui-llama-swap:9396379b99ae"
 
 
 def _read(path: Path) -> str:
@@ -231,6 +234,15 @@ def check_no_capability(config: str) -> list[str]:
     ]
 
 
+def check_no_remote_code(config: str) -> list[str]:
+    """No server may run code shipped in a model repository."""
+    return [
+        f"line {n} passes --trust-remote-code: {line.strip()}"
+        for n, line in enumerate(config.splitlines(), 1)
+        if not _is_comment_or_blank(line) and re.search(r"trust[-_]remote[-_]code", line)
+    ]
+
+
 def compose_image(compose: str) -> str | None:
     images = _compose_images(compose)
     return images[0] if len(images) == 1 else None
@@ -361,6 +373,16 @@ class LocalLlamaSwapSpec(unittest.TestCase):
         self.assertEqual(check_no_capability("models:\n  # qontinui_capability: x\n"), [])
         self.assertTrue(check_no_capability(
             "models:\n  m:\n    metadata:\n      qontinui_capability: image.generate\n"))
+
+    def test_no_server_runs_code_from_a_model_repository(self) -> None:
+        self.assertEqual(check_no_remote_code(self.config), [])
+        self.assertEqual(check_no_remote_code("models:\n  # --trust-remote-code\n  m:\n    cmd: x\n"), [])
+        for flag in ("--trust-remote-code", "--trust_remote_code"):
+            with self.subTest(flag=flag):
+                self.assertTrue(check_no_remote_code(
+                    f"models:\n  m:\n    cmd: >\n      vllm serve x\n      {flag}\n"))
+                self.assertTrue(check_no_remote_code(
+                    f"macros:\n  serve: vllm serve {flag}\nmodels:\n  m:\n    cmd: ${{serve}} x\n"))
 
     def test_the_spec_names_no_other_host_address(self) -> None:
         texts = {
