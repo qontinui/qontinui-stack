@@ -486,7 +486,7 @@ class Units(unittest.TestCase):
         self.assertEqual(len(starts), 2)
         self.assertEqual(starts[0], "/usr/bin/docker compose --env-file /data/prod/secrets/compose.env up -d --remove-orphans")
         self.assertTrue(starts[1].startswith("-/bin/sh -c '"), "its failure must not fail the unit")
-        self.assertIn("\nExecStop=-/usr/bin/docker stop --time 30 qontinui-prod-frontend\n", u)
+        self.assertIn("\nExecStop=-/usr/bin/docker stop -t 30 qontinui-prod-frontend\n", u)
 
     @unittest.skipIf(os.name == "nt" or shutil.which("timeout") is None, "runs the unit's own line: Linux")
     def test_the_boot_step_runs_only_with_a_recorded_tag(self) -> None:

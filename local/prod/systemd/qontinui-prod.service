@@ -24,7 +24,7 @@ ExecStart=/usr/bin/docker compose --env-file /data/prod/secrets/compose.env up -
 # line above has already started the edge and the tunnel coord and web need.
 ExecStart=-/bin/sh -c 'if grep -q "^FRONTEND_TAG=." /data/prod/secrets/compose.env; then exec timeout -k 10 300 /usr/bin/docker compose --env-file /data/prod/secrets/compose.env up -d --no-deps frontend; fi'
 # `compose stop` passes over a service whose profile is off.
-ExecStop=-/usr/bin/docker stop --time 30 qontinui-prod-frontend
+ExecStop=-/usr/bin/docker stop -t 30 qontinui-prod-frontend
 ExecStop=/usr/bin/docker compose --env-file /data/prod/secrets/compose.env stop --timeout 60
 TimeoutStartSec=900
 TimeoutStopSec=300

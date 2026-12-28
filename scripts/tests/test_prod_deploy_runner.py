@@ -803,7 +803,7 @@ case "$1 $2" in
   "image ls") awk -v r="$3" '$1 == r {print $2}' "$T/images"; exit 0 ;;
   "image rm") ref=$3; awk -v r="$ref" '$1":"$2 != r' "$T/images" > "$T/images.new"; mv "$T/images.new" "$T/images"; exit 0 ;;
   "image prune"|"builder prune") exit 0 ;;
-  "stop --time") exit 0 ;;
+  "stop -t") exit 0 ;;
 esac
 if [ "$1" = compose ]; then
   echo "COMPOSE-NOISE $*"
@@ -981,7 +981,7 @@ class DeployBehaviour(unittest.TestCase):
         r = self.deploy("frontend", self.NEW)
         self.assertEqual(r.returncode, 1, "no previous tag: never 3\n" + r.stdout + r.stderr)
         self.assertEqual(env.read_text(), before + "FRONTEND_TAG=\n", "reads as never deployed")
-        self.assertIn("docker stop --time 30 qontinui-prod-frontend", self.calls())
+        self.assertIn("docker stop -t 30 qontinui-prod-frontend", self.calls())
         self.assertEqual(self.deploy("frontend", "current").returncode, 2)
         (self.t / "up_fail").write_text(self.NEW + "\n")   # a container that cannot start
         self.assertEqual(self.deploy("frontend", self.NEW).returncode, 1)

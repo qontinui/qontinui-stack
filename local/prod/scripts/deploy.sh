@@ -249,7 +249,7 @@ rollback() {
   if [ -z "$prev" ] && [ "$svc" = frontend ]; then
     # Stopped, or its restart policy would bring it back with docker at every boot.
     # Signals are ignored here and a child inherits that: see docker_soon.
-    ( trap - INT TERM HUP PIPE; exec timeout -k 5 45 docker stop --time 30 qontinui-prod-frontend ) >>"$LOGDIR/deploy-frontend.out" 2>&1 ||
+    ( trap - INT TERM HUP PIPE; exec timeout -k 5 45 docker stop -t 30 qontinui-prod-frontend ) >>"$LOGDIR/deploy-frontend.out" 2>&1 ||
       echo "deploy: qontinui-prod-frontend was not stopped (never created, or docker did not answer)" >&2
     if set_tag "$key" ""; then
       log failed-no-previous "$1"; echo "deploy: first frontend deploy failed; $key is un-recorded, the container is kept for docker logs" >&2
