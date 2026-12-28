@@ -426,10 +426,14 @@ check() {
       docker compose -f "$OPT/local/prod/docker-compose.yml" --env-file "$VOL_MNT/secrets/compose.env" config -q
     for f in coord.env web.env migrator.env; do verdict "$f present" "$f missing" test -s "$VOL_MNT/secrets/$f"; done
     if grep -q '^FRONTEND_TAG=.' "$VOL_MNT/secrets/compose.env" 2>/dev/null; then
-      verdict "frontend.env present" "frontend.env missing: compose refuses the whole stack" test -s "$VOL_MNT/secrets/frontend.env"
-      verdict "the frontend starts with the stack (COMPOSE_PROFILES)" "COMPOSE_PROFILES in compose.env lacks frontend: a boot would not start it" \
-        grep -Eq '^COMPOSE_PROFILES=(.*,)?frontend(,.*)?$' "$VOL_MNT/secrets/compose.env"
+      verdict "frontend.env present" "frontend.env missing: the frontend cannot start" test -s "$VOL_MNT/secrets/frontend.env"
+      # Its output is dropped: compose can quote a line of the file, i.e. a secret.
+      frontend_resolves() { docker compose -f "$OPT/local/prod/docker-compose.yml" --env-file "$VOL_MNT/secrets/compose.env" --profile frontend config -q >/dev/null 2>&1; }
+      verdict "compose resolves the frontend with frontend.env" "compose cannot resolve the frontend (a line of frontend.env it cannot parse?): it would not start at boot" frontend_resolves
     else echo "INFO the frontend was never deployed here (no FRONTEND_TAG in compose.env)"; fi
+    if grep -Eq '^COMPOSE_PROFILES=(.*,)?frontend(,.*)?$' "$VOL_MNT/secrets/compose.env" 2>/dev/null; then
+      bad "COMPOSE_PROFILES in compose.env names frontend: remove it, or a frontend that cannot start stops the whole stack at boot"
+    fi
     verdict "coord's PEM keys are files in $VOL_MNT/secrets/coord-keys, not in coord.env" \
       "coord's PEM keys are not moved out of coord.env (scripts/move-pem-env-to-files.sh)" \
       python3 -I "$HERE/scripts/pem_env_move.py" --check --env-file "$VOL_MNT/secrets/coord.env" --keys-dir "$VOL_MNT/secrets/coord-keys"

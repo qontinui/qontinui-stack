@@ -17,7 +17,7 @@ history. This file covers what each remaining piece is and how to run it.
 |---|---|---|
 | PostgreSQL 16 + pgvector, cluster `16/qontinui` | native, `local/postgres/install.sh`, in `prod.slice` | `/data/prod/pg` |
 | coord, web | compose project `qontinui-prod`, images `qontinui-prod-{coord,web}:<tag>` | coord's `mirrors/`, `merge-scratch/` and `coord-git/` under `/data/prod/coord` (one bind; see below); web stateless |
-| frontend (Next.js, qontinui.io) | compose profile `frontend`, switched on by its first deploy; image `qontinui-prod-frontend:<tag>`; see "The frontend" below | none |
+| frontend (Next.js, qontinui.io) | compose profile `frontend`, started by name (`deploy.sh`, and the boot once a tag is recorded); image `qontinui-prod-frontend:<tag>`; see "The frontend" below | none |
 | migrator | compose profile `migrate`, run by `scripts/deploy.sh web` | none |
 | redis | compose, no persistence (coord's claims in db 0; web's cache, rate limits and job queue in db 1; the frontend's UI Bridge relay in db 2) | none |
 | nats (JetStream) | compose, `nats:2.15.3-alpine` | `/data/prod/nats` |
@@ -229,11 +229,14 @@ Next.js server of qontinui-web runs as the compose service `frontend`
 edge sends it `qontinui.io`, `app.qontinui.io` (which it redirects to the apex)
 and `next.qontinui.io` (the rehearsal host), and redirects `www` itself.
 
-**It is off until its first deploy.** The service sits behind the compose
-profile `frontend`. `deploy.sh frontend <sha>` records `FRONTEND_TAG` and adds
-`frontend` to `COMPOSE_PROFILES` in one write, and from then on every `up`,
-the boot included, starts it. Until then nothing needs its env file or image,
-`apply.sh` skips it, and the edge answers its hosts with the error page.
+**It cannot take coord or web down.** The service sits behind the compose
+profile `frontend`, which is never in `COMPOSE_PROFILES`: a plain `up` neither
+starts it nor reads its env file. `deploy.sh frontend <sha>` starts it by name and
+records `FRONTEND_TAG`. From then on `qontinui-prod.service` starts it at boot too,
+in a step of its own after the rest of the stack, whose failure does not fail the
+unit (`journalctl -u qontinui-prod` shows it). Until the first deploy nothing
+needs its env file or image, `apply.sh` skips it, and the edge answers its hosts
+with the error page.
 
 **Two env files, for two readers:**
 
@@ -263,7 +266,7 @@ variables:
 
 **First deploy**, as root on Nilan, after this repo's change is applied. That
 first `deploy-stack` run ends at exit 8 (it is installed, and the deploy-runner
-files are named as pending); after step 2 record it with
+files and `qontinui-prod.service` are named as pending); after step 2 record it with
 `APPLY_ACK_PENDING=1 /opt/qontinui-prod/local/prod/scripts/apply.sh <sha>`.
 
 ```bash
@@ -279,12 +282,12 @@ sudo /opt/qontinui-prod/local/prod/deploy-runner/install-deploy-runner.sh --only
 ```
 
 `deploy.sh frontend` exits 2 and changes nothing while `frontend.env` is
-missing or compose cannot parse it. After editing that file, check it the same
-way (`docker compose ... config -q`): a line compose cannot parse stops the
-whole stack at the next boot. A first deploy that does not come up exits 1 and stays on its tag,
-because there is no previous one; `docker logs qontinui-prod-frontend` says why.
-To take the service out again, stop and remove the container and delete both
-`FRONTEND_TAG` and the profile from `compose.env`, under the deploy lock.
+missing or compose cannot parse it. After editing that file, run
+`install.sh --check`, which has a row for it. A first deploy that does not come up
+exits 1 and empties `FRONTEND_TAG` again, so it counts as never deployed. Its
+stopped container stays: `docker logs qontinui-prod-frontend` says why, and the
+next deploy takes its place. To take the service out again, remove the container
+and empty `FRONTEND_TAG` in `compose.env`, under the deploy lock.
 
 **Rollback** is `deploy.sh frontend <previous sha>`: the previous image and the 5
 newest stay on the host.

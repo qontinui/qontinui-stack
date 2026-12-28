@@ -109,7 +109,7 @@ class Compose(unittest.TestCase):
 
     @unittest.skipIf(shutil.which("docker") is None or subprocess.run(
         ["docker", "compose", "version"], capture_output=True).returncode != 0, "docker compose not installed")
-    def test_compose_works_without_the_frontend_and_starts_it_once_recorded(self) -> None:
+    def test_no_state_of_the_frontend_stops_a_plain_up(self) -> None:
         d = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         (d / "docker-compose.yml").write_text(COMPOSE.replace("/data/prod/secrets/", "./secrets/"), encoding="utf-8")
@@ -125,18 +125,22 @@ class Compose(unittest.TestCase):
                                    str(d / "compose.env"), *args], capture_output=True, text=True, env=clean, timeout=120)
 
         off = "COMPOSE_PROFILES=tunnel\n"
-        on = f"COMPOSE_PROFILES=tunnel,frontend\nFRONTEND_TAG={'a' * 40}\n"
+        on = f"{off}FRONTEND_TAG={'a' * 40}\n"
         r = compose(off, "config", "-q")
         self.assertEqual(r.returncode, 0, r.stderr)
         # apply.sh's own read, over every profile.
         self.assertEqual(compose(off, "--profile", "*", "config", "--no-interpolate", "--format", "json").returncode, 0)
-        up = compose(off, "config", "--services").stdout.split()
-        self.assertIn("web", up)
-        self.assertNotIn("frontend", up)
-        self.assertNotEqual(compose(on, "config", "-q").returncode, 0, "why deploy.sh refuses without frontend.env")
-        (d / "secrets" / "frontend.env").write_text("A=1\n")
-        self.assertLessEqual({"frontend", "cloudflared", "web"}, set(compose(on, "config", "--services").stdout.split()))
-        self.assertIn(f"qontinui-prod-frontend:{'a' * 40}", compose(on, "config", "--images").stdout.split())
+        env = d / "secrets" / "frontend.env"
+        for state in ("absent", "bad key=1\n", "A=1\n"):   # recorded, whatever its env file
+            if state != "absent":
+                env.write_text(state)
+            up = set(compose(on, "config", "--services").stdout.split())
+            self.assertLessEqual({"edge", "cloudflared", "web", "coord"}, up, state)
+            self.assertNotIn("frontend", up)
+            named = compose(on, "--profile", "frontend", "config", "-q").returncode
+            self.assertEqual(named == 0, state == "A=1\n", state)
+        self.assertIn(f"qontinui-prod-frontend:{'a' * 40}",
+                      compose(on, "--profile", "frontend", "config", "--images").stdout.split())
 
     def test_no_merge_keys(self) -> None:
         self.assertNotRegex(COMPOSE, r"(?m)^\s*<<:", "test_published_ports cannot read ports through a merge key")
@@ -401,6 +405,8 @@ class Caddy(unittest.TestCase):
         block = self.frontend()
         for name in ("CF-Connecting-IP", "X-Forwarded-For", "X-Real-IP"):
             self.assertRegex(block, rf"(?m)^\t\t\theader_up {name} \{{frontend_visitor\}}$")
+        for name in ("True-Client-IP", "Forwarded"):
+            self.assertRegex(block, rf"(?m)^\t\t\theader_up -{name}$")
         gateway = re.search(r"(?m)^GATEWAY=(\S+)$", (PROD / "install.sh").read_text(encoding="utf-8")).group(1)
         self.assertIn("map {remote_host} {frontend_visitor} {\n"
                       f"\t\t\t{gateway} {{remote_host}}\n\t\t\tdefault {{client_ip}}\n", block)
@@ -473,6 +479,63 @@ class Units(unittest.TestCase):
         u = (PROD / "systemd" / "qontinui-prod.service").read_text(encoding="utf-8")
         self.assertRegex(u, r"(?m)^Requires=.*data-prod\.mount")
         self.assertRegex(u, r"(?m)^Slice=prod\.slice$")
+
+    def test_the_boot_starts_the_frontend_apart_from_the_stack(self) -> None:
+        u = (PROD / "systemd" / "qontinui-prod.service").read_text(encoding="utf-8")
+        starts = re.findall(r"(?m)^ExecStart=(.*)$", u)
+        self.assertEqual(len(starts), 2)
+        self.assertEqual(starts[0], "/usr/bin/docker compose --env-file /data/prod/secrets/compose.env up -d --remove-orphans")
+        self.assertTrue(starts[1].startswith("-/bin/sh -c '"), "its failure must not fail the unit")
+        self.assertIn("ExecStop=-/usr/bin/docker stop --time 30 qontinui-prod-frontend\n", u)
+
+    @unittest.skipIf(os.name == "nt" or shutil.which("timeout") is None, "runs the unit's own line: Linux")
+    def test_the_boot_step_runs_only_with_a_recorded_tag(self) -> None:
+        u = (PROD / "systemd" / "qontinui-prod.service").read_text(encoding="utf-8")
+        line = re.search(r"(?m)^ExecStart=-/bin/sh -c '(.*)'$", u).group(1)
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        (d / "docker").write_text(f'#!/bin/sh\necho "$*" > {d}/ran\nexit 7\n')
+        (d / "docker").chmod(0o755)
+        line = line.replace("/usr/bin/docker", f"{d}/docker").replace("/data/prod/secrets", str(d))
+        for env, ran in (("COORD_TAG=a\n", False), ("COORD_TAG=a\nFRONTEND_TAG=\n", False), ("FRONTEND_TAG=b\n", True)):
+            (d / "ran").unlink(missing_ok=True)
+            (d / "compose.env").write_text(env)
+            r = subprocess.run(["/bin/sh", "-c", line], capture_output=True, text=True)
+            self.assertEqual((r.returncode, (d / "ran").exists()), (7 if ran else 0, ran), env + r.stderr)
+        self.assertEqual((d / "ran").read_text(), f"compose --env-file {d}/compose.env up -d --no-deps frontend\n")
+
+    @unittest.skipIf(os.name == "nt" or shutil.which("bash") is None, "runs install.sh's own lines: Linux")
+    def test_install_check_reports_the_frontend(self) -> None:
+        inst = (PROD / "install.sh").read_text(encoding="utf-8")
+        block = re.search(r"(?ms)^    if grep -q '\^FRONTEND_TAG=\.'.*?(?=^    verdict \"coord's PEM keys)", inst).group(0)
+        verdict = re.search(r"(?m)^  verdict\(\) \{.*\}$", inst).group(0)
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        (d / "secrets").mkdir()
+
+        def rows(compose_env: str, frontend_env: str | None, resolves: bool = True) -> list[str]:
+            (d / "secrets" / "compose.env").write_text(compose_env)
+            (d / "secrets" / "frontend.env").unlink(missing_ok=True)
+            if frontend_env is not None:
+                (d / "secrets" / "frontend.env").write_text(frontend_env)
+            script = "\n".join((
+                "set -uo pipefail", f"VOL_MNT={d}; OPT=/opt/x", 'ok() { echo "OK $*"; }', 'bad() { echo "FAIL $*"; }', verdict,
+                f'docker() {{ case "$*" in *" --profile frontend config -q") echo s3cr3t; {str(resolves).lower()} ;; *) false ;; esac; }}',
+                block))
+            r = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+            self.assertEqual((r.returncode, r.stderr), (0, ""))
+            self.assertNotIn("s3cr3t", r.stdout)
+            return [x[:28] for x in r.stdout.splitlines()]
+
+        never = ["INFO the frontend was never d"[:28]]
+        self.assertEqual(rows("COORD_TAG=a\n", None), never)
+        self.assertEqual(rows("FRONTEND_TAG=\nCOMPOSE_PROFILES=tunnel\n", None), never)
+        good = ["OK frontend.env present", "OK compose resolves the frontend"[:28]]
+        self.assertEqual(rows("FRONTEND_TAG=a\n", "A=1\n"), good)
+        self.assertEqual(rows("FRONTEND_TAG=a\n", "", False),
+                         ["FAIL frontend.env missing: the"[:28], "FAIL compose cannot resolve the"[:28]])
+        self.assertEqual(rows("FRONTEND_TAG=a\nCOMPOSE_PROFILES=tunnel,frontend\n", "A=1\n"),
+                         [*good, "FAIL COMPOSE_PROFILES in compose.env"[:28]])
 
     def test_the_dump_timer_never_starts_the_cluster(self) -> None:
         lines = (PROD / "systemd" / "qontinui-prod-logical-dump.service").read_text(encoding="utf-8").splitlines()

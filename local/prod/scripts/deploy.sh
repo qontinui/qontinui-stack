@@ -23,12 +23,12 @@
 # The deploy workflows reach this through sudo (deploy-runner/sudoers admits
 # exactly `deploy.sh <service> <40 hex>`, each runner its own service).
 #
-# THE FIRST FRONTEND DEPLOY has no previous tag, so a TAG that does not come up
-# exits 1 (never 3) and the service is left on it: nothing served before either.
-# Recording FRONTEND_TAG also switches on the compose profile that lets the boot
-# start the service (set-compose-env.sh). While secrets/frontend.env is missing or
-# compose cannot parse it nothing is recorded: with the profile on, the next
-# boot's `up` would then refuse the whole stack, coord and web included.
+# THE FIRST FRONTEND DEPLOY has no previous tag, so a TAG that does not come up,
+# or an interrupt, exits 1 (never 3). FRONTEND_TAG is then emptied again, so the
+# boot, apply.sh and install.sh --check read the frontend as never deployed; its
+# container is stopped and kept for `docker logs`, and the next deploy replaces or
+# restarts it. While secrets/frontend.env is missing or compose cannot parse it,
+# nothing is recorded or started (exit 2).
 #
 # EXIT CODES -- a caller may rely on each:
 #   0  deployed: the service runs TAG and answered healthy through the edge.
@@ -246,6 +246,18 @@ rollback() {
     exec >>"$LOGDIR/deploy-interrupted.log" 2>&1
     echo "$(date -u +%FT%TZ) deploy $svc $tag: $1; rolling back to ${prev:-none}"
   fi
+  if [ -z "$prev" ] && [ "$svc" = frontend ]; then
+    # Stopped, or its restart policy would bring it back with docker at every boot.
+    # Signals are ignored here and a child inherits that: see docker_soon.
+    ( trap - INT TERM HUP PIPE; exec timeout -k 5 45 docker stop --time 30 qontinui-prod-frontend ) >>"$LOGDIR/deploy-frontend.out" 2>&1 ||
+      echo "deploy: qontinui-prod-frontend was not stopped (never created, or docker did not answer)" >&2
+    if set_tag "$key" ""; then
+      log failed-no-previous "$1"; echo "deploy: first frontend deploy failed; $key is un-recorded, the container is kept for docker logs" >&2
+    else
+      log unrecord-failed "$1"; echo "deploy: COULD NOT UN-RECORD $key=$tag IN $S/compose.env: every boot will try to start this broken frontend. Empty that line by hand" >&2
+    fi
+    exit 1
+  fi
   if [ -z "$prev" ]; then
     log failed-no-previous "$1"; echo "deploy: no previous $key to put back; $svc is left on $tag" >&2; exit 1
   fi
@@ -322,7 +334,10 @@ fi
 # raises SIGPIPE while nothing has changed (exit 2).
 echo "deploy: $svc $tag (lock held; compose output in $LOGDIR/deploy-$svc.out)" || reader_gone
 docker image inspect "qontinui-prod-$svc:$tag" >/dev/null 2>&1 || { echo "deploy: image qontinui-prod-$svc:$tag not on this host" >&2; exit 2; }
-prev="$(python3 -I "$here/envfile.py" get "$S/compose.env" "$key" || true)"
+# 3 is "not recorded". Anything else is a read that failed: taken for "no previous
+# tag" it would cost the rollback.
+rc=0; prev="$(python3 -I "$here/envfile.py" get "$S/compose.env" "$key")" || rc=$?
+case "$rc" in 0|3) ;; *) echo "deploy: $S/compose.env is unreadable (exit $rc); nothing changed" >&2; exit 2 ;; esac
 
 if [ "$svc" = frontend ] && ! [ -s "$S/frontend.env" ]; then
   echo "deploy: $S/frontend.env is missing or empty (local/prod/README.md, \"The frontend\"); nothing changed" >&2; exit 2

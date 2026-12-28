@@ -137,14 +137,16 @@
 		# The frontend reads CF-Connecting-IP (QONTINUI_TRUSTED_EDGE in
 		# docker-compose.yml), proxies /api/* to web:8000 and hands
 		# X-Forwarded-For on; web, which trusts this network, rate-limits by it. So
-		# every address header is SET here, never appended to: nothing of the
-		# caller's own choice remains, whichever one a reader takes.
+		# every address header is SET or removed here, never appended to: nothing of
+		# the caller's own choice remains, whichever one a reader takes.
 		# Nothing is buffered: Caddy flushes event streams and unsized bodies as
 		# they arrive and tunnels WebSocket upgrades (/api/ui-bridge needs both).
 		reverse_proxy frontend:3000 {
 			header_up CF-Connecting-IP {frontend_visitor}
 			header_up X-Forwarded-For {frontend_visitor}
 			header_up X-Real-IP {frontend_visitor}
+			header_up -True-Client-IP
+			header_up -Forwarded
 		}
 	}
 

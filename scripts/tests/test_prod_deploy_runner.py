@@ -803,6 +803,7 @@ case "$1 $2" in
   "image ls") awk -v r="$3" '$1 == r {print $2}' "$T/images"; exit 0 ;;
   "image rm") ref=$3; awk -v r="$ref" '$1":"$2 != r' "$T/images" > "$T/images.new"; mv "$T/images.new" "$T/images"; exit 0 ;;
   "image prune"|"builder prune") exit 0 ;;
+  "stop --time") exit 0 ;;
 esac
 if [ "$1" = compose ]; then
   echo "COMPOSE-NOISE $*"
@@ -821,6 +822,7 @@ echo "stub docker: unhandled $*" >&2; exit 99
 
 CURL_STUB = r"""#!/usr/bin/env bash
 T=__T__
+echo "$*" >> "$T/curls"
 run=$(cat "$T/running" 2>/dev/null)
 if [ -e "$T/hang_once" ] && [ "$run" = "$(cat "$T/hang_once")" ]; then
   rm -f "$T/hang_once"; touch "$T/hanging"; /bin/sleep 3; exit 7
@@ -978,15 +980,67 @@ class DeployBehaviour(unittest.TestCase):
         (self.t / "healthy").write_text("")
         r = self.deploy("frontend", self.NEW)
         self.assertEqual(r.returncode, 1, "no previous tag: never 3\n" + r.stdout + r.stderr)
-        self.assertEqual(self.tag("FRONTEND_TAG"), self.NEW)
+        self.assertEqual(env.read_text(), before + "FRONTEND_TAG=\n", "reads as never deployed")
+        self.assertIn("docker stop --time 30 qontinui-prod-frontend", self.calls())
+        self.assertEqual(self.deploy("frontend", "current").returncode, 2)
+        (self.t / "up_fail").write_text(self.NEW + "\n")   # a container that cannot start
+        self.assertEqual(self.deploy("frontend", self.NEW).returncode, 1)
+        self.assertEqual(self.tag("FRONTEND_TAG"), "")
+        (self.t / "up_fail").unlink()
         (self.t / "healthy").write_text(self.NEW + "\n")
+        self.assertEqual(self.deploy("frontend", self.NEW).returncode, 0, "a retry")
         self.assertEqual(self.deploy("frontend", "current").returncode, 0)
         r = self.deploy("frontend", self.OLD)
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
         self.assertEqual((self.tag("FRONTEND_TAG"), self.tag("WEB_TAG")), (self.NEW, self.OLD))
         self.assertFalse([c for c in self.calls() if "migrator" in c or c.startswith("pem-move")])
 
-    def test_recording_a_frontend_tag_switches_its_profile_on(self) -> None:
+    def test_an_interrupted_first_frontend_deploy_is_unrecorded_too(self) -> None:
+        (self.t / "secrets" / "frontend.env").write_text("A=1\n")
+        (self.t / "hang_once").write_text(self.NEW)
+        p = subprocess.Popen([BASH, str(self.t / "scripts" / "deploy.sh"), "frontend", self.NEW], env=self.env(),
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(200):
+            if (self.t / "hanging").exists():
+                break
+            time.sleep(0.05)
+        self.assertEqual(self.tag("FRONTEND_TAG"), self.NEW)
+        p.terminate()
+        self.assertEqual(p.wait(timeout=30), 1)
+        self.assertEqual(self.tag("FRONTEND_TAG"), "")
+
+    def test_a_first_frontend_deploy_that_cannot_be_unrecorded_says_so(self) -> None:
+        (self.t / "secrets" / "frontend.env").write_text("A=1\n")
+        (self.t / "healthy").write_text("")
+        setter = self.t / "scripts" / "set-compose-env.sh"
+        real = setter.read_text()
+        self.write(setter, real.replace("python3 ", f"[ -e {self.t}/once ] && exit 2; touch {self.t}/once\npython3 ", 1))
+        r = self.deploy("frontend", self.NEW)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn(f"COULD NOT UN-RECORD FRONTEND_TAG={self.NEW}", r.stderr)
+        self.assertIn("unrecord-failed", (self.t / "logs" / "deploys.log").read_text())
+
+    def test_each_service_is_probed_on_its_own_route(self) -> None:
+        (self.t / "secrets" / "frontend.env").write_text("A=1\n")
+        for svc, host, path in (("coord", "coord.qontinui.io", "/livez"), ("web", "api.qontinui.io", "/api/v1/health/live"),
+                                ("frontend", "qontinui.io", "/api/health")):
+            (self.t / "curls").unlink(missing_ok=True)
+            self.assertEqual(self.deploy(svc, self.NEW).returncode, 0)
+            self.assertEqual((self.t / "curls").read_text().splitlines(),
+                             [f"-fsS -o /dev/null --max-time 5 -H Host: {host} http://127.0.0.1:8080{path}"], svc)
+
+    def test_an_unreadable_compose_env_is_not_no_previous_tag(self) -> None:
+        # Python ends with 1 when it crashes; "absent" is 3.
+        env = self.t / "secrets" / "compose.env"
+        env.write_bytes(env.read_bytes() + b"X=\xff\n")
+        before = env.read_bytes()
+        for svc in ("coord", "web"):
+            r = self.deploy(svc, self.NEW)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn("compose.env is unreadable (exit 1); nothing changed", r.stderr)
+        self.assertEqual(env.read_bytes(), before)
+
+    def test_recording_a_frontend_tag_leaves_the_profiles_alone(self) -> None:
         src = (PROD / "scripts" / "set-compose-env.sh").read_text(encoding="utf-8")
         self.assertEqual(src.count("\nS=/data/prod/secrets\n"), 1)
         script = self.t / "scripts" / "real-set-compose-env.sh"
@@ -997,15 +1051,16 @@ class DeployBehaviour(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertNotIn("s3cr3t", r.stdout + r.stderr)
 
-        put('{"COORD_TAG": "a"}')
-        self.assertEqual(self.tag("COMPOSE_PROFILES"), "")
         put('{"FRONTEND_TAG": "a"}')
-        self.assertEqual(self.tag("COMPOSE_PROFILES"), "frontend")
+        self.assertEqual(self.tag("COMPOSE_PROFILES"), "")
         put("s3cr3t", "--tunnel-token")
-        put('{"FRONTEND_TAG": "b"}')
-        put("s3cr3t", "--tunnel-token")
-        self.assertEqual((self.tag("COMPOSE_PROFILES"), self.tag("FRONTEND_TAG"), self.tag("TUNNEL_TOKEN")),
-                         ("frontend,tunnel", "b", "s3cr3t"))
+        # A reader that fails cannot cost the tunnel: nothing here reads the profiles.
+        reader = self.t / "scripts" / "envfile.py"
+        reader.write_text(reader.read_text().replace('    if argv[1] == "get":\n', '    if argv[1] == "get":\n        raise OSError\n'))
+        for tag in ("b", ""):
+            put(f'{{"FRONTEND_TAG": "{tag}"}}')
+            self.assertEqual((self.tag("COMPOSE_PROFILES"), self.tag("FRONTEND_TAG"), self.tag("TUNNEL_TOKEN")),
+                             ("tunnel", tag, "s3cr3t"))
 
     def test_apply_recreates_the_frontend_only_once_deployed(self) -> None:
         ap = APPLY.read_text(encoding="utf-8")

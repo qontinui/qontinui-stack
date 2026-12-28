@@ -211,12 +211,13 @@ services:
       start_period: 60s
     stop_grace_period: 30s
 
-  # qontinui.io (Next.js standalone server). Behind the profile `frontend`, so
-  # the stack runs before the first frontend deploy: a service whose profile is
-  # off is never started and its env_file is never read. deploy.sh switches the
-  # profile on by recording the tag -- set-compose-env.sh writes FRONTEND_TAG and
-  # adds `frontend` to COMPOSE_PROFILES in one step -- and from then on `up`, the
-  # boot included, starts it like the others.
+  # qontinui.io (Next.js standalone server). Behind the profile `frontend`, which
+  # must NEVER be in COMPOSE_PROFILES: a service whose profile is off is not
+  # started by a plain `up` and its env_file is not read, so neither a frontend
+  # not deployed yet nor one whose image or env_file is broken can stop the `up`
+  # that brings edge and cloudflared, i.e. coord and web. Naming the service
+  # starts it whatever the profile: deploy.sh does, and qontinui-prod.service in a
+  # step of its own at boot, once FRONTEND_TAG is recorded.
   frontend:
     restart: unless-stopped
     pids_limit: 4096

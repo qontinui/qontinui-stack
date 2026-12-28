@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import importlib.util
 import pathlib
+import tempfile
 import unittest
+from pathlib import Path
 
 SCRIPTS = pathlib.Path(__file__).resolve().parents[2] / "local" / "prod" / "scripts"
 
@@ -30,6 +32,15 @@ class EnvFile(unittest.TestCase):
         self.assertEqual(out, "# c\nA=1\nB=3\nC=4\n")
         self.assertEqual(envfile.get(out, "B"), "3")
         self.assertIsNone(envfile.get(out, "Z"))
+
+    def test_absent_is_not_the_exit_of_a_crash(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "compose.env"
+            f.write_text("A=1\n")
+            self.assertEqual(envfile.main(["x", "get", str(f), "B"]), 3)
+            f.write_bytes(b"A=\xff\n")   # python itself ends with 1 on this
+            with self.assertRaises(UnicodeDecodeError):
+                envfile.main(["x", "get", str(f), "A"])
 
     def test_unsafe_value_refused(self) -> None:
         for bad in ("a b", "a$b", 'a"b', "a\nb"):

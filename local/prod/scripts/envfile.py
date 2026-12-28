@@ -7,7 +7,8 @@ written unquoted, so only a conservative character set is accepted; every value
 this stack puts there (tags, hex/base64 tokens) fits it.
 
     envfile.py set FILE < '{"KEY": "value", ...}'   upsert, keep other lines
-    envfile.py get FILE KEY                          print one value (exit 1 if absent)
+    envfile.py get FILE KEY                          print one value (exit 3 if absent;
+                                                     any other failure is UNKNOWN)
 
 The file is written atomically with mode 0600. Values are read from stdin, never
 from argv. Standard library only.
@@ -75,7 +76,7 @@ def main(argv: list[str]) -> int:
             return 2
         v = get(text, argv[3])
         if v is None:
-            return 1
+            return 3   # not 1: that is also how a crashed python ends
         print(v)
         return 0
     try:
