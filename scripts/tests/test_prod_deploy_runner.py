@@ -60,6 +60,7 @@ REF = {
     "coord": "qontinui/qontinui-coord/.github/workflows/deploy-coord.yml@refs/heads/main",
     "web": "qontinui/qontinui-web/.github/workflows/deploy-web.yml@refs/heads/main",
     "stack": "qontinui/qontinui-stack/.github/workflows/deploy-stack.yml@refs/heads/main",
+    "frontend": "qontinui/qontinui-web/.github/workflows/deploy-frontend.yml@refs/heads/main",
 }
 SHA = "0123456789abcdef0123456789abcdef01234567"
 
@@ -89,7 +90,7 @@ class Hook(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.tmp = Path(tempfile.mkdtemp())
-        for svc in ("coord", "web", "stack"):
+        for svc in REF:
             r = bash([INSTALLER.as_posix(), "--render-hook", svc])
             assert r.returncode == 0, r.stderr
             p = cls.tmp / f"job-started-{svc}.sh"
@@ -140,6 +141,11 @@ class Hook(unittest.TestCase):
                 ("coord's ref", coord),
                 ("branch", web.replace("@refs/heads/main", "@refs/heads/x")),
                 ("migrate.yml", web.replace("deploy-web.yml", "migrate.yml")),
+                ("the frontend's, same repo", REF["frontend"]),
+            ],
+            "frontend": [
+                ("web's, same repo", web),
+                ("branch", REF["frontend"].replace("@refs/heads/main", "@refs/heads/x")),
             ],
             "stack": [
                 ("coord's ref", coord),
@@ -205,7 +211,7 @@ class Sudoers(unittest.TestCase):
 
     def test_one_rule_per_user_for_deploy_sh_only(self) -> None:
         rules = sudoers_rules()
-        self.assertEqual(set(rules), {"qontinui-deploy-coord", "qontinui-deploy-web", "qontinui-deploy-stack"})
+        self.assertEqual(set(rules), {f"qontinui-deploy-{svc}" for svc in REF})
         for user, (path, rx) in rules.items():
             self.assertEqual(path, self.A if user == "qontinui-deploy-stack" else self.D)
             self.assertTrue(rx.startswith("^") and rx.endswith("$"), rx)
@@ -215,11 +221,13 @@ class Sudoers(unittest.TestCase):
 
     def test_argument_matrix(self) -> None:
         rules = sudoers_rules()
-        c, w = rules["qontinui-deploy-coord"], rules["qontinui-deploy-web"]
+        c, w, f = (rules[f"qontinui-deploy-{svc}"] for svc in ("coord", "web", "frontend"))
+        self.assertTrue(sudo_admits(f, self.D, ["frontend", SHA]))
         self.assertTrue(sudo_admits(c, self.D, ["coord", SHA]))
         self.assertTrue(sudo_admits(w, self.D, ["web", SHA]))
         for rule, args in [
-            (c, ["web", SHA]), (w, ["coord", SHA]),
+            (c, ["web", SHA]), (w, ["coord", SHA]), (w, ["frontend", SHA]), (f, ["web", SHA]),
+            (f, ["frontend", "current"]), (f, ["frontend", SHA, "x"]),
             (c, ["coord", SHA + "0"]), (c, ["coord", SHA[:-1]]), (c, ["coord", SHA.upper()]),
             (c, ["coord", "907256f11f5b"]), (c, ["coord", SHA, "--migrator-tag", "x"]),
             (w, ["web", SHA, "--migrator-tag", SHA]), (c, ["coord"]), (c, []),
@@ -416,7 +424,7 @@ class DeployRunnerClasses(unittest.TestCase):
         consts = "\n".join(re.search(rf"(?m)^{k}=.*$", self.TEXT).group(0) for k in ("LABEL", "RAM_CLASSES_GIB"))
         script = "\n".join((
             "set -euo pipefail", f"T={self.t}", consts, f"MEMINFO={self.t}/meminfo", f"OP_HOME={operator}",
-            installer_functions("repo_of", "unit_of", "host_short", "name_of", "effective_ceiling_gib", "ram_classes",
+            installer_functions("repo_of", "label_of", "route_row", "unit_of", "host_short", "name_of", "effective_ceiling_gib", "ram_classes",
                                 "registration_labels", "registration_of", "class_drift", "reconcile_classes",
                                 "class_row"),
             CLASS_STUBS, call))
@@ -566,6 +574,30 @@ class DeployRunnerClasses(unittest.TestCase):
         self.assertIn("could not be listed", rows[3].stdout)
         self.assertEqual(self.writes(), [])
 
+    def test_web_and_the_frontend_never_share_a_label_a_job_asks_for(self) -> None:
+        # One repo, two runners: GitHub gives a job to any runner with its labels.
+        pool = {}
+        for svc in REF:
+            self.answer(f"qontinui-prod-deploy-runner@{svc}.service", high=60 * self.GIB)
+            got = self.run_fn(f"registration_labels {svc}").stdout.strip().split(",")
+            self.assertEqual((got[0], got[2]), ("self-hosted", "qontinui-host-nilan"))
+            self.assertEqual([x for x in got if x.startswith("qontinui-prod-deploy")], [got[1]], svc)
+            pool[svc] = got[1]
+        self.assertEqual(pool, {"coord": "qontinui-prod-deploy", "web": "qontinui-prod-deploy",
+                                "stack": "qontinui-prod-deploy", "frontend": "qontinui-prod-deploy-frontend"})
+
+    def test_check_fails_a_registration_with_another_pools_label(self) -> None:
+        name, own, shared = "nilan-prod-deploy-frontend", "qontinui-prod-deploy-frontend", "qontinui-prod-deploy"
+        for labels, rc, want in (((own,), 0, "OK   "), ((own, shared), 1, "FAIL "), ((shared,), 1, "FAIL "), ((), 1, "FAIL ")):
+            with self.subTest(labels):
+                self.registered("self-hosted", *labels, name=name)
+                r = self.run_fn("route_row frontend")
+                self.assertEqual((r.returncode, r.stdout[:5]), (rc, want), r.stdout + r.stderr)
+        self.registered("self-hosted", own)
+        self.assertEqual(self.run_fn("route_row coord").returncode, 1)
+        self.assertTrue(self.run_fn("route_row coord", operator="").stdout.startswith("UNKNOWN "))
+        self.assertIn('\n    route_row "$svc" || rc=1\n', self.TEXT)
+
     def test_missing_classes_make_the_install_incomplete(self) -> None:
         block = re.search(r'(?ms)^if \[ "\$\{#UNLABELLED\[@\]\}" -gt 0 \]; then\n.*?^fi$', self.TEXT).group(0)
         for unlabelled, fail, want in (("coord", 0, 5), ("coord", 1, 1), ("", 0, 0)):
@@ -594,6 +626,63 @@ class DeployRunnerClasses(unittest.TestCase):
         self.assertIn("  timeout -k 5 60 setpriv ", installer_functions("op_gh"))
 
 
+@unittest.skipIf(os.name == "nt" or BASH is None, "owners and modes: Linux")
+class BuildEnv(unittest.TestCase):
+    """/data/prod/build-env: what deploy-frontend.yml reads its build arguments from."""
+
+    def setUp(self) -> None:
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t, ignore_errors=True)
+        self.dir = self.t / "build-env"
+
+    def run_fn(self, call: str, mounted: bool = True) -> tuple[int, str]:
+        # chown and the owner half of stat are stubbed (no root in CI); modes are real.
+        script = "\n".join((
+            "set -euo pipefail", f"VOLUME={self.t}", "BUILD_ENV_DIR=$VOLUME/build-env",
+            installer_functions("build_env_of", "smoke_env_of", "workflow_of", "user_of", "build_env_ok", "ensure_build_env"),
+            f"mountpoint() {{ {'true' if mounted else 'false'}; }}",
+            f'chown() {{ echo "$*" >> {self.t}/chowned; }}',
+            'install() { [ "$*" = "-d -m 0750 -o root -g qontinui-deploy-frontend $BUILD_ENV_DIR" ] && mkdir -p "$BUILD_ENV_DIR" && chmod 0750 "$BUILD_ENV_DIR"; }',
+            'stat() { [ -e "${!#}" ] && echo "root qontinui-deploy-frontend $(command stat -c %a "${!#}")"; }',
+            'as_user_yn() { shift; if sh -c "if $1; then exit 0; else exit 1; fi" _ "$2"; then echo yes; else echo no; fi; }',
+            call))
+        r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=30)
+        return r.returncode, r.stdout + r.stderr
+
+    def test_the_directory_is_made_and_a_missing_file_only_reported(self) -> None:
+        rc, out = self.run_fn("ensure_build_env frontend")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("/frontend.env is MISSING: deploy-frontend.yml cannot build", out)
+        self.assertNotIn("smoke", out)
+        self.assertEqual(oct(self.dir.stat().st_mode & 0o777), "0o750")
+        self.assertEqual(list(self.dir.iterdir()), [], "never created with content")
+
+    def test_present_files_get_their_owner_and_mode(self) -> None:
+        self.dir.mkdir()
+        names = ("frontend.env", "frontend-smoke.env")
+        for n in names:
+            (self.dir / n).write_text("A=1\n")
+            (self.dir / n).chmod(0o644)
+        self.dir.chmod(0o750)
+        rc, out = self.run_fn("build_env_ok frontend")
+        self.assertEqual((rc, out.count("is not a regular file root:qontinui-deploy-frontend 0640")), (1, 2), out)
+        rc, out = self.run_fn("ensure_build_env frontend")
+        self.assertEqual(rc, 0, out)
+        for n in names:
+            self.assertEqual(oct((self.dir / n).stat().st_mode & 0o777), "0o640")
+            self.assertIn(f"root:qontinui-deploy-frontend {self.dir}/{n}\n", (self.t / "chowned").read_text())
+        self.dir.chmod(0o755)
+        self.assertEqual(self.run_fn("build_env_ok frontend")[0], 1)
+
+    def test_it_refuses_an_unmounted_volume_and_a_symlink(self) -> None:
+        self.assertEqual(self.run_fn("ensure_build_env frontend", mounted=False)[0], 1)
+        self.assertFalse(self.dir.exists())
+        self.dir.mkdir()
+        (self.dir / "frontend.env").symlink_to("/etc/passwd")
+        self.assertEqual(self.run_fn("ensure_build_env frontend")[0], 1)
+        self.assertFalse((self.t / "chowned").exists())
+
+
 class RunnerUser(unittest.TestCase):
     """The runner users' uid, and that no kill selects by uid.
 
@@ -616,9 +705,9 @@ class RunnerUser(unittest.TestCase):
         self.assertIn('ensure_user "$svc"', self.TEXT)
 
     def test_fixed_uids_avoid_the_system_and_subordinate_ranges(self) -> None:
-        uids = [int(u) for u in re.findall(r"(?:coord|web|stack)\) echo (\d+) ;;", installer_functions("uid_of"))]
-        self.assertEqual(len(uids), 3)
-        self.assertEqual(len(set(uids)), 3)
+        uids = [int(u) for u in re.findall(r"(?:coord|web|stack|frontend)\) echo (\d+) ;;", installer_functions("uid_of"))]
+        self.assertEqual(len(uids), 4)
+        self.assertEqual(len(set(uids)), 4)
         for u in uids:
             self.assertGreater(u, 60000, "above login.defs UID_MAX, out of useradd's reach")
             self.assertLess(u, 100000, "below every /etc/subuid range (100000..)")
@@ -717,6 +806,7 @@ case "$1 $2" in
 esac
 if [ "$1" = compose ]; then
   echo "COMPOSE-NOISE $*"
+  if [[ " $* " == *" --profile frontend config -q "* ]]; then exit "$(cat "$T/config_rc" 2>/dev/null || echo 0)"; fi
   if [[ " $* " == *" run --rm migrator "* ]]; then exit "$(cat "$T/migrate_rc" 2>/dev/null || echo 0)"; fi
   if [[ " $* " == *" up -d --no-deps "* ]]; then
     svc=${!#}; key=$(echo "$svc" | tr a-z A-Z)_TAG
@@ -779,7 +869,7 @@ class DeployBehaviour(unittest.TestCase):
         self.write(t / "bin" / "sleep", "#!/bin/sh\nexit 0\n")
         self.write(t / "bin" / "id", '#!/bin/sh\n[ "$1" = -u ] && { cat "' + str(t) + '/uid" 2>/dev/null || echo 0; exit 0; }\nexec /usr/bin/id "$@"\n')
         (t / "secrets" / "compose.env").write_text(f"COORD_TAG={self.OLD}\nWEB_TAG={self.OLD}\nMIGRATOR_TAG={self.OLD}\n")
-        images = [f"qontinui-prod-{r} {tag} 2026-12-0{i}T00:00:00Z" for r in ("coord", "web", "migrator")
+        images = [f"qontinui-prod-{r} {tag} 2026-12-0{i}T00:00:00Z" for r in ("coord", "web", "migrator", "frontend")
                   for i, tag in ((1, self.OLD), (9, self.NEW))]
         (t / "images").write_text("\n".join(images) + "\n")
         (t / "running").write_text(self.OLD + "\n")
@@ -867,6 +957,99 @@ class DeployBehaviour(unittest.TestCase):
         r = self.deploy("coord", self.NEW)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("rolling back to none", r.stderr)
+
+    def test_the_first_frontend_deploy(self) -> None:
+        env = self.t / "secrets" / "compose.env"
+        before = env.read_text()
+        for content in (None, ""):   # absent, then empty
+            if content is not None:
+                (self.t / "secrets" / "frontend.env").write_text(content)
+            r = self.deploy("frontend", self.NEW)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn("frontend.env is missing or empty", r.stderr)
+            self.assertEqual(env.read_text(), before)
+        (self.t / "secrets" / "frontend.env").write_text("A=1\n")
+        (self.t / "config_rc").write_text("1\n")   # compose cannot parse it: the next boot would fail whole
+        r = self.deploy("frontend", self.NEW)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertNotIn("COMPOSE-NOISE", r.stdout + r.stderr)
+        self.assertEqual(env.read_text(), before)
+        (self.t / "config_rc").unlink()
+        (self.t / "healthy").write_text("")
+        r = self.deploy("frontend", self.NEW)
+        self.assertEqual(r.returncode, 1, "no previous tag: never 3\n" + r.stdout + r.stderr)
+        self.assertEqual(self.tag("FRONTEND_TAG"), self.NEW)
+        (self.t / "healthy").write_text(self.NEW + "\n")
+        self.assertEqual(self.deploy("frontend", "current").returncode, 0)
+        r = self.deploy("frontend", self.OLD)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertEqual((self.tag("FRONTEND_TAG"), self.tag("WEB_TAG")), (self.NEW, self.OLD))
+        self.assertFalse([c for c in self.calls() if "migrator" in c or c.startswith("pem-move")])
+
+    def test_recording_a_frontend_tag_switches_its_profile_on(self) -> None:
+        src = (PROD / "scripts" / "set-compose-env.sh").read_text(encoding="utf-8")
+        self.assertEqual(src.count("\nS=/data/prod/secrets\n"), 1)
+        script = self.t / "scripts" / "real-set-compose-env.sh"
+        self.write(script, src.replace("\nS=/data/prod/secrets\n", f"\nS={self.t}/secrets\n"))
+
+        def put(stdin: str, *args: str) -> None:
+            r = subprocess.run([BASH, str(script), *args], input=stdin, env=self.env(), capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertNotIn("s3cr3t", r.stdout + r.stderr)
+
+        put('{"COORD_TAG": "a"}')
+        self.assertEqual(self.tag("COMPOSE_PROFILES"), "")
+        put('{"FRONTEND_TAG": "a"}')
+        self.assertEqual(self.tag("COMPOSE_PROFILES"), "frontend")
+        put("s3cr3t", "--tunnel-token")
+        put('{"FRONTEND_TAG": "b"}')
+        put("s3cr3t", "--tunnel-token")
+        self.assertEqual((self.tag("COMPOSE_PROFILES"), self.tag("FRONTEND_TAG"), self.tag("TUNNEL_TOKEN")),
+                         ("frontend,tunnel", "b", "s3cr3t"))
+
+    def test_apply_recreates_the_frontend_only_once_deployed(self) -> None:
+        ap = APPLY.read_text(encoding="utf-8")
+        fns = "\n".join(re.search(rf"(?ms)^{n}\(\) \{{\n.*?^\}}$", ap).group(0) for n in ("recreate", "frontend_deployed"))
+        env = self.t / "secrets" / "compose.env"
+        script = f'set -uo pipefail\nCOMPOSE_ENV={env}\nrecreate_tagged() {{ echo "ROLL $1"; }}\n{fns}\nrecreate frontend'
+
+        def run() -> tuple[int, str]:
+            r = subprocess.run([BASH, "-c", script], capture_output=True, text=True)
+            return r.returncode, r.stdout
+        rc, out = run()
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(out.startswith("INFO frontend was never deployed"), out)
+        env.write_text(env.read_text() + "FRONTEND_TAG=x\n")
+        self.assertEqual(run(), (0, "ROLL frontend\n"))
+        env.unlink()
+        self.assertEqual(run()[0], 1, "unreadable is not `never deployed`")
+        self.assertIn("  for c in coord web frontend edge; do\n", ap)
+        self.assertIn("      coord|web|frontend|edge|migrator) ;;\n", ap)
+
+    def test_a_broken_frontend_does_not_block_an_edge_change(self) -> None:
+        ap = APPLY.read_text(encoding="utf-8")
+        fn = re.search(r"(?ms)^recreate_edge\(\) \{\n.*?^\}$", ap).group(0)
+        (self.t / "opt" / "local" / "prod").mkdir(parents=True)
+        (self.t / "opt" / "local" / "prod" / "Caddyfile").write_text("x")
+
+        def run(before: bool, after: bool) -> tuple[int, str]:
+            # The stub edge answers the frontend route by whether it was recreated yet.
+            (self.t / "recreated").unlink(missing_ok=True)
+            script = f'''set -uo pipefail
+OPT={self.t}/opt; COMPOSE_ENV=x; DEPLOY_LOCK={self.t}/l; tmp={self.t}
+sleep() {{ :; }}
+timeout() {{ touch {self.t}/recreated; }}
+docker() {{ sha256sum $OPT/local/prod/Caddyfile; }}
+curl() {{ case "$*" in *"Host: qontinui.io"*) if [ -e {self.t}/recreated ]; then {str(after).lower()}; else {str(before).lower()}; fi ;; esac; }}
+{fn}
+recreate_edge'''
+            r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=30)
+            return r.returncode, r.stdout
+        self.assertEqual(run(False, False)[0], 0)
+        self.assertEqual(run(True, True)[0], 0)
+        rc, out = run(True, False)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL qontinui.io/api/health", out)
 
     def test_preconditions_exit_2_and_change_nothing(self) -> None:
         before = (self.t / "secrets" / "compose.env").read_text()
@@ -1073,7 +1256,7 @@ class StackLane(unittest.TestCase):
 
     def test_stack_runner_user_gets_no_docker(self) -> None:
         f = installer_functions("groups_of")
-        self.assertIn("coord|web) echo docker ;;", f)
+        self.assertIn("coord|web|frontend) echo docker ;;", f)
         self.assertIn('stack) echo "" ;;', f)
         self.assertIn('-G "$(groups_of "$svc")"', INSTALLER.read_text(encoding="utf-8"))
 
@@ -1247,6 +1430,16 @@ if [ -e {self.t}/ctl/check_rc ]; then echo "FAIL another row"; exit "$(cat {self
         self.assertIn("\nPENDING " + " ".join(f"host:{under}/{u}" for u in units) + "\n", r.stdout)
         self.assertEqual((self.t / "data" / "stack-applied").read_text().strip(), self.old)
         return r.stdout
+
+    def test_a_service_an_older_apply_left_pending_is_recreated_not_carried(self) -> None:
+        (self.t / "data" / "secrets").mkdir()
+        (self.t / "data" / "secrets" / "compose.env").write_text("COORD_TAG=x\n")
+        (self.t / "repo" / "README.md").write_text("landed\n")
+        landed = self.commit()
+        (self.t / "opt" / "INSTALLED_FROM").write_text(landed + "\n")
+        (self.t / "data" / "stack-pending").write_text(f"{landed} frontend\n")
+        (self.t / "repo" / "README.md").write_text("later\n")
+        self.assertIn("recreating: frontend; pending: none", self.assert_applied(self.commit()))
 
     def test_both_units_live_completes_the_deploy(self) -> None:
         self.assert_applied(self.change_both())

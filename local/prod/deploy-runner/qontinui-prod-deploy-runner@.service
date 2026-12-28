@@ -1,6 +1,7 @@
 # /etc/systemd/system/qontinui-prod-deploy-runner@.service -- installed by
 # local/prod/deploy-runner/install-deploy-runner.sh (qontinui-stack). One
-# instance per repo: @coord (qontinui/qontinui-coord), @web (qontinui/qontinui-web).
+# instance per service: @coord, @web, @stack (each qontinui/qontinui-<service>) and
+# @frontend (qontinui/qontinui-web, beside @web).
 #
 # Deliberately NOT named actions.runner.*: install-runner-memory-guard.sh guards
 # every unit of that name with ci-runners.slice and a start-time MemAvailable
@@ -11,7 +12,7 @@
 # KillMode=process, as the runner's own svc.sh writes it: a stop signals
 # runsvc.sh only, and a root deploy.sh mid-roll is left to finish or roll back.
 [Unit]
-Description=GitHub Actions production-deploy runner for qontinui-%i (label qontinui-prod-deploy)
+Description=GitHub Actions production-deploy runner for the %i service
 After=network-online.target docker.service
 Wants=network-online.target
 # Registered runners only; install-deploy-runner.sh registers after the guard is in place.

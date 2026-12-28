@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # job-started.sh -- the ACTIONS_RUNNER_HOOK_JOB_STARTED guard of Nilan's
-# production-deploy runners (label qontinui-prod-deploy), one per repo.
+# production-deploy runners (label qontinui-prod-deploy, the frontend's
+# qontinui-prod-deploy-frontend), one per service.
 #
 # Plan: qontinui-dev-notes plans/2026-12-15-production-moves-off-aws-onto-nilan-by-dump-and-restore.md
 # (Phase 4, D6). Installed ROOT-OWNED by install-deploy-runner.sh, rendered once

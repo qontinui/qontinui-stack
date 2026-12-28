@@ -425,6 +425,11 @@ check() {
     verdict "compose config resolves with compose.env" "compose config does not resolve" \
       docker compose -f "$OPT/local/prod/docker-compose.yml" --env-file "$VOL_MNT/secrets/compose.env" config -q
     for f in coord.env web.env migrator.env; do verdict "$f present" "$f missing" test -s "$VOL_MNT/secrets/$f"; done
+    if grep -q '^FRONTEND_TAG=.' "$VOL_MNT/secrets/compose.env" 2>/dev/null; then
+      verdict "frontend.env present" "frontend.env missing: compose refuses the whole stack" test -s "$VOL_MNT/secrets/frontend.env"
+      verdict "the frontend starts with the stack (COMPOSE_PROFILES)" "COMPOSE_PROFILES in compose.env lacks frontend: a boot would not start it" \
+        grep -Eq '^COMPOSE_PROFILES=(.*,)?frontend(,.*)?$' "$VOL_MNT/secrets/compose.env"
+    else echo "INFO the frontend was never deployed here (no FRONTEND_TAG in compose.env)"; fi
     verdict "coord's PEM keys are files in $VOL_MNT/secrets/coord-keys, not in coord.env" \
       "coord's PEM keys are not moved out of coord.env (scripts/move-pem-env-to-files.sh)" \
       python3 -I "$HERE/scripts/pem_env_move.py" --check --env-file "$VOL_MNT/secrets/coord.env" --keys-dir "$VOL_MNT/secrets/coord-keys"

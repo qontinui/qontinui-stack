@@ -1,4 +1,4 @@
-# qontinui-prod — production coord + web on Nilan, off AWS.
+# qontinui-prod — production coord, web and frontend on Nilan, off AWS and Vercel.
 #
 # Plan: qontinui-dev-notes plans/2026-12-15-production-moves-off-aws-onto-nilan-by-dump-and-restore.md
 # Runbook: qontinui-dev-notes runbooks/2026-12-15-production-off-aws-onto-nilan.md
@@ -17,9 +17,12 @@
 #     no state on purpose: coord's claims are TTL keys whose history is in
 #     coord.claims_audit, and pub/sub stores nothing. web uses the same server
 #     (db 1, since 2026-12-17) for its cache, rate limits and ARQ job queue, so
-#     a Redis restart also drops web's queued jobs. One maxmemory and one
-#     allkeys-lru pool cover both databases: web load can evict coord keys.
-#   * Secrets live in /data/prod/secrets (0700 root): coord.env, web.env,
+#     a Redis restart also drops web's queued jobs. The frontend's UI Bridge
+#     relay uses db 2. One maxmemory and one allkeys-lru pool cover all three
+#     databases: web or relay load can evict coord keys.
+#   * Secrets live in /data/prod/secrets (0700 root): frontend.env (the
+#     frontend's runtime variables, first exported from its Vercel project) and
+#     coord.env, web.env,
 #     migrator.env and compose.env, rendered once before the cutover (from the
 #     ECS task definitions and secrets, the IAM keys, and passwords generated
 #     on Nilan) and maintained there by hand since the AWS teardown of
@@ -30,12 +33,12 @@
 #     mounted as compose file secrets (the top-level `secrets:` below).
 #
 # Exposure: nothing publishes on the tailnet or any public interface. The
-# public path is Cloudflare Tunnel -> edge (Caddy) -> coord / web; cloudflared
+# public path is Cloudflare Tunnel -> edge (Caddy) -> coord / web / frontend; cloudflared
 # dials OUT, so no inbound port is opened. The edge also publishes on loopback
 # only, for probes on Nilan and for `ssh -L` from spaceship.
 # scripts/tests/test_prod_stack.py pins all of this.
 #
-# Images: coord, web and migrator are first-party images tagged locally as
+# Images: coord, web, frontend and migrator are first-party images tagged locally as
 # qontinui-prod-<name>:<tag>, built on Nilan by the deploy workflows and rolled
 # by scripts/deploy.sh (pulled from ECR before the cutover; ECR was deleted on
 # 2026-12-18). Third-party images are pinned by
@@ -202,6 +205,56 @@ services:
         condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/api/v1/health/live', timeout=5)\" || exit 1"]
+      interval: 15s
+      timeout: 6s
+      retries: 5
+      start_period: 60s
+    stop_grace_period: 30s
+
+  # qontinui.io (Next.js standalone server). Behind the profile `frontend`, so
+  # the stack runs before the first frontend deploy: a service whose profile is
+  # off is never started and its env_file is never read. deploy.sh switches the
+  # profile on by recording the tag -- set-compose-env.sh writes FRONTEND_TAG and
+  # adds `frontend` to COMPOSE_PROFILES in one step -- and from then on `up`, the
+  # boot included, starts it like the others.
+  frontend:
+    restart: unless-stopped
+    pids_limit: 4096
+    cgroup_parent: prod.slice
+    networks: [qontinui-prod]
+    logging:
+      driver: json-file
+      options:
+        max-size: "100m"
+        max-file: "10"
+    # Not `:?`: compose interpolates every service, whatever its profile, so a
+    # required tag would stop coord and web too until the first frontend deploy.
+    # The default names no image that exists.
+    image: qontinui-prod-frontend:${FRONTEND_TAG:-not-deployed}
+    container_name: qontinui-prod-frontend
+    profiles: [frontend]
+    env_file: [/data/prod/secrets/frontend.env]
+    # environment: overrides env_file:. The first four are what the image and this
+    # network need, whatever the exported file carries. The upstreams are
+    # addressed on this network, not through Cloudflare. NOTE: next.config.mjs
+    # bakes the same two into the image's rewrites at BUILD time, so
+    # /data/prod/build-env/frontend.env must carry the same values.
+    environment:
+      PORT: "3000"
+      HOSTNAME: 0.0.0.0
+      BACKEND_URL: http://web:8000
+      COORD_URL: http://coord:9870
+      # Unset, the UI Bridge relay answers without checking who is asking.
+      UI_BRIDGE_REQUIRE_AUTH: "1"
+      # CF-Connecting-IP names the visitor: the edge sets it on every request
+      # (Caddyfile, @frontend), so no caller chooses it.
+      QONTINUI_TRUSTED_EDGE: cloudflare
+    # The relay's bus and rate limits (UI_BRIDGE_RELAY_REDIS_URL, db 2).
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health',{signal:AbortSignal.timeout(5000)}).then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
       interval: 15s
       timeout: 6s
       retries: 5
@@ -406,7 +459,8 @@ services:
       - "127.0.0.1:8080:80"  # bind: loopback; auth: per route (coord jwt, web session); probes and ssh -L only
 
   # Remote-managed tunnel: its public hostnames (coord.qontinui.io,
-  # api.qontinui.io, coord.staging.qontinui.io, web.staging.qontinui.io) all
+  # api.qontinui.io, coord.staging.qontinui.io, web.staging.qontinui.io, and
+  # qontinui.io, www and app once the frontend is cut over) all
   # point at http://edge:80 in the Cloudflare configuration. Profile-gated so
   # the stack runs before the zone exists; the cutover starts it.
   cloudflared:

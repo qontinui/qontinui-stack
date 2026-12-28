@@ -48,7 +48,8 @@
 #      part-way, an exit 8, a hand install) is applied again from <old>.
 #   4. Which services <old>..<sha> changes: a service's compose block, a file it
 #      reads (env_file, bind mount) or its build context. coord, web (with its
-#      migrator) and edge are recreated here; anything else -- another service,
+#      migrator), frontend and edge are recreated here (a frontend that was never
+#      deployed is skipped: its first deploy.sh starts it on this compose); anything else -- another service,
 #      a removed one, a host file install.sh lays down that nothing here
 #      restarts (systemd/, deploy-runner/, backup/) -- is NAMED (exit 8). The
 #      two logical-dump units and the late-unlock unit are the exception:
@@ -67,12 +68,12 @@
 #      that check and stays PENDING. An installer change --check has no row for
 #      is NOT caught: give it one. A row it prints without failing is in the log.
 #   5. install.sh from the clone, then both --expect-commit rows must be OK.
-#   6. Each changed service in turn, under the deploy lock: coord and web via
-#      deploy.sh on their CURRENT tag (web also runs `alembic upgrade head`, as
+#   6. Each changed service in turn, under the deploy lock: coord, web and
+#      frontend via deploy.sh on their CURRENT tag (web also runs `alembic upgrade head`, as
 #      every web deploy does), rolling forward if a peer deploy moved the tag
 #      meanwhile; edge recreated from /opt's compose and proved by the sha256 of
-#      the Caddyfile it mounts and by coord's and web's routes answering
-#      through it.
+#      the Caddyfile it mounts and by coord's and web's routes answering through
+#      it (the frontend's too, if it answered before).
 #   7. On any failure the previous commit is re-installed and every service
 #      this run touched is recreated on it again. A unit file the previous
 #      commit does not have stays installed (and enabled, if install.sh did it).
@@ -115,6 +116,7 @@ DEPLOY_LOCK=/run/qontinui-prod-deploy.lock
 LOCK=/run/qontinui-stack-apply.lock
 APPLIED=/data/prod/stack-applied
 PENDING=/data/prod/stack-pending
+COMPOSE_ENV=/data/prod/secrets/compose.env
 LOGDIR=/data/prod/logs/stack-apply
 UNITDIR=/etc/systemd/system
 RUNNER_LIB=/usr/local/lib/qontinui-prod-deploy
@@ -233,14 +235,14 @@ PY
 )" || { echo "FAIL the changed-service comparison failed: UNKNOWN"; return 2; }
   # Recreated here, in this order; migrator rides with web; the rest is PENDING.
   local svcs=() pending=() c
-  for c in coord web edge; do
-    case " $changed " in *" $c "*) svcs+=("$c") ;; esac
+  for c in coord web frontend edge; do
+    case " $changed $carried " in *" $c "*) svcs+=("$c") ;; esac
   done
   case " $changed " in *" migrator "*) case " ${svcs[*]} " in *" web "*) ;; *) svcs+=(web) ;; esac ;; esac
   local ids
   for c in $changed; do
     case "$c" in
-      coord|web|edge|migrator) ;;
+      coord|web|frontend|edge|migrator) ;;
       # A removed service is pending only while a container of it exists (a
       # removed one-shot profile service, e.g. envcheck-*, has none to stop).
       removed:*)
@@ -250,6 +252,8 @@ PY
     esac
   done
   for c in $carried; do
+    # Left by an apply.sh that could not recreate it; this one does, above.
+    case "$c" in coord|web|frontend|edge|migrator) continue ;; esac
     case " ${pending[*]+"${pending[*]}"} " in *" $c "*) ;; *) pending+=("$c") ;; esac
   done
   echo "INFO changed by $base..$SHA: ${changed:-nothing}; recreating: ${svcs[*]:-none}; pending: ${pending[*]:-none}"
@@ -428,8 +432,20 @@ recreate() {
   case "$1" in
     edge) recreate_edge ;;
     coord|web) recreate_tagged "$1" ;;
+    frontend)
+      frontend_deployed; case $? in
+        0) recreate_tagged frontend ;;
+        1) echo "INFO frontend was never deployed (no FRONTEND_TAG): nothing to recreate" ;;
+        *) echo "FAIL $COMPOSE_ENV is unreadable: whether the frontend is deployed is UNKNOWN"; return 1 ;;
+      esac ;;
     *) echo "FAIL no recreate arm for $1"; return 1 ;;
   esac
+}
+
+# frontend_deployed: 0 a FRONTEND_TAG is recorded, 1 none is, 2 cannot tell.
+frontend_deployed() {
+  [ -r "$COMPOSE_ENV" ] || return 2
+  grep -q '^FRONTEND_TAG=.' "$COMPOSE_ENV"
 }
 
 recreate_edge() {
@@ -438,8 +454,13 @@ recreate_edge() {
   if ! { exec 9<"$DEPLOY_LOCK" && flock -w 900 9; }; then
     echo "FAIL the deploy lock stayed held for 15 min"; return 1
   fi
-  local r=0 want got h i
-  timeout -k 10 600 docker compose -f "$OPT/local/prod/docker-compose.yml" --env-file /data/prod/secrets/compose.env \
+  local r=0 want got h i routes=("coord.qontinui.io /livez" "api.qontinui.io /api/v1/health/live")
+  # Only if it answers now: a frontend never deployed, or left broken by its first
+  # deploy, must not block an edge change that coord and web need.
+  if curl -fsS -o /dev/null --max-time 5 -H "Host: qontinui.io" http://127.0.0.1:8080/api/health 2>/dev/null; then
+    routes+=("qontinui.io /api/health")
+  else echo "INFO qontinui.io/api/health does not answer before the edge is recreated, so it is not required after"; fi
+  timeout -k 10 600 docker compose -f "$OPT/local/prod/docker-compose.yml" --env-file "$COMPOSE_ENV" \
     up -d --no-deps --force-recreate edge >>"$tmp/edge.log" 2>&1 || { echo "FAIL docker compose up edge"; tail -3 "$tmp/edge.log"; r=1; }
   if [ "$r" = 0 ]; then
     want="$(sha256sum "$OPT/local/prod/Caddyfile" | cut -d' ' -f1)"
@@ -447,7 +468,7 @@ recreate_edge() {
     if [ -z "$want" ] || [ "$got" != "$want" ]; then echo "FAIL qontinui-prod-edge does not mount $OPT/local/prod/Caddyfile's bytes"; r=1; fi
   fi
   if [ "$r" = 0 ]; then
-    for h in "coord.qontinui.io /livez" "api.qontinui.io /api/v1/health/live"; do
+    for h in "${routes[@]}"; do
       for i in $(seq 1 36); do
         curl -fsS -o /dev/null --max-time 5 -H "Host: ${h% *}" "http://127.0.0.1:8080${h#* }" && break
         [ "$i" = 36 ] && { echo "FAIL ${h% *}${h#* } did not answer through the edge"; r=1; break 2; }
@@ -456,7 +477,7 @@ recreate_edge() {
     done
   fi
   exec 9<&-
-  [ "$r" = 0 ] && echo "OK   qontinui-prod-edge mounts $OPT's Caddyfile ($want) and both routes answer"
+  [ "$r" = 0 ] && echo "OK   qontinui-prod-edge mounts $OPT's Caddyfile ($want) and ${#routes[@]} routes answer"
   return "$r"
 }
 
@@ -478,7 +499,7 @@ recreate_tagged() {
   # A deploy.sh with no `current` arm (a revert to a commit before it): the
   # tags are read under the deploy lock, then deploy.sh takes it again.
   var="$(printf '%s' "$svc" | tr '[:lower:]' '[:upper:]')_TAG"
-  tags="$(flock -w 900 "$DEPLOY_LOCK" grep -E "^(${var}|MIGRATOR_TAG)=" /data/prod/secrets/compose.env)" ||
+  tags="$(flock -w 900 "$DEPLOY_LOCK" grep -E "^(${var}|MIGRATOR_TAG)=" "$COMPOSE_ENV")" ||
     { echo "FAIL the deploy lock stayed held for 15 min, or the tags are unreadable"; return 1; }
   tag="$(printf '%s\n' "$tags" | tag_of "$var")"
   [[ "$tag" =~ ^[0-9a-f]{40}$ ]] || { echo "FAIL current $var unreadable"; return 1; }

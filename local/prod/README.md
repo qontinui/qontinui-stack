@@ -1,7 +1,7 @@
 # local/prod: Qontinui production on Nilan
 
-This directory runs production (coord, web, Postgres, NATS, the object store)
-on Nilan. Production moved here from AWS by dump and restore in the
+This directory runs production (coord, web, the frontend, Postgres, NATS, the
+object store) on Nilan. Production moved here from AWS by dump and restore in the
 2026-12-17 window; the plan is
 `qontinui-dev-notes/plans/2026-12-15-production-moves-off-aws-onto-nilan-by-dump-and-restore.md`,
 and the runbook with measured values and the cutover checklist is
@@ -17,8 +17,9 @@ history. This file covers what each remaining piece is and how to run it.
 |---|---|---|
 | PostgreSQL 16 + pgvector, cluster `16/qontinui` | native, `local/postgres/install.sh`, in `prod.slice` | `/data/prod/pg` |
 | coord, web | compose project `qontinui-prod`, images `qontinui-prod-{coord,web}:<tag>` | coord's `mirrors/`, `merge-scratch/` and `coord-git/` under `/data/prod/coord` (one bind; see below); web stateless |
+| frontend (Next.js, qontinui.io) | compose profile `frontend`, switched on by its first deploy; image `qontinui-prod-frontend:<tag>`; see "The frontend" below | none |
 | migrator | compose profile `migrate`, run by `scripts/deploy.sh web` | none |
-| redis | compose, no persistence (coord's claims in db 0; web's cache, rate limits and job queue in db 1) | none |
+| redis | compose, no persistence (coord's claims in db 0; web's cache, rate limits and job queue in db 1; the frontend's UI Bridge relay in db 2) | none |
 | nats (JetStream) | compose, `nats:2.15.3-alpine` | `/data/prod/nats` |
 | object store (versitygw) | compose, built from `../../object-store`; loopback port 9100 | `/data/prod/s3/data` |
 | edge (Caddy) | compose; the ALB's routing, including the `/metrics` token gate; loopback port 8080 | none |
@@ -40,9 +41,12 @@ vault (Secrets Manager) and Cost Explorer. coord and web reach AWS with the
 access keys of two IAM users, `qontinui-prod-coord` and `qontinui-prod-web`
 (`aws/modules/nilan-service-users`). Cost Explorer is served only to the tenant
 `docker-compose.yml` names in `SPEND_AWS_TASK_ROLE_TENANT_ID`.
-The edge hands web one client address for its rate limiter. A request the
-frontend host proxies carries that host's address, so anonymous visitors it
-proxies still share a limit per address.
+The edge hands web one client address for its rate limiter, and hands the
+frontend the visitor's in `CF-Connecting-IP`, `X-Forwarded-For` and `X-Real-IP`
+(for a request that did not come through the tunnel, the docker gateway's). The frontend's
+proxied `/api/*` requests pass `X-Forwarded-For` on to `web:8000`, so web counts
+each visitor, not the frontend. A server-side fetch that does not pass it on is
+counted under the frontend container's address.
 coord's IAM key is also the root key of the local object store, so coord uses
 one credential chain for both.
 
@@ -61,14 +65,14 @@ one credential chain for both.
 |---|---|---|
 | `install.sh` | Nilan | `--prepare-volume`, install / `--enable`, `--check [--expect-commit <sha>]`, `--uninstall` |
 | `scripts/iam-keys.sh` | driver | creates the IAM users' access keys straight into `/data/prod/secrets/iam-*.json`; after a `--rotate`, put the new keys into the env files by hand (below) |
-| `scripts/deploy.sh` | Nilan | rolls coord or web to an image on the host (web migrates first), with health check and rollback. Before it rolls web back it keeps a record of the failed container in `/data/prod/logs/web-failed-<UTC time>.*` (root only, newest 10; the script's header says what is in it) |
+| `scripts/deploy.sh` | Nilan | rolls coord, web or the frontend to an image on the host (web migrates first), with health check and rollback. Before it rolls web back it keeps a record of the failed container in `/data/prod/logs/web-failed-<UTC time>.*` (root only, newest 10; the script's header says what is in it) |
 | `scripts/ws_auth_carrier_tally.py` | Nilan (deploy.sh) | counts web's `ws_auth_carrier` log events; `deploy.sh web` appends the result to `/data/prod/logs/ws-auth-carrier.jsonl` before it replaces the container. To read it back, see below the table |
 | `scripts/move-pem-env-to-files.sh` | Nilan (deploy.sh, install.sh) | moves coord's three PEM private keys from `coord.env` into `secrets/coord-keys/` (compose file secrets); `--check` |
 | `scripts/set-compose-env.sh` | Nilan | upserts the image tags, or the tunnel token, in `compose.env` |
 | `scripts/set-pg-password.sh` | Nilan | sets the local `qontinui_user` password from `/data/prod/secrets/generated.json` |
 | `scripts/logical-dump.sh` | Nilan (timer) | one `pg_dump` a night of every schema except `coord`, so a new schema is included without an edit (due at 03:30 UTC, retried hourly until it succeeds), 14 kept |
-| `scripts/apply.sh` | Nilan | applies a landed commit of this repo: install, recreate every changed coord / web / edge service, verify, put the previous commit back on failure (`deploy-stack.yml` runs it) |
-| `deploy-runner/install-deploy-runner.sh` | Nilan | the three production-deploy GitHub Actions runners (coord, web, stack), each labelled with the memory classes its unit can use; `--check`, `--uninstall` |
+| `scripts/apply.sh` | Nilan | applies a landed commit of this repo: install, recreate every changed coord / web / frontend / edge service, verify, put the previous commit back on failure (`deploy-stack.yml` runs it) |
+| `deploy-runner/install-deploy-runner.sh` | Nilan | the four production-deploy GitHub Actions runners (coord, web, stack, frontend), each labelled with the memory classes its unit can use; `--check`, `--uninstall` |
 
 **Reading the WebSocket auth carriers**, last 7 days, as root:
 
@@ -83,8 +87,8 @@ one credential chain for both.
 
 **The env files are maintained by hand.** `/data/prod/secrets` holds
 `coord.env` and `web.env` (rendered once from the ECS task definitions before
-the cutover), `migrator.env`, `compose.env` (`COORD_TAG`, `WEB_TAG`,
-`MIGRATOR_TAG`, `REDIS_PASSWORD`, `NATS_PASSWORD`, `S3_ACCESS_KEY`,
+the cutover), `migrator.env`, `frontend.env` ("The frontend", below), `compose.env`
+(`COORD_TAG`, `WEB_TAG`, `FRONTEND_TAG`, `MIGRATOR_TAG`, `REDIS_PASSWORD`, `NATS_PASSWORD`, `S3_ACCESS_KEY`,
 `S3_SECRET_KEY`, `METRICS_TOKEN`, and `TUNNEL_TOKEN` with `COMPOSE_PROFILES`),
 `generated.json` (the passwords made on Nilan) and `iam-*.json`. Nothing
 renders them any more. Change the image tags only through `deploy.sh`, which
@@ -107,7 +111,8 @@ coord's IAM key is in two places, `coord.env` and `compose.env`
 `iam-keys.sh --rotate` change both and recreate `object-store` and `coord`
 together; web's key is in `web.env` only. The Redis and NATS passwords are
 copied too: `compose.env` (`REDIS_PASSWORD`, `NATS_PASSWORD`), the `REDIS_URL` /
-`NATS_URL` in `coord.env` and the `REDIS_URL` in `web.env`, and
+`NATS_URL` in `coord.env`, the `REDIS_URL` in `web.env`, the
+`UI_BRIDGE_RELAY_REDIS_URL` in `frontend.env`, and
 `generated.json`; change them all together. For the Postgres password see
 `set-pg-password.sh`.
 
@@ -216,12 +221,108 @@ flock /run/qontinui-prod-deploy.lock \
   /opt/qontinui-prod/local/prod/scripts/set-compose-env.sh --tunnel-token < token.txt
 ```
 
+## The frontend (qontinui.io)
+
+Plan `2026-12-17-frontend-moves-off-vercel-onto-nilan-behind-the-tunnel`. The
+Next.js server of qontinui-web runs as the compose service `frontend`
+(`qontinui-prod-frontend:<40-hex sha>`, port 3000, health `/api/health`). The
+edge sends it `qontinui.io`, `app.qontinui.io` (which it redirects to the apex)
+and `next.qontinui.io` (the rehearsal host), and redirects `www` itself.
+
+**It is off until its first deploy.** The service sits behind the compose
+profile `frontend`. `deploy.sh frontend <sha>` records `FRONTEND_TAG` and adds
+`frontend` to `COMPOSE_PROFILES` in one write, and from then on every `up`,
+the boot included, starts it. Until then nothing needs its env file or image,
+`apply.sh` skips it, and the edge answers its hosts with the error page.
+
+**Two env files, for two readers:**
+
+| File | Mode | Read by | Holds |
+|---|---|---|---|
+| `/data/prod/secrets/frontend.env` | root 0600 | the container, at run time | every runtime variable, secrets included |
+| `/data/prod/build-env/frontend.env` | root:`qontinui-deploy-frontend` 0640, directory 0750 | `deploy-frontend.yml`, as image build arguments | only what the build needs: the `NEXT_PUBLIC_*` values, `BACKEND_URL=http://web:8000`, `COORD_URL=http://coord:9870` |
+
+A third file is optional: `/data/prod/build-env/frontend-smoke.env`, same owner
+and mode, with the CI bot's login for the workflow's signed-in smoke test.
+
+The two upstreams are in both because `next.config.mjs` writes them into the
+image's rewrites at build time, while server code reads them at run time. At run
+time the compose file sets them, along with `PORT`, `HOSTNAME`,
+`UI_BRIDGE_REQUIRE_AUTH=1` and `QONTINUI_TRUSTED_EDGE=cloudflare`, whatever the
+env file says. `frontend.env` must also carry, beside the application's own
+variables:
+
+- `UI_BRIDGE_RELAY_REDIS_URL=redis://:<REDIS_PASSWORD>@redis:6379/2` (db 2; coord
+  has 0 and web 1) and `UI_BRIDGE_RELAY_REQUIRE_REDIS=1`. This is one more copy
+  of the Redis password.
+- optionally `FRONTEND_PROXY_SIGNING_KEY` (32 characters or more), with the same
+  value in `web.env`: the frontend then signs the visitor's address and web
+  verifies it. Without it web takes the address from `X-Forwarded-For`.
+- none of Vercel's own variables (`VERCEL`, `VERCEL_*`), which would make the
+  application believe it still runs there.
+
+**First deploy**, as root on Nilan, after this repo's change is applied. That
+first `deploy-stack` run ends at exit 8 (it is installed, and the deploy-runner
+files are named as pending); after step 2 record it with
+`APPLY_ACK_PENDING=1 /opt/qontinui-prod/local/prod/scripts/apply.sh <sha>`.
+
+```bash
+# 1. the runtime env (the first copy was exported from the Vercel project)
+install -m 0600 -o root -g root <file> /data/prod/secrets/frontend.env
+# 2. the runner, its sudo rule and /data/prod/build-env; run from your own account
+sudo /opt/qontinui-prod/local/prod/deploy-runner/install-deploy-runner.sh
+# 3. the build arguments, then the same command again: it sets their owner and mode
+install -m 0600 -o root -g root <file> /data/prod/build-env/frontend.env
+sudo /opt/qontinui-prod/local/prod/deploy-runner/install-deploy-runner.sh --only frontend
+# 4. dispatch deploy-frontend.yml in qontinui-web, or for an image already here:
+/opt/qontinui-prod/local/prod/scripts/deploy.sh frontend <40-hex sha>
+```
+
+`deploy.sh frontend` exits 2 and changes nothing while `frontend.env` is
+missing or compose cannot parse it. After editing that file, check it the same
+way (`docker compose ... config -q`): a line compose cannot parse stops the
+whole stack at the next boot. A first deploy that does not come up exits 1 and stays on its tag,
+because there is no previous one; `docker logs qontinui-prod-frontend` says why.
+To take the service out again, stop and remove the container and delete both
+`FRONTEND_TAG` and the profile from `compose.env`, under the deploy lock.
+
+**Rollback** is `deploy.sh frontend <previous sha>`: the previous image and the 5
+newest stay on the host.
+
+**Rehearsing an image** before its first deploy needs no edit here. A container
+that takes the network alias `frontend` is what the edge reaches:
+
+```bash
+docker run -d --name frontend-rehearsal --network qontinui-prod --network-alias frontend \
+  --cgroup-parent prod.slice --env-file /data/prod/secrets/frontend.env \
+  -e PORT=3000 -e HOSTNAME=0.0.0.0 -e BACKEND_URL=http://web:8000 -e COORD_URL=http://coord:9870 \
+  -e UI_BRIDGE_REQUIRE_AUTH=1 -e QONTINUI_TRUSTED_EDGE=cloudflare qontinui-prod-frontend:<sha>
+curl -sS -H 'Host: next.qontinui.io' http://127.0.0.1:8080/api/health
+docker rm -fv frontend-rehearsal     # BEFORE deploy.sh frontend
+```
+
+Remove it first: with both running, the alias names two containers and the edge
+alternates between them. The two readers of `frontend.env` differ: compose strips
+quotes and expands an unquoted `$`, `docker run --env-file` does neither. Write
+values unquoted; one that holds a `$` needs single quotes for compose, and the
+rehearsal then sees the quotes too.
+
+**When it is down** the edge answers its hosts with a short page (502, 503 or
+504, `Retry-After: 30`, `no-store`). A 5xx the frontend itself sends passes
+through untouched. Cloudflare may put its own page in place of an origin's 502
+or 504 on zones below Enterprise.
+
 ## Deploys from GitHub Actions (`deploy-runner/`)
 
 `deploy-coord.yml` (job `deploy-nilan`) and `deploy-web.yml` (job
-`deploy-nilan`) run on `[self-hosted, qontinui-prod-deploy]`: one repo-scoped
-runner per repo on Nilan, each under its own system user
-(`qontinui-deploy-coord`, `qontinui-deploy-web`; nologin, in `docker` only).
+`deploy-nilan`) run on `[self-hosted, qontinui-prod-deploy]`, and
+`deploy-frontend.yml`, also in qontinui-web, on
+`[self-hosted, qontinui-prod-deploy-frontend]`: one repo-scoped runner per
+service on Nilan, each under its own system user (`qontinui-deploy-coord`,
+`qontinui-deploy-web`, `qontinui-deploy-frontend`; nologin, in `docker` only).
+qontinui-web so has two runners. Only the label keeps their jobs apart, which is
+why the frontend's does not carry `qontinui-prod-deploy`; a job that reached the
+wrong one would be failed by its hook.
 They build `qontinui-prod-<svc>:<sha>` on the rootful daemon and run
 `sudo -n /opt/qontinui-prod/local/prod/scripts/deploy.sh <svc> <40-hex sha>`.
 
@@ -236,9 +337,9 @@ They build `qontinui-prod-<svc>:<sha>` on the rootful daemon and run
   host's RAM). A re-run of the installer brings an existing registration's
   classes up to date and touches no other label; `--check` reports a difference
   as `DRIFT` without failing. They only route jobs: a job still needs
-  `qontinui-prod-deploy`, and the hook still decides.
-- **sudo admits one command per user**: `deploy.sh coord <40 hex>` /
-  `deploy.sh web <40 hex>`, by sudo regex (`deploy-runner/sudoers`, sudo >=
+  the service's pool label, and the hook still decides.
+- **sudo admits one command per user**: `deploy.sh coord <40 hex>`,
+  `deploy.sh web <40 hex>` or `deploy.sh frontend <40 hex>`, by sudo regex (`deploy-runner/sudoers`, sudo >=
   1.9.10). Nilan has 1.9.16p2.
 - **deploy.sh's exit codes** are the contract with the workflows: 0 deployed
   and healthy; 3 moved, put back on the previous tag, previous healthy; 1
@@ -285,7 +386,7 @@ sudo /opt/qontinui-prod/local/prod/install.sh --check     # includes the runners
 ```
 
 Run it with sudo from your own account: it mints each registration token with
-your `gh` login (admin on all three repos), and hands it to the runner's `config.sh`
+your `gh` login (admin on each runner's repo), and hands it to the runner's `config.sh`
 only through its environment.
 
 ## Order
@@ -330,7 +431,7 @@ coord would run its workers beside Nilan's and act on GitHub and the pager a
 second time, from the wrong state. That covers more than `touch
 /data/prod/SERVING` and `install.sh --enable`: `deploy.sh` starts the service
 it rolls without checking SERVING, and a second host's deploy runners
-(`deploy-runner/`) join the same `qontinui-prod-deploy` pool as Nilan's, so
+(`deploy-runner/`) join the same pools as Nilan's, so
 installing them there lets an ordinary deploy start coord on it. Moving
 production to another host is a cutover of its own (stop and uninstall Nilan's
 runners and services first, then copy the database, JetStream store and object
@@ -395,7 +496,7 @@ The unlock fails at once instead of waiting for a passphrase. As root:
 before the volume opens:
 
 ```bash
-systemctl stop qontinui-prod-deploy-runner@{coord,web,stack}.service
+systemctl stop qontinui-prod-deploy-runner@{coord,web,stack,frontend}.service
 systemctl disable qontinui-prod-late-unlock.service
 systemctl list-jobs    # wait until postgresql@16-qontinui and qontinui-prod are not in it
 ```
@@ -415,7 +516,7 @@ afterwards:
 ```bash
 systemctl enable --now qontinui-prod-late-unlock.service
 systemctl is-active postgresql@16-qontinui.service qontinui-prod.service   # both active before the next line
-systemctl start qontinui-prod-deploy-runner@{coord,web,stack}.service
+systemctl start qontinui-prod-deploy-runner@{coord,web,stack,frontend}.service
 ```
 
 ## Things that look wrong but are deliberate

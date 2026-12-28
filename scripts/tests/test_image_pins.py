@@ -69,8 +69,10 @@ PINNED_REF = re.compile(rf"^(?P<name>[a-z0-9][a-z0-9._/-]*):(?P<tag>[A-Za-z0-9._
 AGE_COMMENT = re.compile(r"#\s*released:\s*(\d{4}-\d{2}-\d{2})\s+pinned:\s*(\d{4}-\d{2}-\d{2})\s*$")
 # A first-party image is built here and has no registry digest. Its tag may be a
 # compose interpolation of one required variable (local/prod pins coord/web/
-# migrator to the tag a deploy recorded): `qontinui-prod-coord:${COORD_TAG:?}`.
-FIRST_PARTY = re.compile(r"^qontinui-[a-z0-9._-]+(:([A-Za-z0-9._-]+|\$\{[A-Z_][A-Z0-9_]*:\?\}))?$")
+# migrator to the tag a deploy recorded): `qontinui-prod-coord:${COORD_TAG:?}`,
+# or `:-not-deployed`, which names no image, where the first deploy is still to
+# come (the frontend).
+FIRST_PARTY = re.compile(r"^qontinui-[a-z0-9._-]+(:([A-Za-z0-9._-]+|\$\{[A-Z_][A-Z0-9_]*:(?:\?|-not-deployed)\}))?$")
 
 
 def _age_violation(comment_line: str, where: str) -> str | None:
@@ -274,6 +276,7 @@ class RuleCanFailTests(unittest.TestCase):
         self.assertEqual(check_compose("    image: qontinui-prod-coord:${COORD_TAG:?}\n", "c"), [])
         self.assertTrue(check_compose("    image: redis:${REDIS_TAG:?}\n", "c"))
         self.assertTrue(check_compose("    image: qontinui-prod-coord:${COORD_TAG:-latest}\n", "c"))
+        self.assertEqual(check_compose("    image: qontinui-prod-frontend:${FRONTEND_TAG:-not-deployed}\n", "c"), [])
 
     def test_dockerfile_floating_from_fails(self) -> None:
         self.assertTrue(check_dockerfile("FROM alpine:3.20\n", "d"))

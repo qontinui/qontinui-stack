@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# NILAN (root): roll coord or web to an image that is already on this host.
+# NILAN (root): roll coord, web or the frontend to an image that is already on this host.
 #
 #   deploy.sh coord TAG
 #   deploy.sh web TAG [--migrator-tag MTAG]
-#   deploy.sh coord|web current
+#   deploy.sh frontend TAG
+#   deploy.sh coord|web|frontend current
 #
 # `current` re-deploys the tag compose.env records now (for web with the
 # recorded MIGRATOR_TAG), read under the deploy lock, so a deploy queued
@@ -20,7 +21,14 @@
 # Every deploy is appended to /data/prod/logs/deploys.log.
 #
 # The deploy workflows reach this through sudo (deploy-runner/sudoers admits
-# exactly `deploy.sh coord <40 hex>` and `deploy.sh web <40 hex>`).
+# exactly `deploy.sh <service> <40 hex>`, each runner its own service).
+#
+# THE FIRST FRONTEND DEPLOY has no previous tag, so a TAG that does not come up
+# exits 1 (never 3) and the service is left on it: nothing served before either.
+# Recording FRONTEND_TAG also switches on the compose profile that lets the boot
+# start the service (set-compose-env.sh). While secrets/frontend.env is missing or
+# compose cannot parse it nothing is recorded: with the profile on, the next
+# boot's `up` would then refuse the whole stack, coord and web included.
 #
 # EXIT CODES -- a caller may rely on each:
 #   0  deployed: the service runs TAG and answered healthy through the edge.
@@ -34,7 +42,8 @@
 #      (web not moved, the schema possibly moved), or an unexpected error
 #      ended the script. Read /data/prod/logs/deploys.log.
 #   2  usage or precondition refused (not root, unknown service, image
-#      missing, or -- coord only -- move-pem-env-to-files.sh did not finish
+#      missing, secrets/frontend.env missing or unparseable (frontend only), or -- coord
+#      only -- move-pem-env-to-files.sh did not finish
 #      moving coord's PEM keys out of coord.env), or interrupted before the
 #      service was touched. The service was not changed (coord.env may have
 #      been moved: that script's exit 3, recorded as pem-move-refused).
@@ -60,7 +69,7 @@
 # /data/prod/logs/deploy-interrupted.log and every further signal is ignored
 # until the rollback has finished.
 #
-# ONE DEPLOY AT A TIME, host-wide: compose.env holds both services' tags, and a
+# ONE DEPLOY AT A TIME, host-wide: compose.env holds every service's tag, and a
 # cancelled job's deploy.sh can still be rolling back when the next one starts.
 # A second deploy waits up to 15 min for the lock, then exits 2. local/prod/
 # install.sh takes the same lock while it swaps /opt/qontinui-prod.
@@ -112,7 +121,7 @@ S=/data/prod/secrets
 LOGDIR=/data/prod/logs
 LOCK=/run/qontinui-prod-deploy.lock
 KEEP_NEWEST=5
-usage() { echo "usage: deploy.sh coord|web TAG|current [--migrator-tag MTAG]" >&2; exit 2; }
+usage() { echo "usage: deploy.sh coord|web TAG|current [--migrator-tag MTAG], or deploy.sh frontend TAG|current" >&2; exit 2; }
 [ $# -ge 2 ] || usage
 svc="$1"; tag="$2"; shift 2
 { [ -n "$svc" ] && [ -n "$tag" ]; } || usage
@@ -127,6 +136,7 @@ done
 case "$svc" in
   coord) key=COORD_TAG; host=coord.qontinui.io; path=/livez ;;
   web) key=WEB_TAG; host=api.qontinui.io; path=/api/v1/health/live ;;
+  frontend) key=FRONTEND_TAG; host=qontinui.io; path=/api/health ;;
   *) echo "deploy: unknown service $svc" >&2; exit 2 ;;
 esac
 
@@ -314,6 +324,14 @@ echo "deploy: $svc $tag (lock held; compose output in $LOGDIR/deploy-$svc.out)" 
 docker image inspect "qontinui-prod-$svc:$tag" >/dev/null 2>&1 || { echo "deploy: image qontinui-prod-$svc:$tag not on this host" >&2; exit 2; }
 prev="$(python3 -I "$here/envfile.py" get "$S/compose.env" "$key" || true)"
 
+if [ "$svc" = frontend ] && ! [ -s "$S/frontend.env" ]; then
+  echo "deploy: $S/frontend.env is missing or empty (local/prod/README.md, \"The frontend\"); nothing changed" >&2; exit 2
+fi
+# Compose's own words are dropped: they can quote the line, i.e. a secret.
+if [ "$svc" = frontend ] && ! docker compose -f "$here/../docker-compose.yml" --env-file "$S/compose.env" \
+    --profile frontend config -q >/dev/null 2>&1; then
+  echo "deploy: compose does not resolve the stack with $S/frontend.env (a line it cannot parse?); nothing changed" >&2; exit 2
+fi
 if [ "$svc" = coord ]; then
   echo "deploy: moving coord's PEM keys out of coord.env (no-op once moved)" || reader_gone
   # Its exit 1 leaves coord.env unchanged, its exit 3 leaves it moved; either

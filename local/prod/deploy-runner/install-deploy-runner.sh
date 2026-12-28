@@ -3,33 +3,38 @@
 # (root). Plan: qontinui-dev-notes plans/2026-12-15-production-moves-off-aws-onto-nilan-by-dump-and-restore.md,
 # Phase 4 / D6.
 #
-#   sudo install-deploy-runner.sh [--only coord|web|stack]   install / update, register, start
+#   sudo install-deploy-runner.sh [--only coord|web|stack|frontend]   install / update, register, start
 #   sudo install-deploy-runner.sh --check               read-only verdict
-#   sudo install-deploy-runner.sh --uninstall [--only coord|web|stack]
-#   sudo install-deploy-runner.sh --verify-guard coord|web|stack   (the units' ExecStartPre)
-#        install-deploy-runner.sh --render-hook coord|web|stack    print a rendered hook (no root)
+#   sudo install-deploy-runner.sh --uninstall [--only coord|web|stack|frontend]
+#   sudo install-deploy-runner.sh --verify-guard coord|web|stack|frontend   (the units' ExecStartPre)
+#        install-deploy-runner.sh --render-hook coord|web|stack|frontend    print a rendered hook (no root)
 #
 # Run it from your own account with sudo (`gh` mints the registration token as
-# $SUDO_USER, who needs admin on all three repos), from the INSTALLED copy, after
+# $SUDO_USER, who needs admin on every repo below), from the INSTALLED copy, after
 # local/prod/install.sh has put a root-owned deploy.sh in place:
 #   sudo /opt/qontinui-prod/local/prod/deploy-runner/install-deploy-runner.sh
 #
-# WHAT IT MAKES, per service (coord, web, stack):
-#   repo      qontinui/qontinui-<svc>, a REPO-scoped runner
+# WHAT IT MAKES, per service (coord, web, stack, frontend):
+#   repo      qontinui/qontinui-<svc>, a REPO-scoped runner; the frontend's repo
+#             is qontinui/qontinui-web, which so has two of these runners
 #   name      <hostname -s>-prod-deploy-<svc>
 #   labels    self-hosted, qontinui-prod-deploy, qontinui-host-<hostname -s>
-#             (--no-default-labels; the host label is the fleet's routing-dead
+#             (the frontend: qontinui-prod-deploy-frontend in place of
+#             qontinui-prod-deploy, so that GitHub never routes a web deploy to
+#             the frontend's runner or the reverse -- see label_of;
+#             --no-default-labels; the host label is the fleet's routing-dead
 #             host declaration), and ram-<N>g for every fleet memory class N
 #             GiB the unit can really use: the smallest of its own and its
 #             slices' MemoryHigh/MemoryMax and the host's RAM. A limit that
 #             cannot be read gives an UNKNOWN line and no class, never a
 #             guess. A re-run adds and removes only ram-<N>g labels on an
 #             existing registration; --check reports the difference and never
-#             fails on it (labels route jobs, the hook admits them)
+#             fails on it (labels route jobs, the hook admits them). It does
+#             fail on a wrong pool label, which only a new registration changes
 #   user      qontinui-deploy-<svc>: system account with a FIXED uid and gid
-#             (coord 69801, web 69802, stack 69803; see uid_of), shell
+#             (coord 69801, web 69802, stack 69803, frontend 69804; see uid_of), shell
 #             /usr/sbin/nologin, home /var/lib/qontinui-prod-deploy/<svc>
-#             (0700). coord and web are members of `docker` (the ROOTFUL
+#             (0700). coord, web and frontend are members of `docker` (the ROOTFUL
 #             daemon: deploy.sh, as root, must see the images the job builds)
 #             and of nothing else; stack builds no image and is a member of
 #             nothing (groups_of)
@@ -46,16 +51,26 @@
 #               coord: qontinui/qontinui-coord/.github/workflows/deploy-coord.yml@refs/heads/main
 #               web:   qontinui/qontinui-web/.github/workflows/deploy-web.yml@refs/heads/main
 #               stack: qontinui/qontinui-stack/.github/workflows/deploy-stack.yml@refs/heads/main
+#               frontend: qontinui/qontinui-web/.github/workflows/deploy-frontend.yml@refs/heads/main
 #             named twice: the root-owned .env and the unit's Environment=.
 #   unit      qontinui-prod-deploy-runner@<svc>.service (prod.slice); its
 #             ExecStartPre=+ runs --verify-guard, so the runner never listens
 #             unless the hook, .env and .path are intact.
 #   sudo      /etc/sudoers.d/qontinui-prod-deploy (this directory's `sudoers`,
 #             0440, `visudo -cf` checked before it is moved into place):
-#             NOPASSWD for exactly `deploy.sh <svc> <40 hex>` (coord, web) and
+#             NOPASSWD for exactly `deploy.sh <svc> <40 hex>` (coord, web, frontend) and
 #             `apply.sh <40 hex>` (stack: apply a landed qontinui-stack
 #             commit, scripts/apply.sh), by sudo regex (sudo >= 1.9.10 is
 #             required and checked).
+#   build env (frontend) the directory /data/prod/build-env, root:the runner user
+#             0750. frontend.env in it, the image's build arguments, is put there
+#             by hand; when it exists it is set to root:the runner user 0640, so
+#             the job can read it and not change it. A missing file is reported and
+#             never made. frontend-smoke.env beside it (the CI bot's login for the
+#             signed-in smoke test) is optional, with the same owner and mode.
+#             The directory is not under /data/prod/secrets, which only root may
+#             enter, so nothing belongs in it that the deploy workflow does not need.
+#             --uninstall leaves all of it.
 #
 # WHY THE HOOK IS THE BOUNDARY. A repo-scoped runner takes a job from any
 # workflow on any branch of its repo that names its labels, and its user is
@@ -95,12 +110,14 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-SERVICES=(coord web stack)
+SERVICES=(coord web stack frontend)
 LABEL=qontinui-prod-deploy
 ROOT=/opt/qontinui-prod-deploy
 LIB=/usr/local/lib/qontinui-prod-deploy
 HOMES=/var/lib/qontinui-prod-deploy
 CACHE=/var/cache/qontinui-prod-deploy
+VOLUME=/data/prod
+BUILD_ENV_DIR=$VOLUME/build-env
 UNIT_FILE=/etc/systemd/system/qontinui-prod-deploy-runner@.service
 SUDOERS=/etc/sudoers.d/qontinui-prod-deploy
 DEPLOY_SH=/opt/qontinui-prod/local/prod/scripts/deploy.sh
@@ -119,8 +136,13 @@ RAM_CLASSES_GIB=(2 4 16 40)
 RUNNER_VERSION=2.339.0
 RUNNER_SHA256=f0838d46be1acab720e7d01fdb60ff7b3b5b6c763c3de9d045aadfcbbb4a1599
 
-repo_of() { echo "qontinui/qontinui-$1"; }
-workflow_of() { case "$1" in coord) echo deploy-coord.yml ;; web) echo deploy-web.yml ;; stack) echo deploy-stack.yml ;; esac; }
+repo_of() { case "$1" in frontend) echo qontinui/qontinui-web ;; *) echo "qontinui/qontinui-$1" ;; esac; }
+workflow_of() { case "$1" in coord) echo deploy-coord.yml ;; web) echo deploy-web.yml ;; stack) echo deploy-stack.yml ;; frontend) echo deploy-frontend.yml ;; esac; }
+# label_of <svc>: the label its workflow's runs-on names. web and frontend are
+# runners of ONE repo, and GitHub gives a job to any runner that carries its
+# labels: under a shared one a web deploy could land on the frontend's runner,
+# whose hook would fail it. (The hook's POOL_LABEL is only the name it prints.)
+label_of() { case "$1" in frontend) echo "$LABEL-frontend" ;; *) echo "$LABEL" ;; esac; }
 wfref_of() { echo "$(repo_of "$1")/.github/workflows/$(workflow_of "$1")@refs/heads/main"; }
 user_of() { echo "qontinui-deploy-$1"; }
 # uid_of <svc>: the runner user's FIXED uid, used as its gid too. Not left to
@@ -131,20 +153,24 @@ user_of() { echo "qontinui-deploy-$1"; }
 # 69801.. sits above login.defs' UID_MAX (60000), below every /etc/subuid range
 # (100000..), and clear of the uids images commonly use. uid_free refuses one
 # that is in use anyway, and no kill here selects by uid (see stop_runner).
-uid_of() { case "$1" in coord) echo 69801 ;; web) echo 69802 ;; stack) echo 69803 ;; esac; }
-# groups_of <svc>: the user's ONLY supplementary group(s). coord and web build
+uid_of() { case "$1" in coord) echo 69801 ;; web) echo 69802 ;; stack) echo 69803 ;; frontend) echo 69804 ;; esac; }
+# groups_of <svc>: the user's ONLY supplementary group(s). coord, web and frontend build
 # images on the rootful daemon, which deploy.sh (root) then runs; stack builds
 # nothing and only runs `sudo apply.sh <sha>`, so it gets no docker access.
-groups_of() { case "$1" in coord|web) echo docker ;; stack) echo "" ;; esac; }
+groups_of() { case "$1" in coord|web|frontend) echo docker ;; stack) echo "" ;; esac; }
 # rule_of <svc>: the one command line `sudo -l -U <user>` must list.
-rule_of() { case "$1" in coord|web) echo "(root) NOPASSWD: $DEPLOY_SH ^$1 [0-9a-f]{40}\$" ;; stack) echo "(root) NOPASSWD: $APPLY_SH ^[0-9a-f]{40}\$" ;; esac; }
+rule_of() { case "$1" in coord|web|frontend) echo "(root) NOPASSWD: $DEPLOY_SH ^$1 [0-9a-f]{40}\$" ;; stack) echo "(root) NOPASSWD: $APPLY_SH ^[0-9a-f]{40}\$" ;; esac; }
 dir_of() { echo "$ROOT/$1"; }
 hook_of() { echo "$LIB/job-started-$1.sh"; }
+# build_env_of <svc>: the file its image build reads its arguments from, if any.
+# smoke_env_of: the optional file beside it, the login its signed-in smoke test uses.
+smoke_env_of() { case "$1" in frontend) echo "$BUILD_ENV_DIR/frontend-smoke.env" ;; *) echo "" ;; esac; }
+build_env_of() { case "$1" in frontend) echo "$BUILD_ENV_DIR/frontend.env" ;; *) echo "" ;; esac; }
 unit_of() { echo "qontinui-prod-deploy-runner@$1.service"; }
 host_short() { hostname -s | tr '[:upper:]' '[:lower:]'; }
 name_of() { echo "$(host_short)-prod-deploy-$1"; }
 env_content() { printf 'LANG=C.UTF-8\nACTIONS_RUNNER_HOOK_JOB_STARTED=%s' "$(hook_of "$1")"; }
-is_service() { case "$1" in coord|web|stack) return 0 ;; *) return 1 ;; esac; }
+is_service() { case "$1" in coord|web|stack|frontend) return 0 ;; *) return 1 ;; esac; }
 
 die() { echo "install-deploy-runner: $*" >&2; exit 2; }        # nothing changed yet
 fail() { echo "install-deploy-runner: $*" >&2; exit 1; }       # after a change
@@ -409,7 +435,7 @@ ram_classes() {
 # registration_labels <svc>: the --labels value of a new registration.
 registration_labels() {
   local out gib l
-  out="self-hosted,$LABEL,qontinui-host-$(host_short)"
+  out="self-hosted,$(label_of "$1"),qontinui-host-$(host_short)"
   if gib=$(effective_ceiling_gib "$(unit_of "$1")"); then
     for l in $(ram_classes "$gib"); do out+=",$l"; done
   else echo "UNKNOWN: $1: no memory class registered: $gib" >&2; fi
@@ -467,6 +493,60 @@ class_row() {
   else echo "DRIFT $svc: labels differ from the measured classes ($gib GiB): ${d//$'\n'/ } (re-run the installer; does not fail this check)"; fi
 }
 
+# route_row <svc>: --check's one line about the label that routes deploys here.
+# FAIL when GitHub lists another pool's label on it, or not its own.
+route_row() {
+  local svc=$1 want reg l wrong=""
+  want=$(label_of "$svc")
+  if [ -z "${OP_HOME:-}" ]; then echo "UNKNOWN $svc: carries only the pool label $want: no operator to ask GitHub as (run with sudo from your own account)"; return 0; fi
+  reg=$(registration_of "$svc") || { echo "UNKNOWN $svc: carries only the pool label $want: $reg"; return 0; }
+  reg=",${reg#* },"
+  case "$reg" in *",$want,"*) ;; *) wrong="lacks $want" ;; esac
+  for l in ${reg//,/ }; do
+    case "$l" in "$want") ;; "$LABEL"|"$LABEL"-*) wrong+="${wrong:+, }carries $l" ;; esac
+  done
+  if [ -z "$wrong" ]; then echo "OK   $svc: carries only the pool label $want"
+  else echo "FAIL $svc: its registration $wrong, so GitHub can route another service's deploy here (--uninstall --only $svc, then install again)"; return 1; fi
+}
+
+# build_env_ok <svc>: the directory and each file that exists in it are as
+# ensure_build_env leaves them and the runner user can read them. Prints one
+# line per file either way; 1 is a problem. A missing build file is reported and
+# no problem of this script's; a missing optional one is not mentioned.
+build_env_ok() {
+  local f u d r=0; f=$(build_env_of "$1"); u=$(user_of "$1"); d=$(dirname "$f")
+  if [ -L "$d" ] || [ "$(stat -c '%U %G %a' "$d" 2>/dev/null)" != "root $u 750" ]; then echo "$d is not a directory root:$u 0750 (re-run the installer)"; return 1; fi
+  # shellcheck disable=SC2016  # $1 expands in the inner sh
+  [ "$(as_user_yn "$1" 'test -x "$1"' "$d")" = yes ] || { echo "$u cannot enter $d (a directory above it?)"; return 1; }
+  for f in "$f" $(smoke_env_of "$1"); do
+    if ! [ -e "$f" ] && ! [ -L "$f" ]; then
+      [ "$f" != "$(build_env_of "$1")" ] || echo "$f is MISSING: $(workflow_of "$1") cannot build until it is put there (local/prod/README.md, The frontend)"
+      continue
+    fi
+    if ! { [ -f "$f" ] && [ ! -L "$f" ] && [ "$(stat -c '%U %G %a' "$f")" = "root $u 640" ]; }; then echo "$f is not a regular file root:$u 0640 (re-run the installer)"; r=1; continue; fi
+    # shellcheck disable=SC2016
+    [ "$(as_user_yn "$1" 'test -r "$1"' "$f")" = yes ] || { echo "$u cannot read $f"; r=1; continue; }
+    echo "$f is root:$u 0640 and $u reads it"
+  done
+  return "$r"
+}
+
+# ensure_build_env <svc>: the directory, and the owner and mode of the files that
+# exist. Never on the disk under an unmounted volume.
+ensure_build_env() {
+  local f u d; f=$(build_env_of "$1"); u=$(user_of "$1"); d=$(dirname "$f")
+  mountpoint -q "$VOLUME" || { echo "$VOLUME is not mounted"; return 1; }
+  if [ -L "$d" ]; then echo "$d is a symlink"; return 1; fi
+  install -d -m 0750 -o root -g "$u" "$d" || { echo "could not make $d"; return 1; }
+  for f in "$f" $(smoke_env_of "$1"); do
+    if [ -L "$f" ] || { [ -e "$f" ] && [ ! -f "$f" ]; }; then echo "$f is not a regular file"; return 1; fi
+    if [ -f "$f" ]; then
+      { chown root:"$u" "$f" && chmod 0640 "$f"; } || { echo "could not set the owner and mode of $f"; return 1; }
+    fi
+  done
+  build_env_ok "$1"
+}
+
 # root_put <target> <mode> <source>: root-owned copy via a temp name in the
 # target's directory and a rename (a fixed temp name in a user-writable
 # directory could be pre-planted as a symlink).
@@ -484,9 +564,9 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --check) MODE=check ;;
     --uninstall) MODE=uninstall ;;
-    --only) is_service "${2:-}" || die "--only takes coord, web or stack"; ONLY=$2; shift ;;
-    --verify-guard) is_service "${2:-}" || die "--verify-guard takes coord, web or stack"; MODE=verify; ONLY=$2; shift ;;
-    --render-hook) is_service "${2:-}" || die "--render-hook takes coord, web or stack"; MODE=render; ONLY=$2; shift ;;
+    --only) is_service "${2:-}" || die "--only takes coord, web, stack or frontend"; ONLY=$2; shift ;;
+    --verify-guard) is_service "${2:-}" || die "--verify-guard takes coord, web, stack or frontend"; MODE=verify; ONLY=$2; shift ;;
+    --render-hook) is_service "${2:-}" || die "--render-hook takes coord, web, stack or frontend"; MODE=render; ONLY=$2; shift ;;
     --root-safe) [ -n "${2:-}" ] || die "--root-safe takes a path"; MODE=rootsafe; RS_PATH=$2; shift ;;   # tests
     -h|--help) sed -n -e '1d' -e '/^#/!q' -e p "$0"; exit 0 ;;
     *) die "unknown argument $1" ;;
@@ -572,6 +652,12 @@ if [ "$MODE" = check ]; then
     if [ -f "$(dir_of "$svc")/.runner" ]; then ok "$svc: local registration present ($(name_of "$svc"))"; else bad "$svc: not registered (no $(dir_of "$svc")/.runner)"; fi
     if systemctl is-enabled --quiet "$(unit_of "$svc")" 2>/dev/null && systemctl is-active --quiet "$(unit_of "$svc")"; then ok "$svc: $(unit_of "$svc") enabled and active"
     else bad "$svc: $(unit_of "$svc") not enabled and active"; fi
+    if [ -n "$(build_env_of "$svc")" ]; then
+      if why=$(build_env_ok "$svc"); then
+        while IFS= read -r l; do case "$l" in *" is MISSING: "*) echo "INFO $svc: $l" ;; *) ok "$svc: $l" ;; esac; done <<<"$why"
+      else bad "$svc: ${why//$'\n'/; }"; fi
+    fi
+    route_row "$svc" || rc=1
     class_row "$svc"   # never changes rc: see the header's labels entry
   done
   exit "$rc"
@@ -634,7 +720,7 @@ fi
 for f in "$0" "$HERE/job-started.sh" "$HERE/sudoers" "$HERE/qontinui-prod-deploy-runner@.service"; do
   root_safe "$f" || die "$f is not root-owned and unwritable: run the installed copy, /opt/qontinui-prod/local/prod/deploy-runner/install-deploy-runner.sh (local/prod/install.sh puts it there)"
 done
-for t in gh curl setpriv timeout sha256sum tar visudo docker systemctl useradd usermod userdel groupadd groupdel getent sort ps find; do
+for t in gh curl setpriv timeout mountpoint sha256sum tar visudo docker systemctl useradd usermod userdel groupadd groupdel getent sort ps find; do
   command -v "$t" >/dev/null || die "missing $t"
 done
 getent group docker >/dev/null || die "no docker group (the rootful daemon's socket group)"
@@ -703,6 +789,10 @@ for svc in "${SERVICES[@]}"; do
   usermod -s /usr/sbin/nologin -G "$(groups_of "$svc")" "$u"   # exactly groups_of as supplementary groups (none for stack)
   install -d -m 0700 -o "$u" -g "$u" "$h"
   GID_=$(id -g "$u")
+  if [ -n "$(build_env_of "$svc")" ]; then
+    why=$(ensure_build_env "$svc") || fail "$svc: $why"
+    while IFS= read -r l; do echo "$svc: $l"; done <<<"$why"
+  fi
 
   say "$svc: runner tree $d"
   if [ -L "$d" ]; then rm -f "$d"; fi

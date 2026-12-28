@@ -8,6 +8,36 @@
 # TLS ends at Cloudflare; cloudflared reaches this edge over plain HTTP on the
 # docker network, so Caddy serves :80 only and never manages certificates
 # (production certificate keys stay off machines where agents hold root).
+#
+# qontinui.io itself (plan 2026-12-17-frontend-moves-off-vercel-onto-nilan-
+# behind-the-tunnel) has no ALB rule above: its hosts go to the frontend service,
+# www redirects to the apex, and a host named nowhere here still falls to coord.
+# `frontend` need not exist: Caddy resolves an upstream per request, so without
+# it these hosts answer the error page below and coord and web are unaffected.
+
+# What both loggers below mask; the global options say why.
+(credential_filter) {
+	format filter {
+		wrap json
+		request>uri multi_regexp {
+			regexp "(?i)([?&;](?:token|access_token|id_token|refresh_token|code|state|connect_state|next|callback|client_secret|signature|sig|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|AWSAccessKeyId|api_key|password)=)[^&#]*" "${1}REDACTED"
+			regexp "([?&;][^=&;#]*%[^=&;#]*=)[^&#]*" "${1}REDACTED"
+			regexp "(?i)(/pair-codes/+)[^/?#]+" "${1}REDACTED"
+			regexp "(?i)(/push-devices/+)[^?#]+" "${1}REDACTED"
+		}
+		request>headers>Sec-Websocket-Protocol delete
+		request>headers>X-Metrics-Token delete
+		request>headers>X-Coord-Admin-Secret delete
+		request>headers>X-Coord-Service-Secret delete
+		request>headers>X-Api-Key delete
+		request>headers>X-Access-Token delete
+		request>headers>X-Machine-Key delete
+		request>headers>X-Device-Machine-Key delete
+		request>headers>X-Csrf-Token delete
+		request>headers>Referer delete
+	}
+}
+
 {
 	auto_https off
 	admin off
@@ -20,32 +50,26 @@
 	#   - query values, by exact name in any case: the one query bearer coord and
 	#     web accept today (token) plus the usual OAuth / signed-URL names. Any
 	#     value whose name is percent-encoded is masked too, whatever it spells.
+	#     The frontend's pages add state and connect_state (the OAuth callbacks'
+	#     other half) and next and callback, which carry a whole URL whose own
+	#     token= is percent-encoded and so is not seen by name.
 	#   - path segments: web's POST /pair-codes/{code}/redeem and
 	#     DELETE /push-devices/{push_token}, the only two routes behind this edge
-	#     that take a credential in the path.
+	#     (the frontend proxies /api/* to web) that take a credential in the path.
 	# A new query bearer or path credential must be added here. The headers are the
 	# credential headers coord and web read, plus Sec-WebSocket-Protocol (a
 	# subprotocol bearer) and Referer (a page URL may carry a token).
 	log default {
-		format filter {
-			wrap json
-			request>uri multi_regexp {
-				regexp "(?i)([?&;](?:token|access_token|id_token|refresh_token|code|client_secret|signature|sig|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|AWSAccessKeyId|api_key|password)=)[^&#]*" "${1}REDACTED"
-				regexp "([?&;][^=&;#]*%[^=&;#]*=)[^&#]*" "${1}REDACTED"
-				regexp "(?i)(/pair-codes/+)[^/?#]+" "${1}REDACTED"
-				regexp "(?i)(/push-devices/+)[^?#]+" "${1}REDACTED"
-			}
-			request>headers>Sec-Websocket-Protocol delete
-			request>headers>X-Metrics-Token delete
-			request>headers>X-Coord-Admin-Secret delete
-			request>headers>X-Coord-Service-Secret delete
-			request>headers>X-Api-Key delete
-			request>headers>X-Access-Token delete
-			request>headers>X-Machine-Key delete
-			request>headers>X-Device-Machine-Key delete
-			request>headers>X-Csrf-Token delete
-			request>headers>Referer delete
-		}
+		exclude http.log.error
+		import credential_filter
+	}
+	# With a handle_errors on the server (below) Caddy logs a failed upstream dial
+	# at DEBUG, for every host and not only those it answers. coord's and web's
+	# must stay in the log, so the error logger has its own level.
+	log edge_errors {
+		include http.log.error
+		level DEBUG
+		import credential_filter
 	}
 	servers {
 		# cloudflared and loopback probes are the only clients; trust their
@@ -64,9 +88,8 @@
 		# peer, the cloudflared container, so they all shared one bucket. Swap
 		# that last entry for the address client_ip_headers above resolved.
 		# The entries before it stay, for what web logs: it reads the leftmost,
-		# which the caller can choose, so never key a decision on it. A request
-		# the frontend host proxies arrives from that host's address, and that
-		# is what web keys it on.
+		# which the caller can choose, so never key a decision on it. The frontend
+		# service does not come through here: it calls web:8000 itself (@frontend).
 		reverse_proxy web:8000 {
 			header_up X-Forwarded-For "[^, ]+$" "{client_ip}"
 		}
@@ -84,7 +107,85 @@
 		respond 403
 	}
 
+	@www host www.qontinui.io
+	handle @www {
+		redir https://qontinui.io{uri} 308
+	}
+
+	# app.qontinui.io is redirected to the apex by the frontend itself
+	# (next.config.mjs), which reads the Host that reverse_proxy preserves.
+	# next.qontinui.io is the rehearsal host.
+	@frontend host qontinui.io app.qontinui.io next.qontinui.io
+	handle @frontend {
+		# The zone serves plain http too, and Vercel did both of these for
+		# qontinui.io. Cloudflare names the visitor's scheme; a loopback probe
+		# (deploy.sh) sends no such header and is not redirected.
+		@frontend_plain_http header X-Forwarded-Proto http
+		redir @frontend_plain_http https://{host}{uri} 308
+		header Strict-Transport-Security max-age=63072000
+
+		# The visitor's address. {client_ip} believes CF-Connecting-IP from any
+		# private peer, but only cloudflared's request passed Cloudflare, which
+		# overwrites that header. What comes in on the published port (a loopback
+		# probe, anything on the host that forwards to it) has the network's
+		# gateway as its peer (GATEWAY in install.sh) and gets that address.
+		map {remote_host} {frontend_visitor} {
+			172.30.0.1 {remote_host}
+			default {client_ip}
+		}
+
+		# The frontend reads CF-Connecting-IP (QONTINUI_TRUSTED_EDGE in
+		# docker-compose.yml), proxies /api/* to web:8000 and hands
+		# X-Forwarded-For on; web, which trusts this network, rate-limits by it. So
+		# every address header is SET here, never appended to: nothing of the
+		# caller's own choice remains, whichever one a reader takes.
+		# Nothing is buffered: Caddy flushes event streams and unsized bodies as
+		# they arrive and tunnels WebSocket upgrades (/api/ui-bridge needs both).
+		reverse_proxy frontend:3000 {
+			header_up CF-Connecting-IP {frontend_visitor}
+			header_up X-Forwarded-For {frontend_visitor}
+			header_up X-Real-IP {frontend_visitor}
+		}
+	}
+
 	handle {
 		reverse_proxy coord:9870
+	}
+
+	# The edge's OWN failure to reach the frontend (a restart, a crash). A 5xx the
+	# frontend answered is not an error to Caddy and passes through with its body.
+	# Every other host keeps Caddy's plain empty answer: no matcher takes it here.
+	handle_errors 502 503 504 {
+		@frontend_down host qontinui.io app.qontinui.io next.qontinui.io
+		handle @frontend_down {
+			header Content-Type "text/html; charset=utf-8"
+			header Cache-Control no-store
+			header Retry-After 30
+			respond <<HTML
+				<!DOCTYPE html>
+				<html lang="en">
+				<head>
+				<meta charset="utf-8">
+				<meta name="viewport" content="width=device-width, initial-scale=1">
+				<meta name="color-scheme" content="light dark">
+				<meta name="robots" content="noindex">
+				<title>qontinui.io is restarting</title>
+				<style>
+				:root { color-scheme: light dark; }
+				body { margin: 0; padding: 15vh 1.5rem 2rem; font: 1.125rem/1.6 system-ui, sans-serif; }
+				main { max-width: 36rem; margin: 0 auto; }
+				h1 { font-size: 1.75rem; line-height: 1.25; margin: 0 0 1rem; }
+				</style>
+				</head>
+				<body>
+				<main>
+				<h1>qontinui.io is restarting</h1>
+				<p>Status code {err.status_code}. Try again in about 30 seconds.</p>
+				<p><a href="https://api.qontinui.io/health">Check the status of the Qontinui API</a></p>
+				</main>
+				</body>
+				</html>
+				HTML {err.status_code}
+		}
 	}
 }

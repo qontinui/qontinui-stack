@@ -69,7 +69,7 @@ def pem_keys() -> tuple[tuple[str, str, str, str], ...]:
 
 class Compose(unittest.TestCase):
     def test_parsed_the_services(self) -> None:
-        for name in ("coord", "web", "migrator", "redis", "nats", "object-store", "edge", "cloudflared"):
+        for name in ("coord", "web", "migrator", "redis", "nats", "object-store", "edge", "cloudflared", "frontend"):
             self.assertIn(name, SERVICES)
 
     def test_every_service_runs_in_the_slice_on_the_network(self) -> None:
@@ -90,6 +90,53 @@ class Compose(unittest.TestCase):
         self.assertNotIn("docker.sock", SERVICES["coord"])
         for flag in ("ALEMBIC_STATUS", "NATS_HEALTH"):
             self.assertRegex(SERVICES["coord"], rf'(?m)^      QONTINUI_COORD_{flag}_ENABLED: "0"\s*$', flag)
+
+    def test_the_frontend_waits_for_its_first_deploy_behind_a_profile(self) -> None:
+        block = SERVICES["frontend"]
+        self.assertRegex(block, r"(?m)^    profiles: \[frontend\]$")
+        self.assertIn("image: qontinui-prod-frontend:${FRONTEND_TAG:-not-deployed}\n", block)
+        # A dependency on it would make compose refuse the stack while it is off.
+        for name in SERVICES:
+            deps = re.search(r"(?m)^    depends_on:.*\n(?:      .*\n)*", SERVICES[name])
+            self.assertNotIn("frontend", deps.group(0) if deps else "", name)
+
+    def test_the_frontend_env_is_pinned_where_it_is_not_secret(self) -> None:
+        env = SERVICES["frontend"].split("\n    environment:\n", 1)[1]
+        for line in ('PORT: "3000"', "HOSTNAME: 0.0.0.0", "BACKEND_URL: http://web:8000", "COORD_URL: http://coord:9870",
+                     'UI_BRIDGE_REQUIRE_AUTH: "1"', "QONTINUI_TRUSTED_EDGE: cloudflare"):
+            self.assertRegex(env, rf"(?m)^      {re.escape(line)}$")
+        self.assertIn("127.0.0.1:3000/api/health", SERVICES["frontend"])
+
+    @unittest.skipIf(shutil.which("docker") is None or subprocess.run(
+        ["docker", "compose", "version"], capture_output=True).returncode != 0, "docker compose not installed")
+    def test_compose_works_without_the_frontend_and_starts_it_once_recorded(self) -> None:
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        (d / "docker-compose.yml").write_text(COMPOSE.replace("/data/prod/secrets/", "./secrets/"), encoding="utf-8")
+        (d / "secrets").mkdir()
+        for f in ("coord.env", "web.env", "migrator.env"):
+            (d / "secrets" / f).write_text("A=1\n")
+        base = "".join(f"{v}=x\n" for v in sorted(set(re.findall(r"\$\{([A-Z0-9_]+):\?", COMPOSE))))
+
+        def compose(env: str, *args: str) -> subprocess.CompletedProcess:
+            (d / "compose.env").write_text(base + env)
+            clean = {k: v for k, v in os.environ.items() if not k.startswith("COMPOSE_") and not k.endswith("_TAG")}
+            return subprocess.run(["docker", "compose", "-f", str(d / "docker-compose.yml"), "--env-file",
+                                   str(d / "compose.env"), *args], capture_output=True, text=True, env=clean, timeout=120)
+
+        off = "COMPOSE_PROFILES=tunnel\n"
+        on = f"COMPOSE_PROFILES=tunnel,frontend\nFRONTEND_TAG={'a' * 40}\n"
+        r = compose(off, "config", "-q")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        # apply.sh's own read, over every profile.
+        self.assertEqual(compose(off, "--profile", "*", "config", "--no-interpolate", "--format", "json").returncode, 0)
+        up = compose(off, "config", "--services").stdout.split()
+        self.assertIn("web", up)
+        self.assertNotIn("frontend", up)
+        self.assertNotEqual(compose(on, "config", "-q").returncode, 0, "why deploy.sh refuses without frontend.env")
+        (d / "secrets" / "frontend.env").write_text("A=1\n")
+        self.assertLessEqual({"frontend", "cloudflared", "web"}, set(compose(on, "config", "--services").stdout.split()))
+        self.assertIn(f"qontinui-prod-frontend:{'a' * 40}", compose(on, "config", "--images").stdout.split())
 
     def test_no_merge_keys(self) -> None:
         self.assertNotRegex(COMPOSE, r"(?m)^\s*<<:", "test_published_ports cannot read ports through a merge key")
@@ -118,7 +165,9 @@ class Compose(unittest.TestCase):
             name, rest = var
             # TUNNEL_TOKEN is the one exception: a required token would stop `up`
             # before a tunnel exists (the compose file says why at its use).
-            if name.endswith(("PASSWORD", "TOKEN", "KEY", "_TAG")) and name != "TUNNEL_TOKEN":
+            # FRONTEND_TAG is no secret and has the same reason: compose
+            # interpolates a service whose profile is off too.
+            if name.endswith(("PASSWORD", "TOKEN", "KEY", "_TAG")) and name not in ("TUNNEL_TOKEN", "FRONTEND_TAG"):
                 self.assertTrue(rest.startswith(":?"), f"${{{name}{rest}}} is not required")
 
     def test_secret_env_files_live_on_the_encrypted_volume(self) -> None:
@@ -335,8 +384,52 @@ class Caddy(unittest.TestCase):
         # {client_ip} would be the caller's own choice.
         self.assertRegex(CADDY, r"(?m)^\s*client_ip_headers CF-Connecting-IP X-Forwarded-For$")
 
+    def frontend(self) -> str:
+        m = re.search(r"(?ms)^\thandle @frontend \{$(.*?)^\t\}$", CADDY)
+        self.assertIsNotNone(m)
+        return m.group(1)
+
+    def test_the_frontend_hosts(self) -> None:
+        self.assertRegex(CADDY, r"(?m)^\t@frontend host qontinui\.io app\.qontinui\.io next\.qontinui\.io$")
+        self.assertRegex(self.frontend(), r"(?m)^\t\treverse_proxy frontend:3000 \{$")
+        self.assertNotRegex(self.frontend(), r"(?m)^\s*(header_up Host|flush_interval|encode)")
+        self.assertRegex(CADDY, r"@www host www\.qontinui\.io\n\thandle @www \{\n\t\tredir https://qontinui\.io\{uri\} 308\n")
+        # An unknown host still falls to coord.
+        self.assertRegex(CADDY, r"\n\thandle \{\n\t\treverse_proxy coord:9870\n\t\}\n")
+
+    def test_no_caller_chooses_the_frontends_visitor_address(self) -> None:
+        block = self.frontend()
+        for name in ("CF-Connecting-IP", "X-Forwarded-For", "X-Real-IP"):
+            self.assertRegex(block, rf"(?m)^\t\t\theader_up {name} \{{frontend_visitor\}}$")
+        gateway = re.search(r"(?m)^GATEWAY=(\S+)$", (PROD / "install.sh").read_text(encoding="utf-8")).group(1)
+        self.assertIn("map {remote_host} {frontend_visitor} {\n"
+                      f"\t\t\t{gateway} {{remote_host}}\n\t\t\tdefault {{client_ip}}\n", block)
+
+    def test_the_error_page_is_the_edges_own_failure_only(self) -> None:
+        self.assertNotIn("handle_response", CADDY)   # it would replace a 5xx the frontend answered
+        m = re.search(r"(?ms)^\thandle_errors 502 503 504 \{$(.*?)^\t\}$", CADDY)
+        self.assertIsNotNone(m)
+        page = m.group(1)
+        hosts = re.search(r"(?m)^\t@frontend (host .*)$", CADDY).group(1)
+        self.assertIn(f"@frontend_down {hosts}\n", page)
+        self.assertRegex(page, r"\A\s*@frontend_down [^\n]*\n\s*handle @frontend_down \{", "other hosts keep the empty body")
+        for want in ("header Retry-After 30", "header Cache-Control no-store", "HTML {err.status_code}\n",
+                     "Status code {err.status_code}.", "in about 30 seconds", 'href="https://api.qontinui.io/health"',
+                     '<html lang="en">', "color-scheme: light dark"):
+            self.assertIn(want, page)
+        self.assertNotRegex(page, r"<script|<img|<link|src=|@import|url\(|http-equiv")
+
+    def test_failed_dials_stay_in_the_log_beside_the_error_page(self) -> None:
+        # handle_errors lowers them to DEBUG for every host on the server.
+        self.assertRegex(CADDY, r"(?m)^\tlog edge_errors \{\n\t\tinclude http\.log\.error\n\t\tlevel DEBUG\n")
+
     def _logged_uri(self, uri: str) -> str:
         """What the edge's log filter leaves of ``uri``, by the Caddyfile's own patterns."""
+        # One filter, in every logger: an unfiltered one would print live tokens.
+        loggers = re.findall(r"(?m)^\tlog \w+ \{\n(.*?)\n\t\}", CADDY, re.S)
+        self.assertEqual(len(loggers), 2)
+        for body in loggers:
+            self.assertIn("\t\timport credential_filter", body)
         block = re.search(r"request>uri multi_regexp \{\n(.*?)\n\s*\}", CADDY, re.S)
         self.assertIsNotNone(block)
         rules = re.findall(r'regexp "([^"]+)" "([^"]+)"', block.group(1))
@@ -357,7 +450,7 @@ class Caddy(unittest.TestCase):
 
     def test_the_error_log_masks_query_credentials(self) -> None:
         names = (
-            "token Token TOKEN access_token id_token refresh_token code client_secret signature sig "
+            "token Token TOKEN access_token id_token refresh_token code state connect_state next callback client_secret signature sig "
             "X-Amz-Signature X-Amz-Credential X-Amz-Security-Token AWSAccessKeyId api_key password"
         )
         for name in names.split():
@@ -368,7 +461,7 @@ class Caddy(unittest.TestCase):
         self.assertEqual(self._logged_uri("/ws?a=1;token=SECRET"), "/ws?a=1;token=REDACTED")
 
     def test_the_error_log_keeps_what_is_not_a_credential(self) -> None:
-        for uri in ("/api/v1/devices/push-devices", "/api/v1/pair-codes", "/x?token_id=7&zipcode=1&q=50%25", "/coord/health"):
+        for uri in ("/api/v1/devices/push-devices", "/api/v1/pair-codes", "/x?token_id=7&zipcode=1&q=50%25", "/x?state_filter=open", "/coord/health"):
             self.assertEqual(self._logged_uri(uri), uri)
 
     def test_admin_api_off(self) -> None:
