@@ -46,9 +46,10 @@ name: deploy stack
 #          2026-12-25-a-waiting-deploy-stack-gate-misses-a-newer-failed-apply-and-names-the-wrong-run.
 #   apply  (Nilan's production-deploy runner for this repo) --
 #          `sudo -n local/prod/scripts/apply.sh <sha>`, the installed root-owned
-#          copy: a fresh clone, install.sh, every changed coord / web / edge
-#          service recreated and proved healthy, the previous commit put back on
-#          failure. The script's header is the contract and lists its exits.
+#          copy: a fresh clone, install.sh, every changed coord / web /
+#          frontend / edge service recreated and proved healthy, the previous
+#          commit put back on failure. The script's header is the contract and
+#          lists its exits.
 #
 # The runner's job-started hook (local/prod/deploy-runner/job-started.sh,
 # rendered for `stack`) admits exactly
