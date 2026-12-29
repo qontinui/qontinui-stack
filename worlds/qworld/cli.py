@@ -21,7 +21,7 @@ Exit 2 is a usage or infrastructure error, including any QworldError. No verb ta
 its command line: a DSN comes from an environment variable named by ``--dsn-env`` (default
 ``QWORLD_DSN``), so it never lands on an argv. Without that variable, a verb that needs
 PostgreSQL starts an ephemeral server (docker; ``--image``, default ``$QWORLD_PG_IMAGE`` or the
-pinned image) and removes it when it is done. No verb connects to anything but a marked world.
+pinned image) and removes it when it is done. No verb connects to any database but a marked world.
 """
 
 from __future__ import annotations
