@@ -14,6 +14,8 @@ Verbs:
 * ``validate-profile``: validate a profile document (exit 1 when it has violations).
 * ``probe``: compile a declaration's probe, self-check it in the declaration's W_proceed world
   (exit 2 on a disagreement) and write the probe document with its prediction sealed.
+* ``check-record``: ask github.com whether it holds what a rehearsal record rests on (exit 0 held,
+  6 refused, 2 no answer). It reads no database.
 
 Exit 2 is a usage or infrastructure error, including any QworldError. No verb takes a password on
 its command line: a DSN comes from an environment variable named by ``--dsn-env`` (default

@@ -100,7 +100,8 @@ repository or the other home of a query, which no ref of the home's checkout rea
 declaration naming qontinui-coord reads ``temporal`` through coord by a file committed there after
 it, though the same bytes stood in qontinui-web before it); a copy rewritten below :data:`COPY_THRESHOLD` percent similarity to every
 version of the change; and a near copy under another suffix than the change's. Across two
-repositories no copy changes the arm, since nothing orders that pair; the landing claim records
+repositories only the host's clock orders the pair, and it counts a near copy that landed in
+either as a version of the change (:func:`qworld.landing.order`); the landing claim records
 one found in L's tree (:func:`near_copies` searches that tree, not the history).
 
 **The checkout's word.** Every ref and remote the firewall reads is what its checkout says, the
@@ -111,9 +112,8 @@ repository with an ``origin`` remote: in one without, such a ref was set by hand
 nothing landed (:func:`default_branch_ref` reads it UNKNOWN, with the reason recorded). A CI
 checkout takes both from the host. The record's anchors (each checkout's default-branch ref, its
 commit and its origin URL: ``anchors``, and ``inputs_basis`` for the world's inputs) are what a
-consumer of the record checks against the host; the plan's Phase 5 names that work for its
-evidence door, which checks each record's anchors and inputs_basis against the host before
-counting it.
+consumer of the record checks against the host, with ``check-record``
+(:func:`qworld.hostcheck.check_record`), before counting it.
 
 A declaration whose own text names its change's commit was, by that text, fixed after the commit
 existed: its digest cannot be held by any commit before it. It reads at most ``retrospective``. A
