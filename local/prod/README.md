@@ -540,6 +540,9 @@ systemctl start qontinui-prod-deploy-runner@{coord,web,stack,frontend}.service
   not run the containers they look for. Read the migration state with
   `coord_query_migration_state`; a failed migration fails its deploy and leaves
   a `migrate-failed` line in `/data/prod/logs/deploys.log`.
+- **coord's backlog-drain worker is switched off** in `docker-compose.yml`
+  (`COORD_BACKLOG_DRAIN_DISABLED` is `1`). The sessions it starts open single
+  pull requests outside the lanes; the comment there says when it goes back on.
 - **web's `REDIS_URL` points at Nilan's local Redis, db 1** (coord uses db 0
   on the same server). Upstash is no longer used: operator decision
   2026-12-17, no external services. Two consequences: Redis keeps nothing

@@ -95,6 +95,13 @@ services:
       # (scripts/tests/test_prod_coord_invariants.py).
       COORD_LEADER_DISABLED: "0"
       COORD_SPECULATIVE_DISABLED: "0"
+      # "1" keeps coord from starting sessions that work through the open pull
+      # requests of a repository on intake hold. Such a session opens a new pull
+      # request for each one it rebuilds, outside the lanes that decide when a pull
+      # request may open (coord finding 6b2fd91e). Delete this once
+      # /land-oldest-prs carries adopted work through a lane (plan
+      # 2026-12-29-pull-requests-open-only-as-fast-as-ci-lands-them, Phase 5).
+      COORD_BACKLOG_DRAIN_DISABLED: "1"
       # The per-device autodispatch in-flight ceiling, raised 4 -> 6 by operator
       # instruction 2026-12-21. coord.env still carries the "4" rendered from the
       # retired ECS task definition at cutover, and nothing re-renders it
