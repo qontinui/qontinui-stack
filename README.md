@@ -596,7 +596,7 @@ The migrator deliberately does **not** install qontinui-web/backend's full
 Poetry env, which holds the whole web service. (Until 2026-05-17 that env also
 pulled the `qontinui` ML library, with ~3 GB of torch and CUDA.) Instead, `migrator/pyproject.toml` lists the curated
 dep set — alembic, sqlalchemy, psycopg2-binary, pydantic + pydantic-settings,
-fastapi-users[sqlalchemy], pgvector, email-validator, python-dotenv, plus
+fastapi-users[sqlalchemy], pgvector, email-validator, structlog, python-dotenv, plus
 the `qontinui-schemas` path dep. Final image is ~110 MB content / ~460 MB
 on-disk. See the Dockerfile header for the full rationale.
 

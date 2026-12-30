@@ -29,6 +29,7 @@ pydantic-settings = "^2.10.1"
 fastapi-users = {version = "^15", extras = ["sqlalchemy"]}
 pgvector = "^0.4.2"
 email-validator = "^2.2"
+structlog = "^25.4.0"
 
 # qontinui-schemas is a pydantic-only path dep (see qontinui-schemas/__init__.py
 # header — explicitly designed to avoid heavy ML libs). Models import
