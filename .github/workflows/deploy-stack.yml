@@ -358,7 +358,7 @@ jobs:
     name: deploy-stack apply
     needs: gate
     if: ${{ needs.gate.outputs.deploy == 'true' }}
-    runs-on: [self-hosted, qontinui-prod-deploy]
+    runs-on: [self-hosted, qontinui-prod-deploy, ram-2g]
     concurrency:
       group: deploy-stack-apply
       cancel-in-progress: false

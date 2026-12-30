@@ -1280,7 +1280,7 @@ class StackLane(unittest.TestCase):
 
     def test_apply_job_runs_on_the_deploy_pool_with_no_token(self) -> None:
         apply_job = self.WF.split("\n  apply:\n", 1)[1]
-        self.assertIn("runs-on: [self-hosted, qontinui-prod-deploy]", apply_job)
+        self.assertIn("runs-on: [self-hosted, qontinui-prod-deploy, ram-2g]", apply_job)
         self.assertIn("permissions: {}", apply_job)
         self.assertNotIn("actions/checkout", self.WF, "the apply clones for itself, as root")
 
