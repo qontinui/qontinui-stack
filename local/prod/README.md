@@ -318,7 +318,8 @@ or 504 on zones below Enterprise.
 ## Deploys from GitHub Actions (`deploy-runner/`)
 
 `deploy-coord.yml` (job `deploy-nilan`) and `deploy-web.yml` (job
-`deploy-nilan`) run on `[self-hosted, qontinui-prod-deploy]`, and
+`deploy-nilan`) run on `[self-hosted, qontinui-prod-deploy]` plus a `ram-<N>g`
+memory class, and
 `deploy-frontend.yml`, also in qontinui-web, on
 `[self-hosted, qontinui-prod-deploy-frontend]`: one repo-scoped runner per
 service on Nilan, each under its own system user (`qontinui-deploy-coord`,
