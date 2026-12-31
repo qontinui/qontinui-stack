@@ -293,7 +293,7 @@ jobs:
     # It runs on coord's merge-candidate pushes too, so a qontinui-stack land waits for it: coord
     # keeps waiting on a candidate's in-progress job past COORD_MERGE_CI_TIMEOUT, up to its
     # candidate-CI hard cap (merge_scheduler::classify_candidate_ci_liveness). That cap is
-    # COORD_MERGE_CANDIDATE_CI_HARD_CAP_SECS, deployed at 19500 (local/prod/docker-compose.yml)
+    # COORD_MERGE_CANDIDATE_CI_HARD_CAP_SECS, deployed at 31500 (local/prod/docker-compose.yml)
     # with a code default of 7200 (120 min); 110 stays under both, and worlds/tests/test_ci_job.py
     # holds the bound below that 120-minute default.
     timeout-minutes: 110
