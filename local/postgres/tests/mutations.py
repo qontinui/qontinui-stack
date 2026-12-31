@@ -513,14 +513,14 @@ MUTATIONS = {
     # Phase 3: the watchdog stops reading pgBackRest's dropped-WAL warning, the
     # one signal of a queue-max drop (pg_stat_archiver calls it archived).
     "watchdog-ignores-dropped-wal": (
-        "lib/qpg/watchdog.py",
+        "lib/qpg/watchdog_archiving.py",
         "            if DROPPED_WAL.encode() not in raw:\n",
         "            if True:\n",
         ["test_watchdog_primary.PrimaryWatchdogTest"],
     ),
     # Phase 3: a repository missing completed WAL never alerts.
     "watchdog-repo-behind-silent": (
-        "lib/qpg/watchdog.py",
+        "lib/qpg/watchdog_archiving.py",
         '        if missing is not None and summary.get("read_at", now) - missing["since"] > lag_limit:\n',
         "        if False:\n",
         ["test_watchdog_primary.PrimaryWatchdogTest"],
@@ -528,7 +528,7 @@ MUTATIONS = {
     # Phase 3: the dropped-WAL watermark takes the NEWEST repository's backup,
     # so a drop only one repository covers is thrown away unreported.
     "watchdog-watermark-newest-repo": (
-        "lib/qpg/watchdog.py",
+        "lib/qpg/watchdog_archiving.py",
         "                min(cover.values()), state.get(",
         "                max(cover.values()), state.get(",
         ["test_watchdog_primary.PrimaryWatchdogTest"],
@@ -536,7 +536,7 @@ MUTATIONS = {
     # Phase 3: an unreadable repository is left out of the coverage, so the
     # watermark and the pending test speak for the readable ones only.
     "watchdog-watermark-without-every-repo": (
-        "lib/qpg/watchdog.py",
+        "lib/qpg/watchdog_archiving.py",
         "                cover[index] = None\n                continue\n",
         "                continue\n",
         ["test_watchdog_primary.PrimaryWatchdogTest"],
@@ -544,7 +544,7 @@ MUTATIONS = {
     # Phase 3: a backup that just ended is judged on the cached `info` that
     # predates it -- the weekly false age alert comes back for a few minutes.
     "watchdog-backup-end-keeps-cached-info": (
-        "lib/qpg/watchdog.py",
+        "lib/qpg/watchdog_archiving.py",
         "                cache.pop(str(index), None)\n",
         "                pass\n",
         ["test_watchdog_primary.PrimaryWatchdogTest"],
@@ -552,7 +552,7 @@ MUTATIONS = {
     # Phase 3: backup units that cannot be read are taken as fine -- the
     # repository reads OK while its units are unknown.
     "watchdog-unread-units-read-ok": (
-        "lib/qpg/watchdog.py",
+        "lib/qpg/watchdog_archiving.py",
         '            return Check(f"archiver.repo{index}", "UNKNOWN", f"repo{index}: {note}",\n'
         '                         dedupe=f"repo{index}: " + "; ".join(unknown_tags))\n',
         "            pass\n",
@@ -575,7 +575,7 @@ MUTATIONS = {
     ),
     # A notice's dedupe: a figure that moves every run must not make each run news.
     "watchdog-unknown-clause-keeps-error-text": (
-        "lib/qpg/watchdog.py",
+        "lib/qpg/watchdog_archiving.py",
         "                             clauses=(*clauses, *unknown_tags))\n",
         "                             clauses=(*clauses, *(text for _, text in unknowns)))\n",
         ["test_watchdog_primary.PrimaryWatchdogTest"],
@@ -625,7 +625,7 @@ MUTATIONS = {
         ["test_watchdog_primary.PrimaryWatchdogTest"],
     ),
     "watchdog-unseen-note-keeps-error-digits": (
-        "lib/qpg/watchdog.py",
+        "lib/qpg/watchdog_archiving.py",
         "                stable = stable.replace(u, shape(_stable(u)))\n",
         "                stable = stable.replace(u, _stable(u))\n",
         ["test_watchdog_primary.PrimaryWatchdogTest"],

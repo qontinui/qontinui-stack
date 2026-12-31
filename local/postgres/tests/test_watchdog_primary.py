@@ -30,7 +30,8 @@ sys.path.insert(0, os.path.join(SRC, "lib"))
 from qpg import config as qconfig  # noqa: E402
 from qpg.notify import Notifier  # noqa: E402
 from qpg.pg import PgError  # noqa: E402
-from qpg.watchdog import LOGICAL_DUMP_DIR, Watchdog, dropped_wal_lines, repo_summary  # noqa: E402
+from qpg.watchdog import LOGICAL_DUMP_DIR, Watchdog  # noqa: E402
+from qpg.watchdog_archiving import STATE_KEYS, dropped_wal_lines, repo_summary  # noqa: E402
 
 EXAMPLE = os.path.join(SRC, "qontinui-pg.conf.example")
 NOW = 1_800_000_000.0  # a fixed "now" (2027-01-15)
@@ -679,7 +680,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
         self.assertEqual(c.status, "UNKNOWN", c.message)
 
     def test_32l_a_copy_removed_between_listing_and_reading_is_skipped(self):
-        import qpg.watchdog as wd
+        import qpg.watchdog_archiving as wd
         real_glob, real_isfile = wd.glob.glob, wd.os.path.isfile
         ghost = self.push_log + ".1"  # listed, then compressed before it is opened
         wd.glob.glob = lambda pattern: real_glob(pattern) + ([ghost] if pattern.endswith("*") else [])
@@ -1153,7 +1154,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
             fh.write("{not json")
         w = self.watchdog()
         w.state.load()
-        c = {c.name: c for c in w.check_archiver()}["archiver.dropped_wal"]
+        c = {c.name: c for c in w.archiving.check_archiver()}["archiver.dropped_wal"]
         self.assertEqual(c.status, "UNKNOWN", c.message)
 
     def test_39_a_merged_possible_drop_keeps_the_seen_drops_time(self):
@@ -1306,7 +1307,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
         self.assertIsNone(s["last_backup"])
 
     def test_43d_an_unexpected_parse_error_is_unknown_not_a_crashed_run(self):
-        import qpg.watchdog as wd
+        import qpg.watchdog_archiving as wd
         real = wd.repo_summary
 
         def broken(stanza, text):
@@ -1404,7 +1405,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
     def test_50f2_an_unreadable_wal_target_keeps_the_other_problems(self):
         self.host.info[1] = info_json(code=2)
         wd = self.watchdog()
-        wd._last_completed_wal = lambda memo: (_ for _ in ()).throw(ValueError("no admin connection"))
+        wd.archiving._last_completed_wal = lambda memo: (_ for _ in ()).throw(ValueError("no admin connection"))
         c = {c.name: c for c in wd.run()}["archiver.repo1"]
         self.assertEqual(c.status, "ALERT", c.message)
         self.assertIn("stanza status", c.message)
@@ -1412,7 +1413,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
         self.host.info[1] = info_json()
         self.now += 4 * 60
         wd = self.watchdog()
-        wd._last_completed_wal = lambda memo: (_ for _ in ()).throw(ValueError("no admin connection"))
+        wd.archiving._last_completed_wal = lambda memo: (_ for _ in ()).throw(ValueError("no admin connection"))
         c = {c.name: c for c in wd.run()}["archiver.repo1"]
         self.assertEqual(c.status, "UNKNOWN", c.message)
 
@@ -1423,7 +1424,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
         self.assertEqual(self.run_checks()["archiver.repo2"].status, "ALERT")
         self.now += 4 * 60
         wd = self.watchdog()
-        wd._last_completed_wal = lambda memo: (_ for _ in ()).throw(ValueError("too many connections"))
+        wd.archiving._last_completed_wal = lambda memo: (_ for _ in ()).throw(ValueError("too many connections"))
         c = {c.name: c for c in wd.run()}["archiver.repo2"]
         self.assertEqual(c.status, "ALERT", c.message)
         self.assertIn("is still missing", c.message)
@@ -1478,7 +1479,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
             json.dump(state, fh)
         self.now += 60
         wd = self.watchdog()
-        wd._discard_malformed = lambda state, now: (_ for _ in ()).throw(OverflowError("int too large"))
+        wd.archiving._discard_malformed = lambda state, now: (_ for _ in ()).throw(OverflowError("int too large"))
         checks = {c.name: c for c in wd.run()}
         self.assertIn("archiver.repo1", checks)  # the family still reports, one check per signal
         self.assertNotEqual(checks["archiver.dropped_wal"].status, "OK", checks["archiver.dropped_wal"].message)
@@ -1558,7 +1559,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
 
     def test_50g7_a_check_that_recurses_too_deep_is_unknown_and_the_family_reports(self):
         wd = self.watchdog()
-        wd._dropped_wal = lambda *a: (_ for _ in ()).throw(RecursionError("maximum recursion depth exceeded"))
+        wd.archiving._dropped_wal = lambda *a: (_ for _ in ()).throw(RecursionError("maximum recursion depth exceeded"))
         checks = {c.name: c for c in wd.run()}
         self.assertEqual(checks["archiver.dropped_wal"].status, "UNKNOWN")
         self.assertEqual(checks["archiver.repo1"].status, "OK")
@@ -1627,7 +1628,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
         self.assertIn("RuntimeError", checks["free_space"].message)
         self.assertEqual(checks["archiver.dropped_wal"].status, "ALERT")
         w = self.watchdog()
-        w.check_archiver = lambda: (_ for _ in ()).throw(RuntimeError("archiver blew up"))
+        w.archiving.check_archiver = lambda: (_ for _ in ()).throw(RuntimeError("archiver blew up"))
         checks = {c.name: c for c in w.run()}
         self.assertEqual(checks["archiver"].status, "UNKNOWN")
         self.assertIn("free_space", checks)
@@ -1756,8 +1757,8 @@ class PrimaryWatchdogTest(unittest.TestCase):
     def test_50g8l_a_repository_read_that_raises_anything_keeps_the_family(self):
         self.drop("2027-01-15 08:00:00")
         w = self.watchdog()
-        w._repo_info = lambda *a: (_ for _ in ()).throw(RuntimeError("info went away"))
-        w._unit_result = lambda *a: (_ for _ in ()).throw(RuntimeError("bus went away"))
+        w.archiving._repo_info = lambda *a: (_ for _ in ()).throw(RuntimeError("info went away"))
+        w.archiving._unit_result = lambda *a: (_ for _ in ()).throw(RuntimeError("bus went away"))
         checks = {c.name: c for c in w.run()}
         self.assertEqual(checks["archiver.repo1"].status, "UNKNOWN")
         self.assertIn("RuntimeError", checks["archiver.repo1"].message)
@@ -1979,7 +1980,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
 
         def step(minute, w):
             if minute % 10 < 7:  # out of memory, with a different request size every run
-                w._last_completed_wal = lambda memo, n=minute: (_ for _ in ()).throw(
+                w.archiving._last_completed_wal = lambda memo, n=minute: (_ for _ in ()).throw(
                     ValueError(f"out of memory: Failed on request of size {1000 + n}"))
         sent = self.repo1_notices(30, step)
         self.assertEqual(sent, [1] + [0] * 29)
@@ -1991,7 +1992,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
         self.write_config({("watchdog", "repo_check_minutes"): "1"})
 
         def step(minute, w):
-            w._last_completed_wal = lambda memo, n=minute: (_ for _ in ()).throw(
+            w.archiving._last_completed_wal = lambda memo, n=minute: (_ for _ in ()).throw(
                 ValueError(f"out of memory: Failed on request of size {1000 + n}"))
         sent = []
         for minute in range(10):
@@ -2052,7 +2053,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
         oom = "psql: ERROR:  out of memory\nDETAIL:  Failed on request of size {} in memory context \"ExecutorState\"."
 
         def fail_archiver(minute, w):
-            w._archiver_stats = lambda n=minute: (_ for _ in ()).throw(
+            w.archiving._archiver_stats = lambda n=minute: (_ for _ in ()).throw(
                 PgError("pg_stat_archiver", 1, oom.format(8192 + n)))
         sent, checks = self.notices_for("archiver", 10, fail_archiver)
         self.assertEqual(checks["archiver"].status, "UNKNOWN", checks["archiver"].message)
@@ -2060,14 +2061,14 @@ class PrimaryWatchdogTest(unittest.TestCase):
         self.assertEqual(sent, [1] + [0] * 9)
 
         def fail_info(minute, w):
-            w._repo_info = lambda stanza, index, state, n=minute: (_ for _ in ()).throw(
+            w.archiving._repo_info = lambda stanza, index, state, n=minute: (_ for _ in ()).throw(
                 ValueError(f"Expecting value: line 1 column {n + 2} (char {n + 1})"))
         sent, checks = self.notices_for("archiver.repo1", 10, fail_info)
         self.assertEqual(checks["archiver.repo1"].status, "UNKNOWN", checks["archiver.repo1"].message)
         self.assertEqual(sent, [1] + [0] * 9)
 
         def fail_whole(minute, w):
-            w.check_archiver = lambda n=minute: (_ for _ in ()).throw(OSError(f"fd {n + 3} went away"))
+            w.archiving.check_archiver = lambda n=minute: (_ for _ in ()).throw(OSError(f"fd {n + 3} went away"))
         self.now += 2 * HOUR  # the first window has passed
         sent, checks = self.notices_for("archiver", 10, fail_whole)
         self.assertEqual(sent, [1] + [0] * 9)
@@ -2115,7 +2116,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
         oom = "psql: ERROR:  out of memory\nDETAIL:  Failed on request of size {} in memory context \"ExecutorState\"."
 
         def step(minute, w):
-            w._last_completed_wal = lambda memo, n=minute: (_ for _ in ()).throw(
+            w.archiving._last_completed_wal = lambda memo, n=minute: (_ for _ in ()).throw(
                 PgError("last completed WAL", 1, oom.format(8192 + n)))
         sent, checks = self.notices_for("archiver.dropped_wal", 10, step)
         self.assertEqual(checks["archiver.dropped_wal"].status, "UNKNOWN", checks["archiver.dropped_wal"].message)
@@ -2237,7 +2238,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
             self.run_checks()
         with open(os.path.join(self.tmp, "state.json"), encoding="utf-8") as fh:
             keys = set(json.load(fh)) - {"sent"}
-        self.assertLessEqual(keys, set(Watchdog._ARCHIVER_KEYS))
+        self.assertLessEqual(keys, set(STATE_KEYS))
         self.assertIn("live_log_absent", keys)
 
     def test_50g_a_malformed_backup_running_breaks_nothing(self):
@@ -2303,12 +2304,12 @@ class ParsingTest(unittest.TestCase):
             repo_summary("other", info_json())
 
     def test_an_impossible_time_renders_instead_of_raising(self):
-        from qpg.watchdog import _iso
+        from qpg.watchdog_archiving import _iso
         for absurd in (1e300, -1e300, float("nan")):
             self.assertIn("invalid time", _iso(absurd))
 
     def test_dropped_wal_lines_keys_the_mark_by_the_file_it_opened(self):
-        import qpg.watchdog as wd
+        import qpg.watchdog_archiving as wd
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "x.log")
             with open(path, "w", encoding="utf-8") as fh:
