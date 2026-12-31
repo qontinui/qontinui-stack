@@ -132,6 +132,11 @@ services:
       # logs migrate-failed in deploys.log.
       QONTINUI_COORD_ALEMBIC_STATUS_ENABLED: "0"
       QONTINUI_COORD_NATS_HEALTH_ENABLED: "0"
+      # coord's image sets 2, chosen for a 2 CPU / 2,048 MB ECS task. This host
+      # has 128 CPUs and 503 GB, so all of coord's threads would share two arena
+      # locks. 32 still bounds the memory the arenas can keep.
+      # scripts/tests/test_prod_coord_invariants.py holds the range.
+      MALLOC_ARENA_MAX: "32"
       # coord's three private keys are FILES, never environment values: any env
       # print of the container (docker inspect, /proc/<pid>/environ, a crash
       # dump) used to print them (coord findings 0f7c4890, 6b4e87c6). coord
