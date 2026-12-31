@@ -460,6 +460,12 @@ class DeployRunnerClasses(unittest.TestCase):
                     self.meminfo(10)
                 self.assertEqual(self.labels(), (small, ""))
 
+    def test_a_ceiling_below_every_class_is_named(self) -> None:
+        self.answer(self.UNIT, high=2 * self.GIB - 1)
+        got, err = self.labels()
+        self.assertEqual(got, [])
+        self.assertEqual(err, "coord: no memory class registered: the 1 GiB ceiling is below the smallest class, ram-2g\n")
+
     def test_an_uncapped_unit_gets_the_hosts_ram(self) -> None:
         for none in ("infinity", "max", "", 2**64 - 1):
             with self.subTest(none):
@@ -614,15 +620,54 @@ class DeployRunnerClasses(unittest.TestCase):
                 r = self.run_fn(f'{setup}\n{block}\necho "[$OP_HOME]"')
                 self.assertEqual((r.returncode, r.stdout), (0, f"[{home}]\n"), r.stderr)
 
-    def test_the_modes_call_them(self) -> None:
-        check, install = self.TEXT.split("\nif [ \"$MODE\" = check ]; then\n", 1)[1].split("\n# ---", 1)
-        self.assertEqual(check.count("\n    class_row \"$svc\""), 1)
-        self.assertIn("\n    LABELS=$(registration_labels \"$svc\")\n", install)
-        self.assertIn(" --labels \"$LABELS\" --no-default-labels ", install)
-        self.assertIn("elif ! reconcile_classes \"$svc\"; then UNLABELLED+=(\"$svc\")", install)
-        # A new registration without a class is as incomplete as an old one.
-        self.assertIn('\n    case "$LABELS" in *,ram-*) ;; *) UNLABELLED+=("$svc") ;; esac\n', install)
-        # Bounded: --check runs inside a production deploy.
+    def test_check_prints_a_class_row_per_service_and_keeps_its_verdict(self) -> None:
+        loop = re.search(r'(?ms)^  for svc in "\$\{SERVICES\[@\]\}"; do\n    u=\$\(user_of .*?^  done$', self.TEXT).group(0)
+        stubs = "\n".join(f"{n}() {{ return 1; }}" for n in ("root_safe", "guard_ok", "id", "sudo", "systemctl"))
+        stubs += "\n" + "\n".join(f"{n}() {{ :; }}" for n in (
+            "user_of", "hook_of", "render_hook", "wfref_of", "ok", "bad", "rule_of", "dir_of", "name_of",
+            "unit_of", "build_env_of", "route_row"))
+        r = self.run_fn(f'{stubs}\nclass_row() {{ echo "class $1"; return 0; }}\n'
+                        f'SERVICES=(coord web); rc=0 RUNNER_VERSION=0\n{loop}\necho "rc=$rc"')
+        self.assertEqual((r.returncode, r.stdout), (0, "class coord\nclass web\nrc=0\n"), r.stderr)
+
+    def install(self, registered: bool) -> tuple[list[str], str, str]:
+        """Run the install loop's registration arm for coord, as --labels, UNLABELLED and stderr."""
+        arm = re.search(r'(?ms)^  if \[ ! -f "\$d/\.runner" \]; then\n.*?^  fi$', self.TEXT).group(0)
+        d, bin_ = self.t / "tree", self.t / "bin"
+        d.mkdir(exist_ok=True)
+        bin_.mkdir(exist_ok=True)
+        if registered:
+            (d / ".runner").touch()
+        # config.sh runs with a cut environment and PATH=$RUNNER_PATH.
+        fake = bin_ / "setpriv"
+        fake.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{self.t}/config"\n')
+        fake.chmod(0o755)
+        stubs = "\n".join(f"{n}() {{ :; }}" for n in ("say", "stop_runner", "put_text", "guard_ok", "fail"))
+        r = self.run_fn(
+            f'{stubs}\nbusy() {{ return 1; }}\nop_gh() {{ case "$*" in *registration-token*) echo tok ;; '
+            f'*) return 1 ;; esac; }}\nRUNNER_PATH={bin_}:/usr/bin:/bin\nd={d} u=$(id -un) GID_=1 h={self.t}\n'
+            f'UNLABELLED=() PENDING=()\nfor svc in coord; do\n{arm}\ndone\necho "unlabelled=${{UNLABELLED[*]-}}"')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        args = (self.t / "config").read_text().splitlines() if (self.t / "config").exists() else []
+        labels = args[args.index("--labels") + 1] if args else ""
+        return labels.split(",")[3:], r.stdout.splitlines()[-1], r.stderr
+
+    def test_a_new_registration_passes_its_classes_to_config(self) -> None:
+        self.assertEqual(self.install(registered=False)[:2], (["ram-2g", "ram-4g", "ram-16g", "ram-40g"], "unlabelled="))
+
+    def test_a_new_registration_without_a_class_is_incomplete(self) -> None:
+        self.answer(self.UNIT, high=self.GIB)
+        labels, unlabelled, err = self.install(registered=False)
+        self.assertEqual((labels, unlabelled), ([], "unlabelled=coord"))
+        self.assertIn("below the smallest class", err)
+
+    def test_an_existing_registration_that_cannot_be_reconciled_is_incomplete(self) -> None:
+        # op_gh refuses the runner listing.
+        self.assertEqual(self.install(registered=True)[:2], ([], "unlabelled=coord"))
+        self.assertFalse((self.t / "config").exists())
+
+    def test_the_github_reads_are_bounded(self) -> None:
+        # --check runs inside a production deploy.
         self.assertIn("  timeout -k 5 60 setpriv ", installer_functions("op_gh"))
 
 

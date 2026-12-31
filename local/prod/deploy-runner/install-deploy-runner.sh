@@ -438,6 +438,7 @@ registration_labels() {
   out="self-hosted,$(label_of "$1"),qontinui-host-$(host_short)"
   if gib=$(effective_ceiling_gib "$(unit_of "$1")"); then
     for l in $(ram_classes "$gib"); do out+=",$l"; done
+    case "$out" in *,ram-*) ;; *) echo "$1: no memory class registered: the $gib GiB ceiling is below the smallest class, ram-${RAM_CLASSES_GIB[0]}g" >&2 ;; esac
   else echo "UNKNOWN: $1: no memory class registered: $gib" >&2; fi
   echo "$out"
 }
