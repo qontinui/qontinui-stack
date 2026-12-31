@@ -11,6 +11,11 @@ that does define production coord:
   "0" here. ``coord.env`` is kept by hand outside git, so a flag that is only
   absent from this file could still be set there; ``environment:`` wins over
   ``env_file:``.
+* ``MALLOC_ARENA_MAX`` is set here, from 8 to 64. The image sets 2, for the
+  small ECS task coord used to run in; on a many-core host all of coord's
+  threads would then share two arena locks. In a model of this host a burst of
+  allocations took 46 to 55 ms with 2 arenas and 6.4 ms with 8. The ceiling
+  keeps the memory that arenas retain bounded.
 * docker sends the default SIGTERM and waits longer than coord's own 40 s
   shutdown deadline before SIGKILL.
 * no second compose file sits beside it: the boot unit runs ``docker compose``
@@ -34,6 +39,7 @@ COMPOSE = PROD / "docker-compose.yml"
 IMAGE = "qontinui-prod-coord:${COORD_TAG:?}"
 PINS = ("COORD_LEADER_DISABLED", "COORD_SPECULATIVE_DISABLED")
 MIN_STOP_GRACE_SECS = 45
+MIN_ARENAS, MAX_ARENAS = 8, 64
 
 
 def _entries(lines: list[str], indent: int) -> list[tuple[str, str, list[str]]]:
@@ -90,6 +96,10 @@ def violations(text: str) -> list[str]:
     for pin in PINS:
         if [value for key, value, _ in environment if key == pin] != ['"0"']:
             found.append(f"{pin}-not-pinned")
+    caps = [value for key, value, _ in environment if key == "MALLOC_ARENA_MAX"]
+    cap = re.fullmatch(r'"([1-9][0-9]*)"', caps[0]) if len(caps) == 1 else None
+    if cap is None or not MIN_ARENAS <= int(cap.group(1)) <= MAX_ARENAS:
+        found.append("malloc-arena-max")
 
     grace = _seconds(coord.get("stop_grace_period", ("", []))[0])
     if grace is None or grace < MIN_STOP_GRACE_SECS:
@@ -147,6 +157,23 @@ class ProdCoordInvariants(unittest.TestCase):
             ):
                 with self.subTest(pin=pin, change=name):
                     self.assertEqual(self.broken(rf"  {pin}:", replacement), [f"{pin}-not-pinned"])
+
+    def test_the_arena_cap_range(self) -> None:
+        line = '      MALLOC_ARENA_MAX: "32"\n'
+        for name, replacement, expected in (
+            ("the image's own value", line.replace("32", "2"), ["malloc-arena-max"]),
+            ("just under the floor", line.replace("32", "7"), ["malloc-arena-max"]),
+            ("just over the ceiling", line.replace("32", "65"), ["malloc-arena-max"]),
+            ("a leading zero, read as octal", line.replace("32", "032"), ["malloc-arena-max"]),
+            ("not a number", line.replace("32", "many"), ["malloc-arena-max"]),
+            ("dropped", "", ["malloc-arena-max"]),
+            ("commented out", f"      # {line.strip()}\n", ["malloc-arena-max"]),
+            ("doubled", line * 2, ["malloc-arena-max"]),
+            ("the floor", line.replace("32", "8"), []),
+            ("the ceiling", line.replace("32", "64"), []),
+        ):
+            with self.subTest(name):
+                self.assertEqual(self.broken(r"  MALLOC_ARENA_MAX:", replacement), expected)
 
     def test_the_grace_period_floor(self) -> None:
         for value, expected in (
