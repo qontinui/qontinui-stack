@@ -73,12 +73,6 @@ Checks:
 * ``reverse``       — (A6, only with ``[watchdog] reverse_dsn``) the reverse
                       subscription's ``apply_error_count`` rising on RDS, or its
                       lag over 30 min.
-
-Notices go through ``notify.Notifier`` (log always; coord only when
-enabled). A notice is sent when an alert first appears, when its text changes,
-and again every ``renotify_minutes``. Every notice carries the RDS
-``AllocatedStorage`` line: read through ``allocated_storage_cmd`` when one is
-configured on the host, otherwise stated as UNKNOWN.
 """
 
 from __future__ import annotations
@@ -92,13 +86,13 @@ import re
 import shutil
 import subprocess
 import time
-from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from . import hostcfg
 from .config import Config, ConfigError
-from .notify import Notifier, log
+from .notify import Notifier
 from .pg import PgError, lit
+from .watchdog_notices import MAX_RANK, Check, Notices, guard, shape, unreadable
 from .watchdog_state import StateFile, finite
 
 GB = 1024 ** 3
@@ -117,21 +111,7 @@ def _run(argv: list[str]) -> subprocess.CompletedProcess:
     return subprocess.run(argv, capture_output=True, text=True, timeout=180, check=False)
 
 
-# The highest rank a check gives (free_space's halving band); a stored rank outside 0..MAX_RANK is malformed.
-MAX_RANK = 64
 _ISO_TIME = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
-
-
-def _shape(text: str) -> str:
-    """An error's text with its numbers and addresses masked: what a repeat notice
-    of a read failure is compared on (psql's "Failed on request of size N")."""
-    return re.sub(r"0x[0-9a-fA-F]+|\d+", "#", text)[:600]
-
-
-def _unreadable(name: str, exc: BaseException, what: str = "could not read") -> Check:
-    """The UNKNOWN for a value that could not be read, deduped on the error's shape."""
-    text = f"{what}: {type(exc).__name__}: {exc}"
-    return Check(name, "UNKNOWN", text[:600], dedupe=_shape(text))
 
 
 def _stable(text: str) -> str:
@@ -179,14 +159,6 @@ def repo_summary(stanza: str, text: str) -> dict:
 RUNNING_BACKUP_GRACE_HOURS = hostcfg.BACKUP_LOCK_WAIT_SECS // 3600 + 12
 
 _HEAD_BYTES = 256
-
-
-def _safe_log(kind: str, message: str, **fields) -> None:
-    """log() where the log itself may be what failed (a closed stderr)."""
-    try:
-        log(kind, message, **fields)
-    except Exception:  # noqa: BLE001,S110 -- nowhere left to say it
-        pass
 
 
 def _head_digest(fh, size: int) -> str:
@@ -258,23 +230,6 @@ def dropped_wal_lines(path: str, marks: dict) -> tuple[list[tuple[float | None, 
                    "name": os.path.basename(path), "idle": idle, "size": st.st_size}
 
 
-@dataclass
-class Check:
-    name: str
-    status: str  # OK | INFO | ALERT | UNKNOWN (INFO is reported, never noticed, never fails the run)
-    message: str
-    # What a repeat notice is compared on, when the message carries a value that
-    # moves every run (a timestamp, a free-space figure); empty: the message.
-    dedupe: str = ""
-    # How bad, among notices with the same dedupe: inside the renotify window
-    # only a higher rank is noticed again, so a figure flapping across a step is not.
-    rank: int = 0
-    # The separate problems a message joins, each without its moving figures: inside
-    # the window only a problem not yet noticed is news, so one problem flapping
-    # beside a lasting one is not. Empty: the dedupe text is compared whole.
-    clauses: tuple = ()
-
-
 def replica_identity_offenders(pub, publication: str) -> list[str]:
     rows = pub.rows(
         "SELECT pt.schemaname || '.' || pt.tablename, c.relreplident::text "
@@ -330,17 +285,14 @@ class Watchdog:
             on_lost=lambda state, why: self._note_drop(
                 state, self.clock(), f"the watchdog state was unreadable ({why}); an earlier dropped WAL "
                 "may have been forgotten", unknown=True))
+        self.notices = Notices(cfg, self.notifier, self.state, self.clock, self.role,
+                               # The RDS line belongs to the subscriber era; a primary has no RDS.
+                               footer=self.allocated_storage if self.role == "subscriber" else None)
         self._lag_armed: set[str] = set()  # repositories whose lag clock started in this run
         self._absence_armed = False  # the missing-live-log clock started or moved in this run
 
     _ERRORS = (PgError, OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, ConfigError,
                subprocess.SubprocessError, ArithmeticError, RecursionError)
-
-    def _guard(self, name: str, fn) -> Check:
-        try:
-            return fn()
-        except Exception as exc:  # noqa: BLE001 -- one check's failure must never take another's result
-            return _unreadable(name, exc)
 
     # -- the checks ------------------------------------------------------------
     def check_slot(self) -> Check:
@@ -456,7 +408,7 @@ class Watchdog:
         try:
             in_recovery = self.admin.scalar("SELECT pg_is_in_recovery()")
         except Exception as exc:  # noqa: BLE001 -- one notice per outage, whatever psql says on the way
-            c = _unreadable("postgres", exc, "the cluster does not answer")
+            c = unreadable("postgres", exc, "the cluster does not answer")
             return Check(c.name, c.status, c.message, dedupe="the cluster does not answer")
         if in_recovery not in ("t", "f"):
             return Check("postgres", "UNKNOWN", f"pg_is_in_recovery() read {in_recovery!r}")
@@ -514,12 +466,12 @@ class Watchdog:
         signal, so one unreadable repository never hides another's alert."""
         if not self.cfg.getbool("pgbackrest", "enabled", False):
             return [Check("archiver", "OK", "pgBackRest not enabled")]
-        checks = [self._guard("archiver", self._archiver_stats)]
+        checks = [guard("archiver", self._archiver_stats)]
         try:
             stanza = hostcfg.pgbackrest_stanza(self.cfg)
             repos = hostcfg.pgbackrest_repos(self.cfg)
         except ConfigError as exc:
-            return checks + [_unreadable("archiver.repos", exc, "cannot list the repositories")]
+            return checks + [unreadable("archiver.repos", exc, "cannot list the repositories")]
         writable = True
         try:
             state = self.state.load()
@@ -529,7 +481,7 @@ class Watchdog:
             state, writable = {}, False
             text = (f"cannot read the watchdog state ({exc}); "
                     "the archive checks ran without it and it was left untouched")
-            checks.append(Check("archiver.state", "UNKNOWN", text, dedupe=_shape(text)))
+            checks.append(Check("archiver.state", "UNKNOWN", text, dedupe=shape(text)))
         try:
             lost = self._discard_malformed(state, self.clock())
         except self._ERRORS as exc:
@@ -554,15 +506,15 @@ class Watchdog:
                 summaries[repo.index] = self._repo_info(stanza, repo.index, state)
             except Exception as exc:  # noqa: BLE001 -- as _guard
                 summaries[repo.index] = None
-                checks.append(_unreadable(name, exc, "could not read pgbackrest info"))
+                checks.append(unreadable(name, exc, "could not read pgbackrest info"))
                 continue
-            checks.append(self._guard(name, lambda r=repo, u=units: self._repo_check(
+            checks.append(guard(name, lambda r=repo, u=units: self._repo_check(
                 r.index, summaries[r.index], state, last_completed, u)))
         flags = state.get("backup_running")
         if isinstance(flags, dict):
             state["backup_running"] = {k: v for k, v in flags.items() if k in {str(r.index) for r in repos}}
-        checks.append(self._guard("archiver.dropped_wal",
-                                  lambda: self._dropped_wal(stanza, summaries, state, last_completed)))
+        checks.append(guard("archiver.dropped_wal",
+                            lambda: self._dropped_wal(stanza, summaries, state, last_completed)))
         if writable:
             try:
                 self.state.save(state)
@@ -570,7 +522,7 @@ class Watchdog:
                 writable = False
                 text = (f"cannot save the watchdog state ({exc}): a "
                         "dropped WAL seen now is not remembered past this run")
-                checks.append(Check("archiver.state", "UNKNOWN", text, dedupe=_shape(text)))
+                checks.append(Check("archiver.state", "UNKNOWN", text, dedupe=shape(text)))
         if not writable:
             # The lag clock lives in the state: a repository whose clock started in
             # this run restarts it every run while the state is not kept, so it
@@ -879,7 +831,7 @@ class Watchdog:
             stable = text
             # The note may carry a read error, whose numbers vary run to run: masked too.
             for u in unseen:
-                stable = stable.replace(u, _shape(_stable(u)))
+                stable = stable.replace(u, shape(_stable(u)))
             return Check("archiver.dropped_wal", status, text, dedupe=stable if stable != text else "")
         if seen_on:
             return check("ALERT", f"pgBackRest dropped WAL at {_iso(seen['at'])} ({seen['line']}): point-in-time "
@@ -1010,7 +962,6 @@ class Watchdog:
             return Check("reverse", "ALERT", f"reverse lag {age or 'UNKNOWN'} s over {limit} s")
         return Check("reverse", "OK", f"reverse errors={errors}, lag {age} s")
 
-    # -- notices ----------------------------------------------------------
     @staticmethod
     def _discard_malformed(state: dict, now: float) -> str | None:
         """Drop archiver entries a hand edit or a partial write left malformed,
@@ -1090,7 +1041,7 @@ class Watchdog:
         try:
             return self.check_archiver()
         except Exception as exc:  # noqa: BLE001 -- as _guard: the other checks still report
-            return [_unreadable("archiver", exc)]
+            return [unreadable("archiver", exc)]
 
     def run(self) -> list[Check]:
         """Every check, and a notice for each that is not OK. Nothing a check,
@@ -1102,199 +1053,28 @@ class Watchdog:
         try:
             checks = self._run()
         except Exception as exc:  # noqa: BLE001 -- the last line of defence: a dead watchdog alerts nobody
-            return self._failed(exc)
-        if os.path.exists(self.state.path):  # else the sidecar still says the state may be lost
-            try:
-                os.remove(self.state.failed_path)
-            except OSError:
-                pass
+            return self.notices.failed(exc)
+        self.notices.recovered()
         return checks
-
-    def _renotify(self) -> int:
-        try:
-            minutes = self.cfg.getint("watchdog", "renotify_minutes", 60)
-        except (ConfigError, ValueError) as exc:
-            _safe_log("watchdog-config", f"renotify_minutes unreadable ({exc}); using 60")
-            return 3600
-        if minutes < 1:  # 0 or less would notice every bad check every minute
-            _safe_log("watchdog-config", f"renotify_minutes = {minutes} is below 1; using 60")
-            return 3600
-        return minutes * 60
-
-    def _failed(self, exc: Exception) -> list[Check]:
-        full = f"{type(exc).__name__}: {exc}"
-        why = full[:300]
-        check = Check("watchdog", "UNKNOWN", f"the watchdog run failed ({why}): its checks were not all "
-                      f"reported. If the state file {self.state.path} is the cause, move it aside: the next "
-                      "run then reports an earlier dropped WAL as possibly forgotten")
-        _safe_log("watchdog-check", f"{check.name} {check.status}", detail=check.message)
-        sidecar = self.state.failed_path
-        now = self.clock()
-        renotify = self._renotify()
-        # Deduped on the error's shape: numbers and addresses in its text vary run to run.
-        key = _shape(full)[:300]
-        dry = getattr(self.notifier, "forced_dry_run", False)
-        try:
-            with open(sidecar, encoding="utf-8") as fh:
-                prior = json.loads(fh.read(4096))
-            at = prior.get("at")
-            if dry:  # a preview shows the notice, and leaves the real run's dedupe as it was
-                self.notifier.notice(f"local/postgres watchdog {check.status}: {check.name}", check.message,
-                                     {"check": check.name, "status": check.status, "role": self.role})
-                return [check]
-            if prior.get("key") == key and finite(at) and 0 <= now - at < renotify:
-                return [check]
-        except Exception as err:  # noqa: BLE001 -- no sidecar, or an unreadable one: notice
-            if not isinstance(err, FileNotFoundError):
-                _safe_log("watchdog-failed-sidecar", f"{type(err).__name__}: {err}"[:300])
-        noticed = None  # the sidecar is written either way: it marks the state as possibly lost
-        try:
-            posted = self.notifier.notice(f"local/postgres watchdog {check.status}: {check.name}",
-                                          check.message,
-                                          {"check": check.name, "status": check.status, "role": self.role})
-            if posted or not (self.notifier.enabled or getattr(self.notifier, "forced_dry_run", False)):
-                # a refused post is tried again next run, and a forced dry run posted nothing
-                noticed = now
-        except Exception as err:  # noqa: BLE001 -- a failed notice must not hide the check
-            _safe_log("watchdog-failed-notice", f"{type(err).__name__}: {err}"[:300])
-        try:
-            with open(sidecar + ".tmp", "w", encoding="utf-8") as fh:
-                fh.write(json.dumps({"key": key, "message": check.message, "at": noticed}))
-            os.replace(sidecar + ".tmp", sidecar)
-        except Exception as err:  # noqa: BLE001 -- as above
-            _safe_log("watchdog-failed-sidecar", f"{type(err).__name__}: {err}"[:300])
-        return [check]
 
     def _run(self) -> list[Check]:
         subscriber = self.role == "subscriber"
         checks = []
         if subscriber:
             checks += [
-                self._guard("slot", self.check_slot),
-                self._guard("orphan_sync_slots", self.check_orphan_sync_slots),
-                self._guard("apply_lag", self.check_apply_lag),
-                self._guard("follower", self.check_follower),
+                guard("slot", self.check_slot),
+                guard("orphan_sync_slots", self.check_orphan_sync_slots),
+                guard("apply_lag", self.check_apply_lag),
+                guard("follower", self.check_follower),
             ]
         else:
-            checks.append(self._guard("postgres", self.check_postgres))
-        checks.append(self._guard("free_space", self.check_free_space))
+            checks.append(guard("postgres", self.check_postgres))
+        checks.append(guard("free_space", self.check_free_space))
         if not subscriber:
-            checks.append(self._guard("logical_dump", self.check_logical_dump))
+            checks.append(guard("logical_dump", self.check_logical_dump))
         checks += self._archiver_checks()
         if subscriber:
-            checks.append(self._guard("replica_identity", self.check_replica_identity))
-            checks.append(self._guard("reverse", lambda: self.check_reverse() or Check("reverse", "OK",
-                                                                                         "not configured")))
-        for c in checks:
-            _safe_log("watchdog-check", f"{c.name} {c.status}", detail=c.message)
-        bad = [c for c in checks if c.status in ("ALERT", "UNKNOWN")]
-        try:
-            state = self.state.load()
-        except Exception:  # noqa: BLE001 -- unreadable right now: overwrite nothing
-            state = None
-        dry = getattr(self.notifier, "forced_dry_run", False)
-        if dry:
-            state = None  # a forced dry run posts nothing, so it records nothing as sent
-        sent = (state or {}).get("sent", {})
-        if not isinstance(sent, dict):
-            sent = {}  # malformed: notice everything again rather than crash before any notice
-        if not dry:
-            sent = self._with_fallback_sent(sent)
-        renotify = self._renotify()
-        now = self.clock()
-        # A notice is kept for its renotify window even while its check reads OK, so
-        # a check that flaps around its limit is noticed once per window, not per flip.
-        fresh = {key: entry for key, entry in sent.items()
-                 if isinstance(entry, dict) and finite(entry.get("at")) and 0 <= now - entry["at"] < renotify}
-        unsent = []
-        for c in bad:
-            key = f"{c.name}:{c.status}"
-            prior = sent.get(key)
-            at = prior.get("at") if isinstance(prior, dict) else None
-            same = c.dedupe or c.message
-            rank = prior.get("rank", 0) if isinstance(prior, dict) else 0
-            if type(rank) is not int or not 0 <= rank <= MAX_RANK:
-                rank = -1  # malformed: any rank is news, never silence
-            # Each problem a notice named, with when it was last named. Only those named
-            # within the window count, so one that comes and goes is named again on time.
-            held = prior.get("clauses") if isinstance(prior, dict) else None
-            held = ({k: t for k, t in held.items() if finite(t) and 0 <= now - t < renotify}
-                    if isinstance(held, dict) and all(isinstance(k, str) for k in held) else None)
-            current = (finite(at) and prior.get("dedupe", prior.get("message")) == same
-                       and 0 <= now - at < renotify)
-            if current and c.rank <= rank and (not c.clauses or (held is not None and set(c.clauses) <= set(held))):
-                fresh[key] = prior
-                continue
-            try:
-                # The RDS line belongs to the subscriber era; a primary has no RDS.
-                body = f"{c.message}\n{self.allocated_storage()}" if subscriber else c.message
-                posted = self.notifier.notice(f"local/postgres watchdog {c.status}: {c.name}", body,
-                                              {"check": c.name, "status": c.status, "role": self.role})
-            except Exception as exc:  # noqa: BLE001 -- one failed notice must not stop the others
-                unsent.append(f"{c.name} ({type(exc).__name__}: {exc})"[:200])
-                continue  # not recorded as sent: tried again next run
-            if self.notifier.enabled and not posted:  # a relay refusal is returned, not raised
-                unsent.append(f"{c.name} (not posted; see the notice-post-failed log)")
-                continue
-            entry = {"message": c.message, "dedupe": same, "rank": c.rank, "at": now}
-            if c.clauses:  # this notice names every current problem; earlier ones keep their own time
-                entry["clauses"] = {**(held if current and held else {}), **dict.fromkeys(c.clauses, now)}
-            fresh[key] = entry
-        if unsent:
-            notify = Check("watchdog.notify", "UNKNOWN", "these notices could not be sent and are retried next "
-                           "run: " + "; ".join(unsent))
-            _safe_log("watchdog-check", f"{notify.name} {notify.status}", detail=notify.message)
-            checks = [*checks, notify]
-        saved = False
-        if state is not None:
-            state["sent"] = fresh
-            try:
-                self.state.save(state)
-                saved = True
-            except OSError as exc:  # the checks above already said so; never lose them for it
-                _safe_log("watchdog-state-unsaved", str(exc))
-        if not dry:
-            self._keep_fallback_sent(None if saved else fresh)
-        return checks
-
-    def _fallback_sent_path(self) -> str:
-        """Where the notice dedupe is kept while the state cannot be saved: on
-        another filesystem (the unit's RuntimeDirectory), so a full or
-        unwritable state directory does not repeat every notice each minute."""
-        return self.cfg.get("watchdog", "sent_fallback_file",
-                            fallback="/run/qontinui-pg-watchdog/sent.json") or ""
-
-    def _with_fallback_sent(self, sent: dict) -> dict:
-        path = self._fallback_sent_path()
-        try:
-            with open(path, encoding="utf-8") as fh:
-                extra = json.loads(fh.read(1 << 20))
-        except Exception:  # noqa: BLE001 -- absent (the usual case) or unreadable: the state's own copy
-            return sent
-        if not isinstance(extra, dict):
-            return sent
-        merged = dict(sent)
-        for key, entry in extra.items():
-            mine = merged.get(key)
-            if (isinstance(entry, dict) and finite(entry.get("at"))
-                    and not (isinstance(mine, dict) and finite(mine.get("at")) and mine["at"] >= entry["at"])):
-                merged[key] = entry
-        return merged
-
-    def _keep_fallback_sent(self, fresh: dict | None) -> None:
-        path = self._fallback_sent_path()
-        if not path:
-            return
-        if fresh is None:  # the state holds it again
-            try:
-                os.remove(path)
-            except OSError:
-                pass  # absent: the usual case
-            return
-        try:
-            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-            with open(path + ".tmp", "w", encoding="utf-8") as fh:
-                fh.write(json.dumps(fresh))
-            os.replace(path + ".tmp", path)
-        except Exception as exc:  # noqa: BLE001 -- best effort: the notices themselves already went
-            _safe_log("watchdog-sent-fallback", f"{type(exc).__name__}: {exc}"[:300])
+            checks.append(guard("replica_identity", self.check_replica_identity))
+            checks.append(guard("reverse", lambda: self.check_reverse() or Check("reverse", "OK",
+                                                                                   "not configured")))
+        return self.notices.deliver(checks)

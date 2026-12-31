@@ -562,8 +562,8 @@ MUTATIONS = {
     "watchdog-run-dies-silently": (
         "lib/qpg/watchdog.py",
         "        except Exception as exc:  # noqa: BLE001 -- the last line of defence: a dead watchdog alerts nobody\n"
-        "            return self._failed(exc)\n",
-        "        except ZeroDivisionError as exc:\n            return self._failed(exc)\n",
+        "            return self.notices.failed(exc)\n",
+        "        except ZeroDivisionError as exc:\n            return self.notices.failed(exc)\n",
         ["test_watchdog_primary.PrimaryWatchdogTest"],
     ),
     # A lost state file is replaced by an empty one, and nothing says a drop may be forgotten.
@@ -581,10 +581,24 @@ MUTATIONS = {
         ["test_watchdog_primary.PrimaryWatchdogTest"],
     ),
     "watchdog-held-problem-never-expires": (
-        "lib/qpg/watchdog.py",
+        "lib/qpg/watchdog_notices.py",
         "            held = ({k: t for k, t in held.items() if finite(t) and 0 <= now - t < renotify}\n",
         "            held = ({k: t for k, t in held.items() if finite(t)}\n",
-        ["test_watchdog_primary.PrimaryWatchdogTest"],
+        ["test_watchdog_primary.PrimaryWatchdogTest", "test_watchdog_notices.NoticesTest"],
+    ),
+    # The state cannot be saved and the fallback is not written: every notice repeats each minute.
+    "watchdog-no-fallback-for-sent-notices": (
+        "lib/qpg/watchdog_notices.py",
+        "            self._keep_fallback_sent(None if saved else fresh)\n",
+        "            pass\n",
+        ["test_watchdog_notices.NoticesTest"],
+    ),
+    # A run that keeps failing is noticed every minute.
+    "watchdog-failed-run-never-deduped": (
+        "lib/qpg/watchdog_notices.py",
+        "            if prior.get(\"key\") == key and finite(at) and 0 <= now - at < renotify:\n",
+        "            if False:\n",
+        ["test_watchdog_notices.NoticesTest"],
     ),
     "timer-unit-requires-the-cluster": (
         "templates/systemd/qontinui-pg-seqsync.service",
@@ -606,26 +620,26 @@ MUTATIONS = {
     ),
     "watchdog-primary-never-asks-postgres": (
         "lib/qpg/watchdog.py",
-        "            checks.append(self._guard(\"postgres\", self.check_postgres))\n",
+        "            checks.append(guard(\"postgres\", self.check_postgres))\n",
         "            pass\n",
         ["test_watchdog_primary.PrimaryWatchdogTest"],
     ),
     "watchdog-unseen-note-keeps-error-digits": (
         "lib/qpg/watchdog.py",
-        "                stable = stable.replace(u, _shape(_stable(u)))\n",
+        "                stable = stable.replace(u, shape(_stable(u)))\n",
         "                stable = stable.replace(u, _stable(u))\n",
         ["test_watchdog_primary.PrimaryWatchdogTest"],
     ),
     "watchdog-read-failure-keeps-error-text": (
-        "lib/qpg/watchdog.py",
-        "    return Check(name, \"UNKNOWN\", text[:600], dedupe=_shape(text))\n",
+        "lib/qpg/watchdog_notices.py",
+        "    return Check(name, \"UNKNOWN\", text[:600], dedupe=shape(text))\n",
         "    return Check(name, \"UNKNOWN\", text[:600])\n",
-        ["test_watchdog_primary.PrimaryWatchdogTest"],
+        ["test_watchdog_primary.PrimaryWatchdogTest", "test_watchdog_notices.NoticesTest"],
     ),
     # The nightly logical dump going stale (plan 2026-12-23-devops-the-nightly-logical-dump-...).
     "watchdog-logical-dump-not-run": (
         "lib/qpg/watchdog.py",
-        "            checks.append(self._guard(\"logical_dump\", self.check_logical_dump))\n",
+        "            checks.append(guard(\"logical_dump\", self.check_logical_dump))\n",
         "            pass\n",
         ["test_watchdog_primary.PrimaryWatchdogTest"],
     ),

@@ -1715,7 +1715,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
         self.assertEqual(notices, [1, 0])
 
     def test_50g8i_failure_path_survives_a_broken_log_and_an_unencodable_state(self):
-        from qpg import watchdog as wd_module
+        from qpg import watchdog_notices as wd_module
         w = self.watchdog()
         with self.assertRaises(OSError):
             w.state.save({"sent": {1, 2}})
@@ -1816,7 +1816,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
 
     def test_50g8p_a_broken_stderr_does_not_stop_a_notice(self):
         from qpg import notify as notify_module
-        from qpg import watchdog as wd_module
+        from qpg import watchdog_notices as wd_module
         broken = lambda *a, **k: (_ for _ in ()).throw(BrokenPipeError("stderr closed"))  # noqa: E731
         for module in (notify_module, wd_module):
             self.addCleanup(setattr, module, "log", module.log)
@@ -2160,7 +2160,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
 
     def test_50g8q5_a_broken_stderr_with_an_unsaveable_state_keeps_every_check(self):
         from qpg import notify as notify_module
-        from qpg import watchdog as wd_module
+        from qpg import watchdog_notices as wd_module
         broken = lambda *a, **k: (_ for _ in ()).throw(BrokenPipeError("stderr closed"))  # noqa: E731
         for module in (notify_module, wd_module):
             self.addCleanup(setattr, module, "log", module.log)
