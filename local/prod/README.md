@@ -341,8 +341,8 @@ They build `qontinui-prod-<svc>:<sha>` on the rootful daemon and run
   host's RAM). A re-run of the installer brings an existing registration's
   classes up to date and touches no other label; `--check` reports a difference
   as `DRIFT` without failing. The installer leaves a runner that is running a
-  job alone, labels included (`PENDING`), and changes no class label when it
-  cannot read a limit or list the runners; a label change GitHub refuses is
+  job alone, labels included (`PENDING`), and changes no class label of an
+  existing registration when it cannot read a limit or list the runners; a label change GitHub refuses is
   left as it was. Each ends the run `NOT COMPLETE` (exit 5, or 1 on another
   failure): re-run it. They only route jobs: a job still needs
   the service's pool label, and the hook still decides.

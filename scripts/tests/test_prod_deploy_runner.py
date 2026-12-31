@@ -650,6 +650,8 @@ class DeployRunnerClasses(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         args = (self.t / "config").read_text().splitlines() if (self.t / "config").exists() else []
         labels = args[args.index("--labels") + 1] if args else ""
+        if args:
+            self.assertIn("--no-default-labels", args)
         return labels.split(",")[3:], r.stdout.splitlines()[-1], r.stderr
 
     def test_a_new_registration_passes_its_classes_to_config(self) -> None:
