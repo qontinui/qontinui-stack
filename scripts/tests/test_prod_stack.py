@@ -107,6 +107,12 @@ class Compose(unittest.TestCase):
             self.assertRegex(env, rf"(?m)^      {re.escape(line)}$")
         self.assertIn("127.0.0.1:3000/api/health", SERVICES["frontend"])
 
+    def test_the_frontend_cannot_take_the_slices_memory(self) -> None:
+        # It holds proxied uploads in memory before authentication.
+        limits = re.findall(r"(?m)^    (mem_limit|memswap_limit): (\d+)g$", SERVICES["frontend"])
+        self.assertEqual([name for name, _ in limits], ["mem_limit", "memswap_limit"])
+        self.assertEqual(limits[0][1], limits[1][1], "a higher memswap_limit lets it swap")
+
     @unittest.skipIf(shutil.which("docker") is None or subprocess.run(
         ["docker", "compose", "version"], capture_output=True).returncode != 0, "docker compose not installed")
     def test_no_state_of_the_frontend_stops_a_plain_up(self) -> None:
@@ -412,6 +418,9 @@ class Caddy(unittest.TestCase):
         self.assertRegex(CADDY, r"@www host www\.qontinui\.io\n\thandle @www \{\n\t\tredir https://qontinui\.io\{uri\} 308\n")
         # An unknown host still falls to coord.
         self.assertRegex(CADDY, r"\n\thandle \{\n\t\timport coord_upstream\n\t\}\n")
+
+    def test_a_frontend_body_stops_at_cloudflares_limit(self) -> None:
+        self.assertRegex(self.frontend(), r"(?m)^\t\trequest_body \{\n\t\t\tmax_size 100MiB\n\t\t\}$")
 
     def test_no_caller_chooses_the_frontends_visitor_address(self) -> None:
         block = self.frontend()

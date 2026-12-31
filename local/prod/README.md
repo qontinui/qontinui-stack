@@ -239,6 +239,12 @@ unit (`journalctl -u qontinui-prod` shows it). Until the first deploy nothing
 needs its env file or image, `apply.sh` skips it, and the edge answers its hosts
 with the error page.
 
+**What a large upload can cost.** Next.js holds a proxied body in memory, about
+twice its size, before it knows who is asking. The edge refuses a body over
+100 MiB (413), which is where Cloudflare stops a visitor anyway, and the
+container may use 8 GB (`mem_limit`). Past that the kernel kills it and Docker
+starts it again; coord, web and Postgres keep their memory.
+
 **Two env files, for two readers:**
 
 | File | Mode | Read by | Holds |
