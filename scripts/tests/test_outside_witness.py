@@ -5,8 +5,11 @@ host-vanished. What each test pins:
 
 * A reading this machine's own network could have caused is `unknown`, and an
   `unknown` never raises the alarm.
-* Three `down` readings in a row raise one notification; a refused one is tried
-  again; the recovery is announced once.
+* Three `down` readings in a row, or six in the last thirty, raise one
+  notification; a refused one is tried again; the end is announced once, when
+  the failures have stopped and not at the first good answer (plan 2026-12-28-
+  devops-a-partial-outage-of-coord-reads-up-because-every-probe-judges-its-
+  latest-sample).
 * A stopped witness lengthens its own p90 delay instead of vanishing from it.
 * The drill runs the production path, takes under five minutes and never publishes.
 * It refuses to be installed on the machines it watches.
@@ -41,6 +44,13 @@ def _load():
 
 W = _load()
 T0 = 1_800_000_000
+SERIES = Path(__file__).resolve().parent / "fixtures" / "coord-partial-outage-2026-12-28.json"
+
+
+def _series() -> list[tuple[float, bool]]:
+    doc = json.loads(SERIES.read_text(encoding="utf-8"))
+    failed = set(doc["failed"])
+    return [(doc["start"] + at, i not in failed) for i, at in enumerate(doc["at"])]
 
 
 def _args(**kw) -> argparse.Namespace:
@@ -101,8 +111,110 @@ class Loop(unittest.TestCase):
         self.assertEqual(self.sent, [])
         self._go("down", "down", "down")
         self.assertEqual(self.sent, ["coord is DOWN"])
-        self._go("up", "up")
+        self._go(*["up"] * 28)
+        self.assertEqual(self.sent, ["coord is DOWN"], "a good answer is not yet the end")
+        self._go(*["up"] * 10)
         self.assertEqual(self.sent, ["coord is DOWN", "coord is back"])
+
+    def test_a_partial_outage_raises_one_notification_that_says_so(self) -> None:
+        self._go(*["up"] * 24, *["down", "up"] * 5)
+        self.assertEqual(self.sent, [])
+        self._go("down")
+        self.assertEqual(self.sent, ["coord is failing part of the time"])
+        self.assertIn("6 of the last 30 checks failed", self.bodies[-1])
+        self._go(*["up", "down"] * 10)
+        self.assertEqual(len(self.sent), 1)
+        self._go("down", "down", "down")
+        self.assertEqual(len(self.sent), 1, "down is the same episode")
+        self._go(*["up", "down"] * 5)
+        self.assertEqual(self.sent[1:], ["coord is failing part of the time"], "the half-hour repeat")
+        self._go(*["up"] * 40)
+        self.assertEqual(self.sent[2:], ["coord is back"])
+
+    def test_the_repeat_waits_for_a_reading_that_is_not_good(self) -> None:
+        self._go(*["down"] * 3, *["down", "up"] * 13)      # notified at minute 2
+        self._go("up", "up", "up", "up")
+        self.assertEqual(len(self.sent), 1)
+        self._go("down")
+        self.assertEqual(len(self.sent), 2)
+
+    def test_unknown_readings_neither_fail_nor_clear(self) -> None:
+        self._go(*["down"] * 3)
+        self._go(*["unknown"] * 40)
+        self.assertEqual(W.windowed(self.held, self.now)["coord"], "unknown", "the newest good look is old")
+        self._go(*["up"] * 10)
+        self.assertEqual(self.sent, ["coord is DOWN"], "readings that aged out do not make a full window")
+        self._go(*["up"] * 20)
+        self.assertEqual(self.sent[1:], ["coord is back"])
+
+    def test_a_state_file_from_before_the_window_keeps_its_episode(self) -> None:
+        self.held.update(streak=9, last_at=self.now - 60, down_since=self.now - 540, notified_at=self.now - 420)
+        self._go("up")
+        self.assertEqual(self.sent, [], "the first good answer is not the end")
+        self._go(*["up"] * 29)
+        self.assertEqual(self.sent, ["coord is back"])
+
+    def test_a_first_alert_after_an_upgrade_knows_when_the_outage_began(self) -> None:
+        self.held.update(streak=9, last_at=self.now - 60, down_since=self.now - 540)
+        self._go("down")
+        self.assertIn("for 9 min", self.bodies[-1])
+
+    def test_an_episode_never_ends_on_a_failed_check(self) -> None:
+        self._go(*["down"] * 3)
+        self.now += 3600
+        self._go(*["up"] * 29, "down")
+        self.assertNotIn("coord is back", self.sent)
+        self._go("up")
+        self.assertEqual(self.sent[-1], "coord is back")
+
+    def test_failures_hours_apart_are_not_in_a_row(self) -> None:
+        for _ in range(3):
+            self._go("down", *["unknown"] * 200)
+        self.assertEqual(self.sent, [])
+
+    def test_a_sleep_empties_the_window_and_ends_an_episode_nobody_heard_of(self) -> None:
+        self._go(*["down", "up"] * 5)
+        self.now += 600
+        self._go("down")
+        self.assertEqual((self.sent, len(self.held["window"])), ([], 1))
+        self.answer = "refused: exit 3"
+        self._go("down", "down")
+        self.assertTrue(self.held["failing"])
+        self.now += 600
+        self._go("up")
+        self.assertFalse(self.held["failing"])
+
+    def test_each_message_dates_its_own_fault(self) -> None:
+        self._go(*["up"] * 10, *["down", "up"] * 6)
+        self.assertIn(f"since {W.iso(T0 + 601)}", self.bodies[-1], "the first failure, not the sixth")
+        self._go(*["up"] * 3, *["down"] * 30)
+        self.assertIn("coord is DOWN", self.sent[-1])
+        self.assertRegex(self.bodies[-1], r"for (2[0-9]) min", "the run of failures, not the episode")
+
+    def test_a_window_after_a_sleep_is_short_not_degraded(self) -> None:
+        self._go(*["down"] * 3)
+        self.now += 3600
+        self._go("up")
+        self.assertEqual(W.windowed(self.held, self.now), {"coord": "unknown", "failed": 0, "of": 1})
+
+    def test_the_recorded_partial_outage(self) -> None:
+        state: dict = {}
+        starts, sent, verdicts = [], [], {}
+        for t, good in _series():
+            was = state.get("failing")
+            state, due = W.step(state, "up" if good else "down", t)
+            if due:
+                sent.append(due)
+                state["notified_at"] = None if due == "up" else t
+            if state["failing"] and not was:
+                starts.append(W.iso(t))
+            verdicts[W.iso(t)[:16]] = W.windowed(state, t)["coord"]
+        self.assertEqual(len(starts), 12)
+        self.assertEqual(starts[0][:16], "2026-12-26T23:04")
+        self.assertEqual((sent.count("down"), sent.count("up")), (12, 11), "the last was still going on")
+        self.assertIn(verdicts["2026-12-28T19:40"], ("degraded", "down"))
+        healthy = {v for k, v in verdicts.items() if "2026-12-24T13:00" < k < "2026-12-26T05:00"}
+        self.assertEqual(healthy, {"up"})
 
     def test_an_up_clears_the_count_and_an_unknown_never_alarms(self) -> None:
         self._go("down", "down", "up", "down", "down")
@@ -178,28 +290,32 @@ class Loop(unittest.TestCase):
         self.assertEqual(self.sent, [])
         self.assertEqual(rows[-1]["streak"], 5)
 
-    def test_publishes_every_five_minutes_and_at_once_on_a_change(self) -> None:
+    def test_publishes_every_five_minutes_and_at_once_when_the_verdict_changes(self) -> None:
         calls = []
 
         def pub(d, repo, reading, state, now):
-            calls.append((int(now - T0) // 60, reading["coord"]))
+            calls.append((int(now - T0) // 60, state["coord"]))
             return "sent"
-        for i, v in enumerate(["up"] * 7 + ["down"] * 2):
+        for i, v in enumerate(["up"] * 31 + ["down"] * 3):
             t = T0 + 60 * i
             W.tick(self.d, t, _args(publish=True, notify="off"), self.held, clock=lambda t=t: t + 1,
                    prober=lambda url, v=v: {"coord": v}, publisher=pub)
-        self.assertEqual(calls, [(0, "up"), (5, "up"), (7, "down")])
+        self.assertEqual(calls, [*((m, "unknown") for m in range(0, 26, 5)), (29, "up"), (33, "down")])
 
-    def test_what_it_publishes_names_no_host(self) -> None:
+    def test_what_it_publishes_names_no_host_and_carries_the_window(self) -> None:
+        self._go(*["up"] * 24, *["down", "up"] * 5, "down", "up")
         got = []
         real = W.run_cmd
         W.run_cmd = lambda args, *a, **k: (got.append(args), (0, ""))[1]
         try:
-            self.assertEqual(W.publish(self.d, "o/r", {"coord": "up", "http": 200}, {}, T0), "sent")
+            self.assertEqual(W.publish(self.d, "o/r", {"coord": "up", "http": 200}, self.held, self.now), "sent")
         finally:
             W.run_cmd = real
         body = json.loads(got[0][-1])
-        self.assertEqual(set(body), {"schema", "at", "coord", "http", "streak", "p90_delay_s_24h"})
+        self.assertEqual(set(body), {"schema", "at", "coord", "failed", "of", "1h", "24h", "http", "streak",
+                                     "p90_delay_s_24h"})
+        self.assertEqual((body["coord"], body["failed"], body["of"]), ("degraded", 6, 30), "the last reading was good")
+        self.assertEqual((body["1h"], body["24h"]), ([6, 36], [6, 36]))
 
 
 class Delay(unittest.TestCase):
@@ -210,26 +326,26 @@ class Delay(unittest.TestCase):
     def test_a_steady_witness_is_seconds_late(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             self._record(Path(td), range(100))
-            q = W.delays(Path(td), T0 + 6000, 7)
+            q = W.delays(W.recorded(Path(td)), T0 + 6000, 7)
             self.assertEqual((q["slots"], q["own"], q["p90"]), (100, 100, 2))
 
     def test_minutes_without_a_verdict_count_against_it(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             self._record(Path(td), [*range(40), *range(60, 100)])    # dark for 20 of 100
-            q = W.delays(Path(td), T0 + 6000, 7)
+            q = W.delays(W.recorded(Path(td)), T0 + 6000, 7)
             self.assertEqual((q["slots"], q["own"]), (100, 80))
             self.assertGreater(q["p90"], 300)
 
     def test_a_witness_that_stopped_keeps_getting_worse(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             self._record(Path(td), range(10))
-            self.assertGreater(W.delays(Path(td), T0 + 86400, 7)["p90"], 3600)
+            self.assertGreater(W.delays(W.recorded(Path(td)), T0 + 86400, 7)["p90"], 3600)
 
     def test_a_dark_start_of_the_window_counts(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             self._record(Path(td), range(10))                      # installed eight days ago
             self._record(Path(td), range(8 * 1440 - 60, 8 * 1440))  # dark until an hour ago
-            q = W.delays(Path(td), T0 + 8 * 86400, 7)
+            q = W.delays(W.recorded(Path(td)), T0 + 8 * 86400, 7)
         self.assertEqual(q["slots"], 7 * 1440)
         self.assertGreater(q["p90"], 86400)
 
@@ -237,11 +353,11 @@ class Delay(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             self._record(Path(td), range(5))
             next(Path(td).glob("verdicts-*.jsonl")).open("ab").write(b"\xff\n")
-            self.assertEqual(W.delays(Path(td), T0 + 300, 7)["own"], 5)
+            self.assertEqual(W.delays(W.recorded(Path(td)), T0 + 300, 7)["own"], 5)
 
     def test_no_record_is_unknown(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            self.assertEqual(W.delays(Path(td), T0, 7), {"slots": 0})
+            self.assertEqual(W.delays(W.recorded(Path(td)), T0, 7), {"slots": 0})
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(W.main(["reading", "--state", td]), 4)
 

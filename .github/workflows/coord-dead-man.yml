@@ -47,19 +47,26 @@ jobs:
           COORD_URL: https://coord.qontinui.io/health
           HEARTBEAT_STALE_SECS: "1200"
           GH_TOKEN: ${{ github.token }}
-          RETRY_SLEEP_SECS: "10"
+          RETRY_SLEEP_SECS: "5"
         run: |
           set -u
           now=$(date -u +%s)
           at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-          # coord: three tries, RETRY_SLEEP_SECS apart; one 200 is up.
-          coord=down; codes=""
-          for i in 1 2 3; do
-            c=$(curl -s -o /dev/null --max-time 15 -w '%{http_code}' "$COORD_URL" || true)
+          # coord: ten tries, always all ten, because one good answer does not mean up:
+          # from 2026-12-26 coord failed part of the time for days while this step
+          # stopped at the first 200. No good answer is down, two or more failures is
+          # degraded, one failure is only a count. The tries take at most 145 s of the
+          # job's 300: a killed job would leave no verdict in the very outage it is for.
+          ok=0; of=10; codes=""
+          for i in $(seq "$of"); do
+            [ "$i" = 1 ] || sleep "$RETRY_SLEEP_SECS"
+            c=$(curl -s -o /dev/null --max-time 10 -w '%{http_code}' "$COORD_URL" || true)
             codes="$codes ${c:-000}"
-            if [ "${c:-000}" = 200 ]; then coord=up; break; fi
-            sleep "$RETRY_SLEEP_SECS"
+            if [ "${c:-000}" = 200 ]; then ok=$((ok + 1)); fi
           done
+          if [ "$ok" = 0 ]; then coord=down
+          elif [ $((of - ok)) -ge 2 ]; then coord=degraded
+          else coord=up; fi
           # vars.* is the value the variable had when the run was CREATED, and a run
           # can wait an hour in the hosted queue: judged against the time it runs, a
           # healthy heartbeat reads stale (runs 51215672600 and 51235301503,
@@ -97,10 +104,11 @@ jobs:
             fi
           fi
           mkdir -p out
-          python3 -I - "$at" "$coord" "$codes" "$hb" "$hb_detail" "$queued" > out/verdict.json <<'PY'
+          python3 -I - "$at" "$coord" "$codes" "$hb" "$hb_detail" "$queued" "$ok" "$of" > out/verdict.json <<'PY'
           import json, sys
-          at, coord, codes, hb, detail, queued = sys.argv[1:7]
-          print(json.dumps({"schema": "coord-dead-man/v1", "at": at, "coord": coord,
+          at, coord, codes, hb, detail, queued, ok, of = sys.argv[1:9]
+          print(json.dumps({"schema": "coord-dead-man/v2", "at": at, "coord": coord,
+                            "ok": int(ok), "of": int(of),
                             "coord_http_codes": codes.split(), "heartbeat": hb,
                             "heartbeat_detail": detail,
                             "queued_s": int(queued) if queued else None, "delivery": "none (gate f087856b)"}))
@@ -108,7 +116,7 @@ jobs:
           cat out/verdict.json
           {
             echo "### coord dead-man — $at"
-            echo "- coord (\`$COORD_URL\`): **$coord** (HTTP:$codes)"
+            echo "- coord (\`$COORD_URL\`): **$coord**, $ok of $of tries good (HTTP:$codes)"
             echo "- rack Gatus heartbeat: **$hb** ($hb_detail)"
             echo "- delivery: none until operator gate f087856b is answered"
           } >> "$GITHUB_STEP_SUMMARY"

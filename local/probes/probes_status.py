@@ -8,7 +8,9 @@ Installed and run by local/probes/install.sh.
       Print the lines the kill-rule re-read procedure's step 8 asks for
       (qontinui-dev-notes investigation-results/2026-11-19-in-house-substrate-strategy/
       kill-rule-reread/PROCEDURE.md), body lines first, the `probes:` line last:
-          gatus: <n> of <m> names up            (each down name below it)
+          gatus: <n> of <m> names up            (below it, each name that is down or
+                                                 degraded, and the failure counts of
+                                                 any name that failed in 24 h)
           expiry: <k> names within 30 days       (each, with its date, below it)
           dead-man: <its last recorded verdict, and how long it queued>
           outside-witness: <coord's state as the off-rack witness last saw it>
@@ -17,6 +19,12 @@ Installed and run by local/probes/install.sh.
       and its last result was read now; `absent` means it is not installed;
       `unknown` means installed but its last run could not be read. A line whose
       result could not be read says `unknown (<reason>)`, never a count.
+      Gatus's names are judged over a window, never on the latest result alone:
+      `down` is DOWN_STREAK failures in a row, `degraded` starts at RAISE_FAILED
+      failures in the last WINDOW results and ends at CLEAR_FAILED or fewer, and
+      a window too short to judge is `unknown`. outside/outside_witness.py
+      follows the same rule, but starts its window again after a gap (plan 2026-12-28-devops-a-partial-outage-of-coord-
+      reads-up-because-every-probe-judges-its-latest-sample).
 
   probes_status.py heartbeat [--repo OWNER/NAME] [--var NAME]
       Gatus's OUTBOUND heartbeat to its off-rack witness (D17). Reads Gatus's
@@ -27,7 +35,8 @@ Installed and run by local/probes/install.sh.
       workflow in that repository reads it OFF the rack and judges its age, so a
       stopped Gatus -- or a stopped rack -- shows there as a stale or `unknown`
       heartbeat, never as up. A Gatus that does not answer is reported in the
-      heartbeat as {"gatus": "unknown"}; it is still sent.
+      heartbeat as {"gatus": "unknown"}; it is still sent. `down` lists the names
+      that are down, `degraded` each degraded one as {"name", "failed", "of"}.
 
 Exit: 0 printed / sent | 1 the heartbeat could not be sent | 2 usage.
 Stdlib only, plus `gh` on PATH for the dead-man read and the heartbeat.
@@ -36,6 +45,7 @@ Stdlib only, plus `gh` on PATH for the dead-man read and the heartbeat.
 from __future__ import annotations
 
 import argparse
+import collections
 import datetime as dt
 import json
 import os
@@ -49,6 +59,12 @@ GATUS = "http://127.0.0.1:8085"
 VMALERT = "http://127.0.0.1:8880"
 DEADMAN_WORKFLOW = "coord-dead-man.yml"
 GATUS_FRESH_SECS = 5 * 60          # every endpoint is probed every 60 s
+GATUS_PAGE = 1440                  # 24 h of results a name; about 3.4 MB for 9 names
+WINDOW = 30                        # results judged together
+WINDOW_SECS = 45 * 60              # a result older than this has left the window
+RAISE_FAILED = 6                   # failures in the window that start an episode
+CLEAR_FAILED = 1                   # failures in a full window that end it
+DOWN_STREAK = 3                    # failures in a row that are `down`
 EXPIRY_FRESH_SECS = 7 * 3600       # the expiry timer runs every 6 h
 DEADMAN_FRESH_SECS = 75 * 60       # scheduled every 15 min; GitHub may delay or drop runs
 WITNESS_VARIABLE = "COORD_OUTSIDE_WITNESS"  # written by outside/outside_witness.py
@@ -117,40 +133,94 @@ def unit_installed(unit: str) -> bool | None:
     return None
 
 
+def judge(samples: list[tuple[float, bool]]) -> dict:
+    """{"verdict": up|degraded|down|unknown, "failed", "of"} for one name.
+
+    ``samples`` is (unix time, good) oldest first. The raise and clear rule is
+    replayed over all of them, so an episode that began before the last window is
+    still known without a state file. A short window can say `down` or `degraded`
+    but never `up`: too few results are UNKNOWN.
+    """
+    window: collections.deque = collections.deque(maxlen=WINDOW)
+    streak, failing, last = 0, False, None
+    for t, good in samples:
+        if last is not None and t - last > GATUS_FRESH_SECS:
+            streak = 0      # results either side of a gap are not in a row
+        last = t
+        window.append((t, good))
+        while t - window[0][0] > WINDOW_SECS:
+            window.popleft()
+        streak = 0 if good else streak + 1
+        failed = sum(1 for _, g in window if not g)
+        if streak >= DOWN_STREAK or failed >= RAISE_FAILED:
+            failing = True
+        elif good and len(window) == WINDOW and failed <= CLEAR_FAILED:
+            failing = False
+    failed = sum(1 for _, g in window if not g)
+    if streak >= DOWN_STREAK:
+        verdict = "down"
+    elif failing and failed > CLEAR_FAILED:
+        verdict = "degraded"
+    elif not failing and len(window) == WINDOW:
+        verdict = "up"
+    else:
+        verdict = "unknown"
+    return {"verdict": verdict, "failed": failed, "of": len(window)}
+
+
+def tally(samples: list[tuple[float, bool]], secs: float, at: float) -> tuple[int, int]:
+    """(failed, of) over the results of the last ``secs`` before ``at``."""
+    recent = [good for t, good in samples if at - t <= secs]
+    return recent.count(False), len(recent)
+
+
 # ---- the four reads ----------------------------------------------------------
 
 def read_gatus() -> dict:
-    """{"state": ok|absent|unknown, "why", "up", "of", "down": [...]}"""
+    """{"state": ok|absent|unknown, "why", "up", "of", "down": [...],
+    "degraded": [{"name", "failed", "of"}], "counts": [...]}"""
     inst = unit_installed("substrate-gatus.service")
     if inst is False:
         return {"state": "absent", "why": "substrate-gatus.service is not installed"}
     try:
-        statuses = get_json(f"{GATUS}/api/v1/endpoints/statuses")
+        statuses = get_json(f"{GATUS}/api/v1/endpoints/statuses?page=1&pageSize={GATUS_PAGE}", timeout=15.0)
     except (urllib.error.URLError, OSError, ValueError) as e:
         return {"state": "unknown", "why": f"Gatus did not answer on {GATUS} ({e})"}
-    up, down, stale = 0, [], []
+    at = now().timestamp()
+    up, down, degraded, counts, stale = 0, [], [], [], []
     for ep in statuses or []:
-        res = ep.get("results") or []
         name = ep.get("name", "?")
-        if not res:
+        dated = [(ts.timestamp(), r) for r in ep.get("results") or []
+                 if (ts := parse_ts(r.get("timestamp", ""))) is not None]
+        if not dated:
             stale.append(f"{name} (no result yet)")
             continue
-        last = res[-1]
-        ts = parse_ts(last.get("timestamp", ""))
-        if ts is None or (now() - ts).total_seconds() > GATUS_FRESH_SECS:
+        dated.sort(key=lambda x: x[0])
+        samples = [(ts, bool(r.get("success"))) for ts, r in dated]
+        (h_failed, h_of), (d_failed, d_of) = tally(samples, 3600, at), tally(samples, 86400, at)
+        if d_failed:
+            counts.append(f"{name}: {h_failed} of {h_of} in 1 h, {d_failed} of {d_of} in 24 h")
+        last_ts, last = dated[-1]
+        if at - last_ts > GATUS_FRESH_SECS:
             stale.append(f"{name} (last result {last.get('timestamp', '?')})")
-        elif last.get("success"):
+            continue
+        j = judge(samples)
+        if j["verdict"] == "up":
             up += 1
-        else:
+        elif j["verdict"] == "down":
             errs = "; ".join(last.get("errors") or []) or f"status {last.get('status')}"
             down.append(f"{name}: {errs}"[:200])
+        elif j["verdict"] == "degraded":
+            degraded.append({"name": name, "failed": j["failed"], "of": j["of"]})
+        else:
+            stale.append(f"{name} (only {j['of']} results in its window, {j['failed']} failed)")
     total = len(statuses or [])
     if total == 0:
         return {"state": "unknown", "why": "Gatus answered with no endpoints"}
+    out = {"state": "ok", "up": up, "of": total, "down": down, "degraded": degraded, "counts": counts}
     if stale:
-        return {"state": "unknown", "why": "stale or missing results: " + ", ".join(stale),
-                "up": up, "of": total, "down": down}
-    return {"state": "ok", "up": up, "of": total, "down": down}
+        out.update(state="unknown", why="stale or missing results: " + ", ".join(stale))
+    return out
 
 
 def read_vmalert() -> dict:
@@ -265,7 +335,9 @@ def read_deadman(repo: str) -> dict:
                 lost = sum(1 for x in runs if x.get("conclusion") == "cancelled")
                 waited = (f"{int((read_at - created).total_seconds() // 60)} min"
                           if read_at and created else "an unknown time")
-                verdict = (f"coord {v.get('coord')}, rack gatus heartbeat {v.get('heartbeat')}"
+                # v1 artifacts, listed for a while yet, carry no counts.
+                tries = f" ({v['ok']} of {v['of']} tries good)" if "ok" in v and "of" in v else ""
+                verdict = (f"coord {v.get('coord')}{tries}, rack gatus heartbeat {v.get('heartbeat')}"
                            f" (run {last['databaseId']}, {v.get('at')}; it queued {waited},"
                            f" and {lost} of the last {len(runs)} runs were cancelled)")
             except (OSError, ValueError, AttributeError):
@@ -298,14 +370,21 @@ def read_witness(repo: str) -> dict:
         at = parse_ts(w["at"])
         coord, p90 = w["coord"], w.get("p90_delay_s_24h")
         streak = f" (down readings in a row: {w.get('streak')})" if coord == "down" and w.get("streak") else ""
-        code = w.get("http") if coord != "up" else None
+        # The code is the latest check's; beside a window's verdict a 200 explains nothing.
+        code = w.get("http") if coord != "up" and w.get("http") != 200 else None
         http = "" if code is None else " (no HTTP answer)" if code == 0 else f" (HTTP {code})"
+        counts = " (a single reading, not a window)"      # a witness from before the window
+        if "of" in w:
+            counts = f", {w['failed']} of the last {w['of']} checks failed"
+            (h_failed, h_of), (d_failed, d_of) = w["1h"], w["24h"]
+            if d_failed:
+                counts += f" ({h_failed} of {h_of} in 1 h, {d_failed} of {d_of} in 24 h)"
     except (ValueError, KeyError, TypeError, AttributeError):
         return {"state": "unknown", "why": f"{WITNESS_VARIABLE} is unparseable"}
     age = (now() - at).total_seconds() if at else None
     if age is None or not -120 <= age <= WITNESS_FRESH_SECS:
         return {"state": "unknown", "why": f"its last reading is dated {w['at']}"}
-    return {"state": "ok", "verdict": f"coord {coord}{http}{streak} at {w['at']}, p90 delay over 24 h {p90} s"}
+    return {"state": "ok", "verdict": f"coord {coord}{http}{streak}{counts} at {w['at']}, p90 delay over 24 h {p90} s"}
 
 
 # ---- commands ------------------------------------------------------------------
@@ -314,12 +393,16 @@ def cmd_reading(a) -> int:
     g, e, d, v = read_gatus(), read_expiry(a.expiry_state), read_deadman(a.repo), read_vmalert()
     if g["state"] == "absent":
         print("gatus: absent")
-    elif "up" in g and g["state"] == "ok":
+    elif g["state"] == "ok":
         print(f"gatus: {g['up']} of {g['of']} names up")
-        for x in g["down"]:
-            print(f"  down: {x}")
     else:
         print(f"gatus: unknown ({g['why']})")
+    for x in g.get("down") or []:
+        print(f"  down: {x}")
+    for x in g.get("degraded") or []:
+        print(f"  degraded: {x['name']}: {x['failed']} of the last {x['of']} probes failed")
+    for x in g.get("counts") or []:
+        print(f"  failed: {x}")
     if e["state"] == "absent":
         print("expiry: absent")
     elif e["state"] == "ok":
@@ -351,6 +434,7 @@ def cmd_heartbeat(a) -> int:
     if "up" in g:
         hb["up"], hb["of"] = g["up"], g["of"]
         hb["down"] = [x.split(":", 1)[0] for x in g.get("down", [])]
+        hb["degraded"] = g.get("degraded", [])
     if g["state"] != "ok":
         hb["why"] = g.get("why", "")[:300]
     body = json.dumps(hb, separators=(",", ":"))

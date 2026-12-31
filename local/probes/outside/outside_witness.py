@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """outside_witness.py -- probe coord every minute from OFF the rack, and raise a
-desktop notification when it stays down.
+desktop notification when it stays down or keeps failing.
 
 Plan 2026-12-23-devops-all-three-outage-witnesses-were-dark-when-the-production-
 host-vanished (D3, D4). The GitHub dead-man (.github/workflows/coord-dead-man.yml)
@@ -20,18 +20,29 @@ only, plus `gh` (optional) to publish.
   outside_witness.py drill       the notification path, end to end, against a
                                  name that never answers; coord is not touched
   outside_witness.py reading [--days 7]
-      The delay from schedule to verdict (p90) and the share of minutes that
-      got a verdict of their own.
+      The delay from schedule to verdict (p90), the share of minutes that got a
+      verdict of their own, and how many checks failed in 1 h and in 24 h.
 
 VERDICTS
   up       COORD_URL answered 200.
   down     it did not, and at least one control site did answer.
   unknown  it did not, and no control site answered either: the fault may be
            this machine's own network, so it is never counted as an outage.
-ALERT: ALERT_AFTER `down` readings in a row raise one notification, repeated
-every REPEAT_SECS while coord stays down, and one more when it is back. An
-`unknown` neither advances nor clears the count. A notification the desktop
-refuses is recorded as refused and tried again on the next `down`.
+Those are single readings. What it reports is judged over the last WINDOW of
+them (`unknown` ones count on neither side), because in a partial outage some
+readings are good. local/probes/probes_status.py follows the same rule, except
+that this one starts its window again after the machine slept:
+  down      ALERT_AFTER `down` readings in a row.
+  degraded  RAISE_FAILED of the window failed, until CLEAR_FAILED or fewer of a
+            full window have. `down` wins over it.
+  up        neither, over a full window.
+  unknown   the window is still too short to say, or its newest reading is old.
+ALERT: `down` and `degraded` are one episode, and an episode raises one
+notification, repeated every REPEAT_SECS on a `down` reading, and one more when
+the episode ends: at a good answer with CLEAR_FAILED or fewer of the last WINDOW
+failed, so usually half an hour into the recovery and never at its first good
+answer. A notification the desktop refuses is recorded as refused and tried
+again on the next `down`.
 
 WHAT IT CANNOT SEE: a loss of the whole site (power or uplink), when it runs at
 the same site as the rack. That reads as a gap or `unknown` here; the GitHub
@@ -41,8 +52,8 @@ DELIVERY is a STOPGAP: a notification on one desktop reaches only somebody at
 that desktop. Paging waits on the operator gate f087856b.
 
 FILES, under $XDG_DATA_HOME (~/.local/share) or %LOCALAPPDATA%, in
-qontinui/outside-witness/: outside_witness.py, state.json (the count and the
-episode), verdicts-<UTC date>.jsonl (one line a reading, KEEP_DAYS days). With
+qontinui/outside-witness/: outside_witness.py, state.json (the window and
+the episode), verdicts-<UTC date>.jsonl (one line a reading, KEEP_DAYS days). With
 publishing on, a summary goes to the Actions variable COORD_OUTSIDE_WITNESS
 every PUBLISH_SECS, where the rack's `install.sh --reading` reads it. It names
 no host. notify.json holds the outcome of the last notification tried, by the
@@ -80,6 +91,10 @@ RACK_HOSTS = ("nilan", "nawa")
 INTERVAL_SECS = 60
 HTTP_TIMEOUT_SECS = 10
 ALERT_AFTER = 3
+WINDOW = 30                 # readings judged together
+WINDOW_SECS = 45 * 60       # a reading older than this has left the window
+RAISE_FAILED = 6            # `down` readings in the window that start an episode
+CLEAR_FAILED = 1            # ... that a full window may hold when it ends
 REPEAT_SECS = 30 * 60
 PUBLISH_SECS = 5 * 60
 KEEP_DAYS = 30
@@ -146,36 +161,84 @@ def probe(url: str, controls=CONTROL_URLS, status=http_status) -> dict:
 def step(state: dict, verdict: str, now: float, interval: float = INTERVAL_SECS) -> tuple[dict, str | None]:
     """The next state, and the notification that is due: down | repeat | up | None.
 
-    `notified_at` is set by the caller only once the notification was accepted.
+    `failing` is the episode, `down_since` the first failure it counted, and
+    `streak_since` the first of the `down` readings in a row. `notified_at` is
+    set by the caller only once the notification was accepted.
     """
     s = dict(state)
+    # A state file from before the window has an episode only if it notified one.
+    failing = s.get("failing", bool(s.get("notified_at")))
+    window = list(s.get("window") or [])
+    streak = s.get("streak", 0)
     if now - s.get("last_at", now) > 5 * interval:
-        s["streak"] = 0      # the machine slept: readings either side are not in a row
+        window, streak = [], 0      # the machine slept: readings either side are not in a row
         if not s.get("notified_at"):
-            s["down_since"] = None      # nor is the sleep part of the outage
+            failing = False         # nor is the sleep part of the outage
     s["last_at"] = now
+    if "window" not in s:
+        if streak:
+            s["streak_since"] = s.get("down_since")
+    elif not any(now - x[0] <= WINDOW_SECS for x in window):
+        streak = 0      # `unknown` for so long that the last counted reading has left the window
+    if verdict in ("up", "down"):
+        window.append([now, verdict == "up"])
+    window = [x for x in window if now - x[0] <= WINDOW_SECS][-WINDOW:]
     if verdict == "up":
-        due = "up" if s.get("notified_at") else None
-        s["streak"], s["down_since"] = 0, None
-        return s, due
+        streak = 0
+    elif verdict == "down":
+        streak += 1
+        if streak == 1:
+            s["streak_since"] = now
+    failures = [t for t, good in window if not good]
+    if streak >= ALERT_AFTER or len(failures) >= RAISE_FAILED:
+        if not failing:
+            s["down_since"] = failures[0] if failures else now
+        failing = True
+    elif verdict == "up" and len(window) == WINDOW and len(failures) <= CLEAR_FAILED:
+        failing = False
+    if not failing:
+        s["down_since"] = None
+    s.update(window=window, streak=streak, failing=failing)
+    if not failing:
+        return s, "up" if s.get("notified_at") else None
     if verdict != "down":
         return s, None
-    s["streak"] = s.get("streak", 0) + 1
-    if not s.get("down_since"):
-        s["down_since"] = now
     if s.get("notified_at"):
         return s, "repeat" if now - s["notified_at"] >= REPEAT_SECS else None
-    return s, "down" if s["streak"] >= ALERT_AFTER else None
+    return s, "down"
+
+
+def windowed(state: dict, now: float, interval: float = INTERVAL_SECS) -> dict:
+    """{"coord": up|degraded|down|unknown, "failed", "of"}: what the window says."""
+    window = state.get("window") or []
+    failed = sum(1 for _, good in window if not good)
+    if not window or now - window[-1][0] > 5 * interval:
+        coord = "unknown"
+    elif state.get("streak", 0) >= ALERT_AFTER:
+        coord = "down"
+    elif state.get("failing") and failed > CLEAR_FAILED:
+        coord = "degraded"
+    elif not state.get("failing") and len(window) == WINDOW:
+        coord = "up"
+    else:
+        coord = "unknown"
+    return {"coord": coord, "failed": failed, "of": len(window)}
 
 
 def message(due: str, state: dict, reading: dict, now: float, drill: bool) -> tuple[str, str]:
     tag = "DRILL, not an outage: " if drill else ""
     if due == "up":
-        return f"{tag}coord is back", f"coord.qontinui.io answered again at {iso(now)}."
-    mins = int((now - (state.get("down_since") or now)) // 60)
-    return (f"{tag}coord is DOWN",
-            f"No good answer for {mins} min ({reading.get('why', '?')}); other sites answer. "
-            "Production may need a person: see the nilan runbook in qontinui-dev-notes.")
+        return f"{tag}coord is back", f"coord.qontinui.io is answering steadily again at {iso(now)}."
+    runbook = "Production may need a person: see the nilan runbook in qontinui-dev-notes."
+    why = reading.get("why", "?")
+    if state.get("streak", 0) >= ALERT_AFTER:
+        since = state.get("streak_since") or state.get("down_since") or now
+        return (f"{tag}coord is DOWN",
+                f"No good answer for {int((now - since) // 60)} min ({why}); other sites answer. {runbook}")
+    w = windowed(state, now)
+    return (f"{tag}coord is failing part of the time",
+            f"{w['failed']} of the last {w['of']} checks failed, since {iso(state.get('down_since') or now)} "
+            f"({why}); other sites answer. {runbook}")
 
 
 # Title and body travel in the environment, never in the script text, so nothing
@@ -246,15 +309,8 @@ def record_notify(d: Path, outcome: str, now: float, drill: bool) -> None:
     write_atomic(d / "notify.json", json.dumps({"at": iso(now), "outcome": outcome, "drill": drill}) + "\n")
 
 
-def delays(d: Path, now: float, days: float, interval: float = INTERVAL_SECS) -> dict:
-    """For EVERY minute scheduled in the window, the wait until the next verdict.
-
-    A minute with no verdict of its own waits for a later one, so a stopped
-    witness lengthens the p90 instead of vanishing from it. Minutes before the
-    first verdict on record, whichever day that was, are not counted: it was not
-    installed yet.
-    """
-    since = now - days * 86400
+def recorded(d: Path) -> list[tuple[float, float, str]]:
+    """(slot, done, reading) of every verdict on record, oldest first."""
     rows = []
     for f in sorted(d.glob("verdicts-*.jsonl")):
         for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -263,9 +319,26 @@ def delays(d: Path, now: float, days: float, interval: float = INTERVAL_SECS) ->
                 rows.append((float(r["slot"]), float(r["done"]), r["coord"]))
             except (ValueError, KeyError, TypeError):
                 continue
+    return sorted(rows)
+
+
+def tally(rows: list[tuple[float, float, str]], now: float, secs: float) -> list[int]:
+    """[failed, of] over the `up` and `down` readings of the last ``secs``."""
+    recent = [c for _, done, c in rows if now - done <= secs and c in ("up", "down")]
+    return [recent.count("down"), len(recent)]
+
+
+def delays(rows: list[tuple[float, float, str]], now: float, days: float, interval: float = INTERVAL_SECS) -> dict:
+    """For EVERY minute scheduled in the window, the wait until the next verdict.
+
+    A minute with no verdict of its own waits for a later one, so a stopped
+    witness lengthens the p90 instead of vanishing from it. Minutes before the
+    first verdict on record, whichever day that was, are not counted: it was not
+    installed yet.
+    """
+    since = now - days * 86400
     if not rows:
         return {"slots": 0}
-    rows.sort()
     start = rows[0][0]
     if start < since:       # on record before the window: the window counts in full
         start += math.ceil((since - start) / interval) * interval
@@ -285,8 +358,11 @@ def delays(d: Path, now: float, days: float, interval: float = INTERVAL_SECS) ->
 
 
 def publish(d: Path, repo: str, reading: dict, state: dict, now: float) -> str:
-    q = delays(d, now, 1)
-    body = {"schema": "coord-outside-witness/v1", "at": iso(now), "coord": reading["coord"],
+    """`coord` is the window's verdict; `http` is the latest reading's answer."""
+    rows = recorded(d)
+    q = delays(rows, now, 1)
+    body = {"schema": "coord-outside-witness/v2", "at": iso(now), **windowed(state, now),
+            "1h": tally(rows, now, 3600), "24h": tally(rows, now, 86400),
             "http": reading.get("http"), "streak": state.get("streak", 0),
             "p90_delay_s_24h": round(q["p90"], 1) if q.get("slots") else None}
     rc, out = run_cmd(["gh", "variable", "set", VARIABLE, "-R", repo, "--body",
@@ -308,7 +384,9 @@ def tick(d: Path, slot: float, a, held: dict, clock=time.time, prober=probe, not
     done = clock()
     before = dict(held)
     state, due = step(before, reading["coord"], done, a.interval)
-    row = {"slot": slot, "done": round(done, 2), "at": iso(done), **reading, "streak": state["streak"] if "streak" in state else 0}
+    seen = windowed(state, done, a.interval)
+    row = {"slot": slot, "done": round(done, 2), "at": iso(done), **reading, "streak": state["streak"],
+           "window": f"{seen['coord']}, {seen['failed']} of {seen['of']} failed"}
     if due and a.notify != "off":
         row["notify"] = f"{due}: " + notifier(*message(due, state, reading, done, a.drill))
         if row["notify"].endswith(": accepted"):
@@ -317,7 +395,7 @@ def tick(d: Path, slot: float, a, held: dict, clock=time.time, prober=probe, not
             state["notified_at"] = None      # the outage is over; do not nag about its end
     elif due == "up":
         state["notified_at"] = None
-    state["coord"] = reading["coord"]
+    state["coord"] = seen["coord"]
     held.clear()
     held.update(state)
     # A state file that was refused last time could not say so itself.
@@ -334,7 +412,7 @@ def tick(d: Path, slot: float, a, held: dict, clock=time.time, prober=probe, not
     attempt("record", lambda: record(d, row, done))
     if "notify" in row:
         attempt("notify", lambda: record_notify(d, row["notify"], done, a.drill))
-    if a.publish and (done - before.get("published_at", 0) >= PUBLISH_SECS - 1 or before.get("coord") != reading["coord"]):
+    if a.publish and (done - before.get("published_at", 0) >= PUBLISH_SECS - 1 or before.get("coord") != seen["coord"]):
         held["publish"] = "failed: it raised"
         attempt("publish", lambda: held.update(publish=publisher(d, a.repo, reading, state, done)))
         if held["publish"] == "sent":
@@ -397,12 +475,15 @@ def cmd_drill(a) -> int:
 
 def cmd_reading(a) -> int:
     d = Path(a.state) if a.state else home()
-    q = delays(d, time.time(), a.days)
+    rows = recorded(d)
+    q = delays(rows, time.time(), a.days)
     if not q["slots"]:
         print(f"outside-witness: unknown (no verdicts under {d})")
         return 4
     print(f"outside-witness: p90 delay {q['p90']:.0f} s, longest {q['max']:.0f} s, {q['own']} of {q['slots']} minutes "
-          f"with their own verdict, from {iso(q['since'])}; last verdict {q['last']} at {iso(q['last_done'])}")
+          f"with their own verdict, from {iso(q['since'])}; last single reading {q['last']} at {iso(q['last_done'])}")
+    (h_failed, h_of), (d_failed, d_of) = (tally(rows, time.time(), s) for s in (3600, 86400))
+    print(f"outside-witness: {h_failed} of {h_of} checks failed in 1 h, {d_failed} of {d_of} in 24 h")
     return 0
 
 
@@ -501,7 +582,7 @@ def cmd_check(a) -> int:
         rc, out = run_cmd(["systemctl", "--user", "is-active", UNIT])
         running = rc == 0
     print(f"loop  {'running' if running else 'NOT-RUNNING'}  ({out.splitlines()[-1] if out else rc})")
-    q = delays(d, time.time(), 1)
+    q = delays(recorded(d), time.time(), 1)
     age = time.time() - q["last_done"] if "last_done" in q else None
     if age is None or age > 3 * INTERVAL_SECS:
         print(f"verdict  unknown  {'none recorded' if age is None else f'the last one is {age:.0f} s old'}")

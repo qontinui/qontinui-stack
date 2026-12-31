@@ -7,10 +7,10 @@ Five probes; three run on the rack host that runs VictoriaMetrics, two run outsi
 | Probe | Where it runs | What it reads | Where its result goes | Registry row |
 |---|---|---|---|---|
 | vmalert 1.155.0 | rack, `substrate-vmalert.service` | coord's 31 alert rules (`qontinui-coord` `deploy/prometheus/*.rules.yml`, 6 files, taken at a recorded commit) + `vmalert/expiry.rules.yml` | VictoriaMetrics' `ALERTS` series. **Delivery is absent** (`-notifier.blackhole`) until the alert ingest door (D20) and the pager gate `f087856b` | S-065 |
-| Gatus 5.38.0 | rack, `substrate-gatus.service` | every name in `public-names.txt` over HTTPS; coord on `/health` | `<root>/state/probes/gatus.db` (SQLite, 7 days of results); read on loopback by `probes_status.py` | S-066 |
+| Gatus 5.38.0 | rack, `substrate-gatus.service` | every name in `public-names.txt` over HTTPS; coord on `/health` | `<root>/state/probes/gatus.db` (SQLite, 7 days of results); read on loopback by `probes_status.py`, which judges each name over a window (below) | S-066 |
 | expiry probe | rack, `substrate-probe-expiry.timer` (6 h) | each name's certificate (TLS, unverified read, so an expired one is still read) and its domain's RDAP `expiration` | `<root>/state/probes/expiry.json` + VictoriaMetrics samples for the expiry rules | S-066a |
-| coord-down dead-man | GitHub hosted runner, `.github/workflows/coord-dead-man.yml` (every 15 min) | coord's `/health` from the public internet, and the rack Gatus heartbeat | the run summary and the `dead-man-verdict` artifact. **Delivers nothing** until gate `f087856b` | S-066b |
-| outside witness | one machine of ours that is not nilan or nawa, `outside/outside_witness.py` (every minute) | coord's `/health`, with two control sites that tell a coord outage from this machine's own network | a desktop notification after 3 `down` readings in a row; its own verdict log; the `COORD_OUTSIDE_WITNESS` Actions variable every 5 min | none |
+| coord-down dead-man | GitHub hosted runner, `.github/workflows/coord-dead-man.yml` (every 15 min) | coord's `/health` from the public internet, ten tries a run (no good answer is `down`, two or more failures `degraded`), and the rack Gatus heartbeat | the run summary and the `dead-man-verdict` artifact. **Delivers nothing** until gate `f087856b` | S-066b |
+| outside witness | one machine of ours that is not nilan or nawa, `outside/outside_witness.py` (every minute) | coord's `/health`, with two control sites that tell a coord outage from this machine's own network | one desktop notification for each episode of `down` or `degraded` (below), and one when it ends; its own verdict log; the `COORD_OUTSIDE_WITNESS` Actions variable every 5 min | none |
 
 Gatus's off-rack witness (D17) is its outbound heartbeat: `probes_status.py
 heartbeat`, every 5 minutes, writes `RACK_GATUS_HEARTBEAT` (an Actions variable on
@@ -19,6 +19,22 @@ reads that variable from outside the rack; a heartbeat that was older than 20 mi
 when the run was CREATED reads `stale`, and one whose Gatus did not answer reads
 `unknown` -- never up. Creation time, because the variable's value is taken then while
 the run may wait an hour in the hosted queue; the verdict's `queued_s` says how long.
+
+### How a verdict is reached
+
+No verdict rests on the latest answer alone, because in a partial outage some answers
+are good. The rack reading and the outside witness look at the last 30 one-minute
+results of a name:
+
+| Verdict | Rule |
+|---|---|
+| `down` | 3 failures in a row. It wins over `degraded` |
+| `degraded` | starts at 6 failures of the last 30, ends at 1 of 30 or fewer |
+| `up` | neither, over a full window |
+| `unknown` | fewer than 30 recent results and none of the above, or no recent result |
+
+Failures over 1 h and 24 h are printed as numbers beside the verdict, for a leak too
+slow to be `degraded`. The heartbeat names each degraded name with its counts.
 
 ## Install, check, read
 
@@ -54,7 +70,7 @@ python3 local/probes/outside/outside_witness.py install     # refuses on nilan a
 python3 local/probes/outside/outside_witness.py check       # fails while the last notification tried was not accepted
 python3 local/probes/outside/outside_witness.py drill       # the notification path, against
                                                             # a name that never answers
-python3 local/probes/outside/outside_witness.py reading     # delays over the last 7 days
+python3 local/probes/outside/outside_witness.py reading     # delays over the last 7 days, failures in 1 h and 24 h
 python3 local/probes/outside/outside_witness.py uninstall   # keeps the verdict log
 ```
 

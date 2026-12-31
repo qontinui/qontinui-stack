@@ -264,8 +264,10 @@ class DeadMan(unittest.TestCase):
             body.append(line[10:] if line.startswith(" " * 10) else line.strip())
         return "\n".join(body) + "\n"
 
-    def _verdict(self, heartbeat: str | None, created: str | None = "now") -> tuple[int, dict]:
-        """Run the probe step as Actions does (bash -eo pipefail), coord unreachable.
+    def _verdict(self, heartbeat: str | None, created: str | None = "now",
+                 codes: str = "000 " * 10) -> tuple[int, dict]:
+        """Run the probe step as Actions does (bash -eo pipefail), with a stand-in
+        ``curl`` that answers ``codes`` in turn (by default coord is unreachable).
 
         ``created`` is what a stand-in ``gh`` answers for the run's creation time
         (None: the read fails).
@@ -279,6 +281,10 @@ class DeadMan(unittest.TestCase):
             gh.parent.mkdir()
             gh.write_text(f"#!/bin/sh\necho {created}\n" if created else "#!/bin/sh\nexit 1\n")
             gh.chmod(0o755)
+            curl = gh.with_name("curl")
+            curl.write_text(f"#!/bin/sh\nn=$(cat {td}/n 2>/dev/null || echo 0); n=$((n + 1)); echo $n >{td}/n\n"
+                            f"set -- {codes}\nshift $((n - 1)); printf %s \"$1\"\n[ \"$1\" != 000 ]\n")
+            curl.chmod(0o755)
             env = {"PATH": f"{gh.parent}{os.pathsep}" + os.environ.get("PATH", "/usr/bin:/bin"), "COORD_URL": "http://127.0.0.1:9/",
                    "HEARTBEAT_STALE_SECS": "1200", "RETRY_SLEEP_SECS": "0",
                    "GITHUB_STEP_SUMMARY": str(Path(td) / "summary.md")}
@@ -307,6 +313,22 @@ class DeadMan(unittest.TestCase):
             self.assertEqual(rc, 0, f"heartbeat {hb!r}: the step failed (a failed scheduled run emails)")
             self.assertEqual(v["coord"], "down", hb)
             self.assertEqual(v["heartbeat"], want, hb)
+
+    @unittest.skipIf(os.name == "nt", "the step runs on a Linux runner; `bash` here may be WSL's")
+    def test_one_good_answer_does_not_make_it_up(self) -> None:
+        for codes, want, ok in (("503 502 000 " + "502 " * 7, "down", 0), ("200 " + "502 " * 9, "degraded", 1),
+                                ("503 503 " + "200 " * 8, "degraded", 8), ("502 " + "200 " * 9, "up", 9),
+                                ("200 " * 10, "up", 10)):
+            rc, v = self._verdict(None, codes=codes)
+            self.assertEqual((rc, v["coord"], v["ok"], v["of"]), (0, want, ok, 10), codes)
+            self.assertEqual(v["coord_http_codes"], codes.split(), "every try is kept")
+
+    def test_ten_failing_tries_leave_time_for_a_verdict(self) -> None:
+        tries = int(re.search(r"\bof=(\d+)", self.text)[1])
+        each = int(re.search(r"--max-time (\d+)", self.text)[1])
+        pause = int(re.search(r'RETRY_SLEEP_SECS: "(\d+)"', self.text)[1])
+        job = 60 * int(re.search(r"timeout-minutes: (\d+)", self.text)[1])
+        self.assertLess(tries * each + (tries - 1) * pause + 25, job - 60)
 
     @unittest.skipIf(os.name == "nt", "the step runs on a Linux runner; `bash` here may be WSL's")
     def test_a_queued_run_judges_the_heartbeat_at_its_creation(self) -> None:
@@ -420,11 +442,12 @@ class StatusReaderVerdicts(unittest.TestCase):
         self.assertEqual(self.m.read_gatus()["state"], "unknown")
         self.m.get_json = lambda url, timeout=5.0: []
         self.assertEqual(self.m.read_gatus()["state"], "unknown")
-        self.m.get_json = lambda url, timeout=5.0: [
-            {"name": "a", "results": [{"success": True, "timestamp": self._iso(-30)}]},
-            {"name": "b", "results": [{"success": False, "status": 0, "errors": ["tls"], "timestamp": self._iso(-30)}]}]
+        self._gatus({"a": "." * 30}, late=self.m.GATUS_FRESH_SECS)
         g = self.m.read_gatus()
-        self.assertEqual((g["state"], g["up"], g["of"]), ("ok", 1, 2))
+        self.assertEqual((g["state"], g["up"]), ("unknown", 0), "a full window from a prober that stopped")
+        self._gatus({"a": "." * 30, "b": "x" * 30})
+        g = self.m.read_gatus()
+        self.assertEqual((g["state"], g["up"], g["of"], g["down"]), ("ok", 1, 2, ["b: tls"]))
         self.m.unit_installed = lambda unit: False
         self.assertEqual(self.m.read_gatus()["state"], "absent")
 
@@ -454,6 +477,89 @@ class StatusReaderVerdicts(unittest.TestCase):
                                      "names": [dict(row, cert_not_after=None, cert_error="refused")]}))
             self.assertEqual(self.m.read_expiry(str(f))["state"], "unknown")
             self.assertEqual(self.m.read_expiry(str(Path(td) / "missing.json"))["state"], "unknown")
+
+    def test_a_day_of_results_is_asked_for(self) -> None:
+        # Fewer, and an episode older than the window is forgotten.
+        asked = []
+        self.m.get_json = lambda url, timeout=5.0: (asked.append(url), [])[1]
+        self.m.read_gatus()
+        self.assertRegex(asked[0], r"[?&]pageSize=1440$")
+
+    def _gatus(self, names: dict[str, str], late: int = 0) -> None:
+        """Each name's results a minute apart, the newest last: "." good, "x" failed."""
+        eps = [{"name": n, "results": [
+            {"success": c == ".", "timestamp": self._iso(-late - 30 - 60 * (len(s) - 1 - i)), **({} if c == "." else {"errors": ["tls"]})}
+            for i, c in enumerate(s)]} for n, s in names.items()]
+        self.m.get_json = lambda url, timeout=5.0: eps
+
+    def _judge(self, s: str) -> tuple[str, int, int]:
+        j = self.m.judge([(60.0 * i, c == ".") for i, c in enumerate(s)])
+        return j["verdict"], j["failed"], j["of"]
+
+    def test_a_window_decides_never_the_latest_result(self) -> None:
+        five = "x....." * 5
+        for s, want in (("." * 30, ("up", 0, 30)), (five, ("up", 5, 30)), ("." * 29 + "x", ("up", 1, 30)),
+                        ("xxx" + "." * 20 + five, ("degraded", 5, 30)),       # the same five, inside an episode
+                        ("xx.x.x.x.x" + "." * 20, ("degraded", 6, 30)), ("." * 27 + "xxx", ("down", 3, 30)),
+                        ("xxx" + "." * 28, ("degraded", 2, 30)), ("xxx" + "." * 29, ("up", 1, 30)),
+                        ("." * 29, ("unknown", 0, 29)), ("x", ("unknown", 1, 1)), ("", ("unknown", 0, 0)),
+                        ("xxx", ("down", 3, 3)), ("x.x.x.x.x.x.", ("degraded", 6, 12))):
+            self.assertEqual(self._judge(s), want, s)
+
+    def test_results_across_a_gap_are_not_in_a_row(self) -> None:
+        t = [(0.0, False), (60.0, False), (4000.0, False)]
+        self.assertEqual(self.m.judge(t), {"verdict": "unknown", "failed": 1, "of": 1})
+        outage, late = [(60.0 * i, False) for i in range(3)], [(6000.0 + 60 * i, i < 29) for i in range(30)]
+        self.assertEqual(self.m.judge(outage + late[:1])["verdict"], "unknown", "short, though an episode is open")
+        self.assertEqual(self.m.judge([*outage, *late, (7800.0, False)])["verdict"], "degraded", "no end on a failure")
+
+    def _series(self) -> list[tuple[float, bool]]:
+        doc = json.loads((Path(__file__).resolve().parent / "fixtures" / "coord-partial-outage-2026-12-28.json").read_text())
+        failed = set(doc["failed"])
+        return [(doc["start"] + at, i not in failed) for i, at in enumerate(doc["at"])]
+
+    def test_the_recorded_partial_outage_reads_degraded(self) -> None:
+        def ts(s: str) -> float:
+            return _dt.datetime.fromisoformat(s + "+00:00").timestamp()
+        full = self._series()
+        s = [x for x in full if x[0] <= ts("2026-12-28T17:29:50")]
+        self.assertTrue(s[-1][1], "the latest result was good, which is what hid the outage")
+        self.assertEqual(self.m.judge(s), {"verdict": "degraded", "failed": 16, "of": 30})
+        self.assertEqual(self.m.tally(s, 3600, s[-1][0]), (25, 60))
+        s = [x for x in full if x[0] <= ts("2026-12-28T19:40:00")]
+        self.assertIn(self.m.judge(s)["verdict"], ("degraded", "down"))
+
+    def test_the_witness_and_the_rack_follow_one_rule(self) -> None:
+        w = _load("outside_witness_rule", PROBES / "outside" / "outside_witness.py")
+        for k in ("WINDOW", "WINDOW_SECS", "RAISE_FAILED", "CLEAR_FAILED"):
+            self.assertEqual(getattr(self.m, k), getattr(w, k), k)
+        self.assertEqual(self.m.DOWN_STREAK, w.ALERT_AFTER)
+        s, state, seen = self._series(), {}, set()
+        for i, (t, good) in enumerate(s):
+            state, _ = w.step(state, "up" if good else "down", t)
+            if i >= 1440 and i % 11 == 0:
+                rack, off = self.m.judge(s[i - 1439:i + 1]), w.windowed(state, t)
+                self.assertEqual((rack["verdict"], rack["failed"], rack["of"]), (off["coord"], off["failed"], off["of"]), t)
+                seen.add(rack["verdict"])
+        self.assertEqual(seen, {"up", "degraded", "down"})
+
+    def test_the_reading_and_the_heartbeat_name_a_degraded_name(self) -> None:
+        self._gatus({"a": "." * 40, "coord": "x." * 20, "c": "x" + "." * 39})
+        sent = []
+        self.m.gh = lambda args, timeout=60: (sent.append(args), subprocess.CompletedProcess(args, 0, "", ""))[1]
+        off = {"state": "absent", "why": "not here"}
+        self.m.read_expiry = self.m.read_deadman = self.m.read_vmalert = self.m.read_witness = lambda *a: off
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(self.m.main(["reading", "--expiry-state", "none"]), 0)
+            self.assertEqual(self.m.main(["heartbeat"]), 0)
+        lines = out.getvalue().splitlines()
+        self.assertEqual(lines[:4], ["gatus: 2 of 3 names up", "  degraded: coord: 15 of the last 30 probes failed",
+                                     "  failed: coord: 20 of 40 in 1 h, 20 of 40 in 24 h",
+                                     "  failed: c: 1 of 40 in 1 h, 1 of 40 in 24 h"])
+        hb = json.loads(sent[0][-1])
+        self.assertEqual((hb["gatus"], hb["up"], hb["of"], hb["down"]), ("ok", 2, 3, []))
+        self.assertEqual(hb["degraded"], [{"name": "coord", "failed": 15, "of": 30}])
 
     def _gh(self, list_rc: int, list_out: str, list_err: str = "", repo_visible: bool = True):
         def gh(args, timeout=60):
@@ -485,11 +591,11 @@ class StatusReaderVerdicts(unittest.TestCase):
         self.assertEqual(self.m.read_deadman("o/r")["state"], "unknown", "an unread verdict is not ok")
 
     def test_a_late_run_with_a_recent_probe_is_a_fresh_verdict(self) -> None:
-        def gh(probed: int):
+        def gh(probed: int, **more):
             def f(args, timeout=60):
                 if args[:2] == ["run", "download"]:
                     Path(args[-1], "verdict.json").write_text(json.dumps(
-                        {"coord": "down", "heartbeat": "stale", "at": self._iso(probed)}))
+                        {"coord": "down", "heartbeat": "stale", "at": self._iso(probed), **more}))
                     return subprocess.CompletedProcess(args, 0, "", "")
                 runs = [{"databaseId": 7, "status": "completed", "conclusion": "success", "createdAt": self._iso(-6000)},
                         {"databaseId": 6, "status": "completed", "conclusion": "cancelled", "createdAt": self._iso(-7000)}]
@@ -500,6 +606,9 @@ class StatusReaderVerdicts(unittest.TestCase):
         self.assertEqual(d["state"], "ok")
         self.assertIn("queued 99 min", d["verdict"])
         self.assertIn("1 of the last 2 runs were cancelled", d["verdict"])
+        self.assertIn("coord down, rack", d["verdict"], "an artifact from before the counts")
+        self.m.gh = gh(-60, coord="degraded", ok=8, of=10)
+        self.assertIn("coord degraded (8 of 10 tries good), rack", self.m.read_deadman("o/r")["verdict"])
         self.m.gh = gh(-5000)
         self.assertEqual(self.m.read_deadman("o/r")["state"], "unknown", "a verdict older than 75 min")
 
@@ -515,11 +624,18 @@ class StatusReaderVerdicts(unittest.TestCase):
         self.assertIn("coord down", self.m.read_witness("o/r")["verdict"])
         self.assertEqual(answer(0, json.dumps({**good, "streak": 7})), "ok")
         self.assertIn("(down readings in a row: 7)", self.m.read_witness("o/r")["verdict"])
-        for code, said in ((502, "coord down (HTTP 502) at"), (0, "coord down (no HTTP answer) at")):
+        for code, said in ((502, "coord down (HTTP 502) (a single"), (0, "coord down (no HTTP answer) (a single")):
             answer(0, json.dumps({**good, "http": code}))
             self.assertIn(said, self.m.read_witness("o/r")["verdict"])
         answer(0, json.dumps({**good, "coord": "up", "http": 200}))
-        self.assertIn("coord up at", self.m.read_witness("o/r")["verdict"])
+        self.assertIn("coord up (a single reading, not a window) at", self.m.read_witness("o/r")["verdict"])
+        new = {**good, "coord": "degraded", "http": 200, "failed": 16, "of": 30, "1h": [25, 60], "24h": [290, 1440]}
+        self.assertEqual(answer(0, json.dumps(new)), "ok")
+        self.assertIn("coord degraded, 16 of the last 30 checks failed (25 of 60 in 1 h, 290 of 1440 in 24 h) at",
+                      self.m.read_witness("o/r")["verdict"])
+        answer(0, json.dumps({**new, "coord": "up", "failed": 0, "1h": [0, 60], "24h": [0, 1440]}))
+        self.assertIn("coord up, 0 of the last 30 checks failed at", self.m.read_witness("o/r")["verdict"])
+        self.assertEqual(answer(0, json.dumps({**new, "1h": None})), "unknown")
         self.assertEqual(answer(0, json.dumps({**good, "at": self._iso(-3600)})), "unknown")
         self.assertEqual(answer(0, json.dumps({**good, "at": self._iso(3600)})), "unknown")
         self.assertEqual(answer(0, json.dumps({"coord": "up"})), "unknown")
@@ -534,10 +650,11 @@ class StatusReaderVerdicts(unittest.TestCase):
         def gh(args, timeout=60):
             if args[:2] == ["run", "download"]:
                 Path(args[-1], "verdict.json").write_text(json.dumps(
-                    {"coord": "down", "heartbeat": "stale", "at": self._iso(-60)}))
+                    {"coord": "degraded", "ok": 8, "of": 10, "heartbeat": "stale", "at": self._iso(-60)}))
                 return subprocess.CompletedProcess(args, 0, "", "")
             if args[:1] == ["variable"]:
-                rows = [{"name": "COORD_OUTSIDE_WITNESS", "value": json.dumps({"at": self._iso(-60), "coord": "down"})}]
+                rows = [{"name": "COORD_OUTSIDE_WITNESS", "value": json.dumps({
+                    "at": self._iso(-60), "coord": "degraded", "failed": 7, "of": 30, "1h": [9, 60], "24h": [9, 1440]})}]
             else:
                 rows = [{"databaseId": 7, "status": "completed", "conclusion": "success", "createdAt": self._iso(-6000)}]
             return subprocess.CompletedProcess(args, 0, json.dumps(rows), "")
@@ -546,8 +663,8 @@ class StatusReaderVerdicts(unittest.TestCase):
         with mock.patch.multiple("local.probes.probes_status", gh=gh, **off), contextlib.redirect_stdout(out):
             self.assertEqual(main(["reading", "--expiry-state", "none"]), 0)
         lines = out.getvalue().splitlines()
-        self.assertTrue(any(x.startswith("dead-man: coord down") and "queued 99 min" in x for x in lines), lines)
-        self.assertTrue(any(x.startswith("outside-witness: coord down") for x in lines), lines)
+        self.assertTrue(any(x.startswith("dead-man: coord degraded (8 of 10 tries good)") and "queued 99 min" in x for x in lines), lines)
+        self.assertTrue(any(x.startswith("outside-witness: coord degraded, 7 of the last 30 checks failed (9 of 60 in 1 h") for x in lines), lines)
         self.assertEqual(lines[-1], "probes: vmalert absent, gatus absent, dead-man ok, expiry absent")
 
     def test_no_user_bus_is_unknown_not_absent(self) -> None:
