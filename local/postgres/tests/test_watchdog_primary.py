@@ -782,7 +782,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
             if minute == 1:
                 self.cluster.last_completed = "000000010000000A000000FF"  # pushed, unlogged
             w = self.watchdog()
-            w._save_state = full
+            w.state.save = full
             statuses.append({c.name: c for c in w.run()}["archiver.dropped_wal"].status)
         self.assertNotIn("OK", statuses)
 
@@ -799,7 +799,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
         for _ in range(6):
             self.now += 60
             w = self.watchdog()
-            w._save_state = full
+            w.state.save = full
             statuses.append({c.name: c for c in w.run()}["archiver.dropped_wal"].status)
         self.assertNotIn("OK", statuses)
 
@@ -902,7 +902,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
         for _ in range(4):
             self.now += 60
             w = self.watchdog()
-            w._save_state = full
+            w.state.save = full
             statuses.append({c.name: c for c in w.run()}["archiver.dropped_wal"].status)
         self.assertNotIn("OK", statuses)
 
@@ -1122,7 +1122,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
 
         def full(state):
             raise OSError(28, "No space left on device")
-        w._save_state = full
+        w.state.save = full
         checks = {c.name: c for c in w.run()}
         self.assertEqual(checks["archiver"].status, "ALERT")
         self.assertEqual(checks["archiver.state"].status, "UNKNOWN")
@@ -1140,7 +1140,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
         for _ in range(12):
             self.now += 60
             w = self.watchdog()
-            w._save_state = full
+            w.state.save = full
             statuses.append({c.name: c for c in w.run()}["archiver.repo1"].status)
         self.assertNotIn("UNKNOWN", statuses)
         self.assertEqual(statuses[-1], "ALERT")
@@ -1152,7 +1152,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
         with open(path, "w", encoding="utf-8") as fh:
             fh.write("{not json")
         w = self.watchdog()
-        w._state()
+        w.state.load()
         c = {c.name: c for c in w.check_archiver()}["archiver.dropped_wal"]
         self.assertEqual(c.status, "UNKNOWN", c.message)
 
@@ -1199,7 +1199,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
             raise OSError(28, "No space left on device")
         for _ in range(3):
             w = self.watchdog()
-            w._save_state = full
+            w.state.save = full
             c = {c.name: c for c in w.run()}["archiver.dropped_wal"]
             self.assertEqual(c.status, "UNKNOWN", c.message)
             self.now += 60
@@ -1210,7 +1210,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
         path = os.path.join(self.tmp, "state.json")
         with open(path, "w", encoding="utf-8") as fh:
             fh.write("{not json")
-        import qpg.watchdog as wd
+        import qpg.watchdog_state as wd
 
         def full_disk(p, mode="r", *a, **k):  # every write to a corrupt copy stops part-way
             if ".corrupt-" in str(p) and "w" in mode:
@@ -1693,7 +1693,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
         sent = []
         for _ in range(3):
             w = self.watchdog()
-            w._save_state = lambda state: (_ for _ in ()).throw(OSError(28, "No space left on device"))
+            w.state.save = lambda state: (_ for _ in ()).throw(OSError(28, "No space left on device"))
             checks = {c.name: c for c in w.run()}
             self.assertEqual(checks["archiver.state"].status, "UNKNOWN")
             sent.append(sorted(n["artifact_refs"]["check"] for n in w.notifier.sent))
@@ -1718,7 +1718,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
         from qpg import watchdog as wd_module
         w = self.watchdog()
         with self.assertRaises(OSError):
-            w._save_state({"sent": {1, 2}})
+            w.state.save({"sent": {1, 2}})
         w._run = lambda: (_ for _ in ()).throw(MemoryError("boom"))
         real_log = wd_module.log
         wd_module.log = lambda *a, **k: (_ for _ in ()).throw(BrokenPipeError("stderr closed"))
@@ -1735,7 +1735,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
         w._run = lambda: (_ for _ in ()).throw(MemoryError("boom"))
         w.run()
         w = self.watchdog()
-        w._save_state = lambda state: (_ for _ in ()).throw(OSError(28, "No space left on device"))
+        w.state.save = lambda state: (_ for _ in ()).throw(OSError(28, "No space left on device"))
         w.run()
         self.assertTrue(os.path.exists(os.path.join(self.tmp, "state.json.failed")))
         self.now += 60
@@ -1807,7 +1807,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
     def test_50g8o_a_state_read_that_raises_anything_still_checks_and_notices(self):
         self.drop("2027-01-15 08:00:00")
         w = self.watchdog()
-        w._state = lambda: (_ for _ in ()).throw(RuntimeError("state went away"))
+        w.state.load = lambda: (_ for _ in ()).throw(RuntimeError("state went away"))
         checks = {c.name: c for c in w.run()}
         self.assertEqual(checks["archiver.state"].status, "UNKNOWN")
         self.assertEqual(checks["archiver.dropped_wal"].status, "ALERT")
@@ -2073,13 +2073,13 @@ class PrimaryWatchdogTest(unittest.TestCase):
         self.assertEqual(sent, [1] + [0] * 9)
 
         def fail_state(minute, w):
-            w._state = lambda n=minute: (_ for _ in ()).throw(ValueError(f"bad byte at offset {n + 9}"))
+            w.state.load = lambda n=minute: (_ for _ in ()).throw(ValueError(f"bad byte at offset {n + 9}"))
         sent, checks = self.notices_for("archiver.state", 10, fail_state)
         self.assertIn("cannot read the watchdog state", checks["archiver.state"].message)
         self.assertEqual(sent, [1] + [0] * 9)
 
         def fail_save(minute, w):
-            w._save_state = lambda st, n=minute: (_ for _ in ()).throw(OSError(f"short write: {n + 40} of 512 bytes"))
+            w.state.save = lambda st, n=minute: (_ for _ in ()).throw(OSError(f"short write: {n + 40} of 512 bytes"))
         self.now += 2 * HOUR
         sent, checks = self.notices_for("archiver.state", 10, fail_save)
         self.assertIn("cannot save the watchdog state", checks["archiver.state"].message)
@@ -2089,7 +2089,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
         self.write_config({("watchdog", "repo_check_minutes"): "1"})
 
         def step(minute, w):
-            w._save_state = lambda state: (_ for _ in ()).throw(OSError(28, "No space left on device"))
+            w.state.save = lambda state: (_ for _ in ()).throw(OSError(28, "No space left on device"))
             self.cluster.last_completed = f"000000010000000A000000{0x20 + minute:02X}"
             self.host.info[1] = info_json(max_wal=f"000000010000000A000000{0x1F + minute:02X}")
         sent, checks = self.notices_for("archiver.repo1", 10, step)
@@ -2102,7 +2102,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
         os.replace(self.push_log, self.push_log + ".1")  # rotated without `create`
 
         def step(minute, w):
-            w._save_state = lambda state: (_ for _ in ()).throw(OSError(28, "No space left on device"))
+            w.state.save = lambda state: (_ for _ in ()).throw(OSError(28, "No space left on device"))
             self.cluster.last_completed = f"000000010000000A000000{0x20 + minute:02X}"
         sent, checks = self.notices_for("archiver.dropped_wal", 10, step)
         self.assertEqual(checks["archiver.dropped_wal"].status, "UNKNOWN", checks["archiver.dropped_wal"].message)
@@ -2167,7 +2167,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
             module.log = broken
         self.drop("2027-01-15 08:00:00")
         w = self.watchdog()
-        w._save_state = lambda state: (_ for _ in ()).throw(OSError(28, "No space left on device"))
+        w.state.save = lambda state: (_ for _ in ()).throw(OSError(28, "No space left on device"))
         checks = {c.name: c for c in w.run()}
         self.assertNotIn("watchdog", checks)
         self.assertEqual(checks["archiver.dropped_wal"].status, "ALERT")
@@ -2210,11 +2210,11 @@ class PrimaryWatchdogTest(unittest.TestCase):
         # While the state cannot be saved, the fallback does not hide notices from a preview.
         self.drop("2027-01-15 08:00:00")
         w = self.watchdog()
-        w._save_state = lambda state: (_ for _ in ()).throw(OSError(28, "No space left on device"))
+        w.state.save = lambda state: (_ for _ in ()).throw(OSError(28, "No space left on device"))
         w.run()
         dry = Watchdog(cfg, Notifier(cfg, force_dry_run=True), runner=self.host, clock=lambda: self.now,
                        admin=self.cluster)
-        dry._save_state = w._save_state
+        dry.state.save = w.state.save
         dry.run()
         self.assertIn("archiver.dropped_wal", json.dumps(dry.notifier.sent))
 

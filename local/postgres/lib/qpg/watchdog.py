@@ -99,6 +99,7 @@ from . import hostcfg
 from .config import Config, ConfigError
 from .notify import Notifier, log
 from .pg import PgError, lit
+from .watchdog_state import StateFile, finite
 
 GB = 1024 ** 3
 ROLES = ("subscriber", "primary")
@@ -171,15 +172,6 @@ def repo_summary(stanza: str, text: str) -> dict:
             "last_full": max(full) if full else None}
 
 
-def _fsync_dir(path: str) -> None:
-    """Make a rename into ``path``'s directory durable."""
-    fd = os.open(os.path.dirname(path) or ".", os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
 # How much longer the backup-age limits stretch while a backup of that
 # repository is running: the lock wait it may spend queued behind a sibling
 # (hostcfg.BACKUP_LOCK_WAIT_SECS) plus the longest measured full run (10 h
@@ -195,12 +187,6 @@ def _safe_log(kind: str, message: str, **fields) -> None:
         log(kind, message, **fields)
     except Exception:  # noqa: BLE001,S110 -- nowhere left to say it
         pass
-
-
-def _finite(v) -> bool:
-    """A finite number within int64, as JSON gave it (a JSON int may have any length)."""
-    return (isinstance(v, int) and not isinstance(v, bool) and -2**63 < v < 2**63) or (
-        isinstance(v, float) and math.isfinite(v) and abs(v) < 2.0**63)
 
 
 def _head_digest(fh, size: int) -> str:
@@ -339,6 +325,11 @@ class Watchdog:
         self.admin = admin if admin is not None else cfg.sub_admin("qontinui-pg-watchdog")
         self.runner = runner or _run
         self.clock = clock or time.time
+        self.state = StateFile(
+            cfg.get("watchdog", "state_file", fallback="/var/lib/qontinui-pg/watchdog-state.json") or "",
+            on_lost=lambda state, why: self._note_drop(
+                state, self.clock(), f"the watchdog state was unreadable ({why}); an earlier dropped WAL "
+                "may have been forgotten", unknown=True))
         self._lag_armed: set[str] = set()  # repositories whose lag clock started in this run
         self._absence_armed = False  # the missing-live-log clock started or moved in this run
 
@@ -422,18 +413,18 @@ class Watchdog:
             return Check("apply_lag", "UNKNOWN", f"subscription {self.cfg.subscription} absent")
         enabled, age, running = rows[0]
         limit = self.cfg.getint("watchdog", "lag_alert_seconds", 1800)
-        state = self._state()
+        state = self.state.load()
         if enabled != "true":
             # The follower disables the subscription for every migration it
             # replays (D7's window is minutes); only a long disable alerts.
             since = state.setdefault("disabled_since", time.time())
-            self._save_state(state)
+            self.state.save(state)
             held = int(time.time() - since)
             if held > limit:
                 return Check("apply_lag", "ALERT", f"subscription has been DISABLED for {held} s (limit {limit})")
             return Check("apply_lag", "OK", f"subscription disabled for {held} s (within {limit} s)")
         if state.pop("disabled_since", None) is not None:
-            self._save_state(state)
+            self.state.save(state)
         if running != "true":
             return Check("apply_lag", "ALERT", "no apply worker is running")
         if age == "":
@@ -531,7 +522,7 @@ class Watchdog:
             return checks + [_unreadable("archiver.repos", exc, "cannot list the repositories")]
         writable = True
         try:
-            state = self._state()
+            state = self.state.load()
         except Exception as exc:  # noqa: BLE001 -- as _guard
             # The file may be intact: work from an empty state (every log is then
             # re-read from its start, which finds any drop again) and leave it alone.
@@ -574,7 +565,7 @@ class Watchdog:
                                   lambda: self._dropped_wal(stanza, summaries, state, last_completed)))
         if writable:
             try:
-                self._save_state(state)
+                self.state.save(state)
             except OSError as exc:
                 writable = False
                 text = (f"cannot save the watchdog state ({exc}): a "
@@ -1007,10 +998,10 @@ class Watchdog:
         if not rows:
             return Check("reverse", "UNKNOWN", f"reverse subscription {name} not readable on RDS")
         errors, age = int(rows[0][0]), rows[0][1]
-        state = self._state()
+        state = self.state.load()
         before = state.get("reverse_apply_errors")
         state["reverse_apply_errors"] = errors
-        self._save_state(state)
+        self.state.save(state)
         limit = self.cfg.getint("watchdog", "lag_alert_seconds", 1800)
         if before is not None and errors > before:
             return Check("reverse", "ALERT", f"reverse apply_error_count rose {before} -> {errors}: a schema change "
@@ -1019,67 +1010,14 @@ class Watchdog:
             return Check("reverse", "ALERT", f"reverse lag {age or 'UNKNOWN'} s over {limit} s")
         return Check("reverse", "OK", f"reverse errors={errors}, lag {age} s")
 
-    # -- state, notices ----------------------------------------------------------
-    def _state_path(self) -> str:
-        return self.cfg.get("watchdog", "state_file", fallback="/var/lib/qontinui-pg/watchdog-state.json") or ""
-
-    def _state(self) -> dict:
-        return self._read_state()[0]
-
-    def _read_state(self) -> tuple[dict, str | None]:
-        """The state, and why it was lost (None when it was read, or does not
-        exist yet: a first run). A file that does not parse is copied aside to
-        ``<file>.corrupt-<content digest>`` (one copy per content, kept for a reader) and replaced at once,
-        atomically, by one recording the loss as a possible drop -- whichever
-        check reads it first, the loss is never silent; and if it cannot be
-        replaced the corrupt file stays, so the next run finds the loss again. Any other OSError (EIO, EACCES) is
-        raised: the file may be intact, and writing over it would throw the
-        sticky drop away."""
-        path = self._state_path()
-        try:
-            with open(path, encoding="utf-8") as fh:
-                state = json.load(fh)
-            if isinstance(state, dict):
-                return state, None
-            why = "not a JSON object"
-        except FileNotFoundError:
-            if not os.path.exists(path + ".failed"):
-                return {}, None  # a first run
-            why = "it was missing after a failed run (moved aside?)"
-        except (ValueError, RecursionError) as exc:  # RecursionError: nesting too deep to parse
-            why = str(exc) or type(exc).__name__
-        state = {}
-        self._note_drop(state, self.clock(), f"the watchdog state was unreadable ({why}); an earlier dropped WAL "
-                        "may have been forgotten", unknown=True)
-        try:
-            with open(path, "rb") as fh:  # one kept copy per distinct corrupt content
-                data = fh.read()
-        except FileNotFoundError:
-            data = None  # missing: nothing to keep (any other OSError is raised, as from the first read)
-        try:
-            if data is not None:  # the file's content is kept before it is written over
-                aside = f"{path}.corrupt-{hashlib.sha256(data).hexdigest()[:16]}"
-                for stray in glob.glob(f"{glob.escape(path)}.corrupt-*.tmp"):  # a copy cut short earlier
-                    os.remove(stray)
-                if not os.path.exists(aside):  # written whole or not at all, so a failed copy is retried
-                    with open(aside + ".tmp", "wb") as out:
-                        out.write(data)
-                        out.flush()
-                        os.fsync(out.fileno())
-                    os.replace(aside + ".tmp", aside)
-                    _fsync_dir(aside)
-            self._save_state(state)  # the possible drop is now on disk: later reads in this run see it
-        except OSError:
-            pass
-        return state, why
-
+    # -- notices ----------------------------------------------------------
     @staticmethod
     def _discard_malformed(state: dict, now: float) -> str | None:
         """Drop archiver entries a hand edit or a partial write left malformed,
         so a bad value cannot wedge a check at UNKNOWN for good. Returns why
         when a dropped entry could have held a drop (a log mark, the drop)."""
         def num(v, low=None) -> bool:
-            return _finite(v) and (low is None or v >= low)
+            return finite(v) and (low is None or v >= low)
 
         def when(v) -> bool:  # a timestamp this host could have written: not before 1970, not past tomorrow
             return num(v, 0) and v <= now + 86400
@@ -1132,21 +1070,6 @@ class Watchdog:
                     del table[k]
         return ", ".join(lost) or None
 
-    def _save_state(self, state: dict) -> None:
-        path = self._state_path()
-        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-        tmp = path + ".tmp"
-        try:
-            text = json.dumps(state)
-        except (ValueError, TypeError, RecursionError) as exc:  # nesting too deep for this Python's encoder
-            raise OSError(f"cannot encode the watchdog state: {type(exc).__name__}: {exc}") from exc
-        with open(tmp, "w", encoding="utf-8") as fh:
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-        _fsync_dir(path)
-
     def allocated_storage(self) -> str:
         cmd = (self.cfg.get("watchdog", "allocated_storage_cmd") or "").strip()
         if not cmd:
@@ -1180,9 +1103,9 @@ class Watchdog:
             checks = self._run()
         except Exception as exc:  # noqa: BLE001 -- the last line of defence: a dead watchdog alerts nobody
             return self._failed(exc)
-        if os.path.exists(self._state_path()):  # else the sidecar still says the state may be lost
+        if os.path.exists(self.state.path):  # else the sidecar still says the state may be lost
             try:
-                os.remove(self._state_path() + ".failed")
+                os.remove(self.state.failed_path)
             except OSError:
                 pass
         return checks
@@ -1202,10 +1125,10 @@ class Watchdog:
         full = f"{type(exc).__name__}: {exc}"
         why = full[:300]
         check = Check("watchdog", "UNKNOWN", f"the watchdog run failed ({why}): its checks were not all "
-                      f"reported. If the state file {self._state_path()} is the cause, move it aside: the next "
+                      f"reported. If the state file {self.state.path} is the cause, move it aside: the next "
                       "run then reports an earlier dropped WAL as possibly forgotten")
         _safe_log("watchdog-check", f"{check.name} {check.status}", detail=check.message)
-        sidecar = self._state_path() + ".failed"
+        sidecar = self.state.failed_path
         now = self.clock()
         renotify = self._renotify()
         # Deduped on the error's shape: numbers and addresses in its text vary run to run.
@@ -1219,7 +1142,7 @@ class Watchdog:
                 self.notifier.notice(f"local/postgres watchdog {check.status}: {check.name}", check.message,
                                      {"check": check.name, "status": check.status, "role": self.role})
                 return [check]
-            if prior.get("key") == key and _finite(at) and 0 <= now - at < renotify:
+            if prior.get("key") == key and finite(at) and 0 <= now - at < renotify:
                 return [check]
         except Exception as err:  # noqa: BLE001 -- no sidecar, or an unreadable one: notice
             if not isinstance(err, FileNotFoundError):
@@ -1266,7 +1189,7 @@ class Watchdog:
             _safe_log("watchdog-check", f"{c.name} {c.status}", detail=c.message)
         bad = [c for c in checks if c.status in ("ALERT", "UNKNOWN")]
         try:
-            state = self._state()
+            state = self.state.load()
         except Exception:  # noqa: BLE001 -- unreadable right now: overwrite nothing
             state = None
         dry = getattr(self.notifier, "forced_dry_run", False)
@@ -1282,7 +1205,7 @@ class Watchdog:
         # A notice is kept for its renotify window even while its check reads OK, so
         # a check that flaps around its limit is noticed once per window, not per flip.
         fresh = {key: entry for key, entry in sent.items()
-                 if isinstance(entry, dict) and _finite(entry.get("at")) and 0 <= now - entry["at"] < renotify}
+                 if isinstance(entry, dict) and finite(entry.get("at")) and 0 <= now - entry["at"] < renotify}
         unsent = []
         for c in bad:
             key = f"{c.name}:{c.status}"
@@ -1295,9 +1218,9 @@ class Watchdog:
             # Each problem a notice named, with when it was last named. Only those named
             # within the window count, so one that comes and goes is named again on time.
             held = prior.get("clauses") if isinstance(prior, dict) else None
-            held = ({k: t for k, t in held.items() if _finite(t) and 0 <= now - t < renotify}
+            held = ({k: t for k, t in held.items() if finite(t) and 0 <= now - t < renotify}
                     if isinstance(held, dict) and all(isinstance(k, str) for k in held) else None)
-            current = (_finite(at) and prior.get("dedupe", prior.get("message")) == same
+            current = (finite(at) and prior.get("dedupe", prior.get("message")) == same
                        and 0 <= now - at < renotify)
             if current and c.rank <= rank and (not c.clauses or (held is not None and set(c.clauses) <= set(held))):
                 fresh[key] = prior
@@ -1326,7 +1249,7 @@ class Watchdog:
         if state is not None:
             state["sent"] = fresh
             try:
-                self._save_state(state)
+                self.state.save(state)
                 saved = True
             except OSError as exc:  # the checks above already said so; never lose them for it
                 _safe_log("watchdog-state-unsaved", str(exc))
@@ -1353,8 +1276,8 @@ class Watchdog:
         merged = dict(sent)
         for key, entry in extra.items():
             mine = merged.get(key)
-            if (isinstance(entry, dict) and _finite(entry.get("at"))
-                    and not (isinstance(mine, dict) and _finite(mine.get("at")) and mine["at"] >= entry["at"])):
+            if (isinstance(entry, dict) and finite(entry.get("at"))
+                    and not (isinstance(mine, dict) and finite(mine.get("at")) and mine["at"] >= entry["at"])):
                 merged[key] = entry
         return merged
 

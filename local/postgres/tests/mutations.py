@@ -568,9 +568,8 @@ MUTATIONS = {
     ),
     # A lost state file is replaced by an empty one, and nothing says a drop may be forgotten.
     "watchdog-lost-state-forgets-the-drop": (
-        "lib/qpg/watchdog.py",
-        "        self._note_drop(state, self.clock(), f\"the watchdog state was unreadable ({why}); an earlier dropped WAL \"\n"
-        "                        \"may have been forgotten\", unknown=True)\n",
+        "lib/qpg/watchdog_state.py",
+        "        self.on_lost(state, why)\n",
         "        pass\n",
         ["test_watchdog_primary.PrimaryWatchdogTest"],
     ),
@@ -583,8 +582,8 @@ MUTATIONS = {
     ),
     "watchdog-held-problem-never-expires": (
         "lib/qpg/watchdog.py",
-        "            held = ({k: t for k, t in held.items() if _finite(t) and 0 <= now - t < renotify}\n",
-        "            held = ({k: t for k, t in held.items() if _finite(t)}\n",
+        "            held = ({k: t for k, t in held.items() if finite(t) and 0 <= now - t < renotify}\n",
+        "            held = ({k: t for k, t in held.items() if finite(t)}\n",
         ["test_watchdog_primary.PrimaryWatchdogTest"],
     ),
     "timer-unit-requires-the-cluster": (
