@@ -30,8 +30,9 @@ sys.path.insert(0, os.path.join(SRC, "lib"))
 from qpg import config as qconfig  # noqa: E402
 from qpg.notify import Notifier  # noqa: E402
 from qpg.pg import PgError  # noqa: E402
-from qpg.watchdog import LOGICAL_DUMP_DIR, Watchdog  # noqa: E402
+from qpg.watchdog import Watchdog  # noqa: E402
 from qpg.watchdog_archiving import STATE_KEYS, dropped_wal_lines, repo_summary  # noqa: E402
+from qpg.watchdog_host import LOGICAL_DUMP_DIR  # noqa: E402
 
 EXAMPLE = os.path.join(SRC, "qontinui-pg.conf.example")
 NOW = 1_800_000_000.0  # a fixed "now" (2027-01-15)
@@ -182,7 +183,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
     def test_01_primary_opens_no_publisher_and_skips_subscriber_checks(self):
         # The example's [publisher] dsn still holds REPLACE_ME: reading it would raise.
         w = self.watchdog()
-        self.assertIsNone(w.pub)
+        self.assertIsNone(w.subscriber)
         names = {c.name for c in w.run()}
         self.assertFalse(names & SUBSCRIBER_ONLY, names)
         self.assertEqual(names, {"postgres", "free_space", "logical_dump", "archiver", "archiver.repo1", "archiver.repo2",
@@ -207,7 +208,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
         if cluster is not None:
             self.cluster = cluster
         w = self.watchdog()
-        w.pub = self.cluster
+        w.subscriber.pub = self.cluster
         return w
 
     def test_04_the_checks_run_in_this_order(self):
@@ -240,7 +241,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
                     return [["false", "", "false"]]
                 return super().rows(sql, canonical)
         w = self.subscriber(Subscriber())
-        w.cfg.reverse = lambda *a: self.cluster
+        w.subscriber.cfg.reverse = lambda *a: self.cluster
         checks = {c.name: c for c in w.run()}
         self.assertEqual((checks["apply_lag"].status, checks["reverse"].status), ("OK", "OK"))
         self.assertEqual(self.state_keys(),
@@ -319,7 +320,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
             self.now = NOW
             self.only_dump(NOW - 26 * HOUR)
             self.write_config({("watchdog", "logical_dump_max_age_hours"): unset, ("watchdog", "logical_dump_dir"): unset})
-            with mock.patch("qpg.watchdog.LOGICAL_DUMP_DIR", self.dumps):
+            with mock.patch("qpg.watchdog_host.LOGICAL_DUMP_DIR", self.dumps):
                 self.assertEqual(self.logical(), "OK", unset)
                 self.now += 1
                 self.assertEqual(self.logical(), "ALERT", unset)
@@ -377,7 +378,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
     def test_12g_the_subscriber_does_not_run_it(self):
         self.write_config({("watchdog", "role"): "subscriber", ("publisher", "dsn"): "host=192.0.2.1 dbname=x"})
         w = self.watchdog()
-        w.pub = self.cluster  # its reads fail or answer nonsense; only the check names matter
+        w.subscriber.pub = self.cluster  # its reads fail or answer nonsense; only the check names matter
         names = {c.name for c in w.run()}
         self.assertIn("slot", names)
         self.assertNotIn("logical_dump", names)
@@ -1622,7 +1623,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
         self.assertIn("free_space", json.dumps(w.notifier.sent))
         self.now += 60
         w = self.watchdog()
-        w.check_free_space = lambda: (_ for _ in ()).throw(RuntimeError("statvfs went away"))
+        w.host.check_free_space = lambda: (_ for _ in ()).throw(RuntimeError("statvfs went away"))
         checks = {c.name: c for c in w.run()}
         self.assertEqual(checks["free_space"].status, "UNKNOWN")
         self.assertIn("RuntimeError", checks["free_space"].message)
@@ -1786,7 +1787,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
     def test_50g8n_a_moving_figure_in_a_message_does_not_defeat_the_dedupe(self):
         self.write_config({("watchdog", "free_space_floor_gb"): "1000000"})
         sent = []
-        from qpg import watchdog as wd_module
+        from qpg import watchdog_host as wd_module
         real_usage = wd_module.shutil.disk_usage
         self.addCleanup(setattr, wd_module.shutil, "disk_usage", real_usage)
         for minute in range(3):
@@ -1844,7 +1845,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
 
     def test_50g8q_free_space_is_noticed_again_per_halving_band(self):
         self.write_config({("watchdog", "free_space_floor_gb"): "30"})
-        from qpg import watchdog as wd_module
+        from qpg import watchdog_host as wd_module
         self.addCleanup(setattr, wd_module.shutil, "disk_usage", wd_module.shutil.disk_usage)
         sent = []
         for free_gb in (29.5, 20, 15.5, 14.9, 3, 0):
@@ -1857,7 +1858,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
 
     def test_50g8q2_free_space_flapping_across_a_band_is_not_renoticed(self):
         self.write_config({("watchdog", "free_space_floor_gb"): "30"})
-        from qpg import watchdog as wd_module
+        from qpg import watchdog_host as wd_module
         self.addCleanup(setattr, wd_module.shutil, "disk_usage", wd_module.shutil.disk_usage)
         sent = []
         for free_gb in (15.1, 14.9, 15.1, 14.9, 0.5, 0.48, 0.5, 0.0, 0.01):
@@ -1932,7 +1933,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
 
     def test_50g8q7_a_malformed_stored_rank_never_silences_an_escalation(self):
         self.write_config({("watchdog", "free_space_floor_gb"): "30"})
-        from qpg import watchdog as wd_module
+        from qpg import watchdog_host as wd_module
         self.addCleanup(setattr, wd_module.shutil, "disk_usage", wd_module.shutil.disk_usage)
         for bad in (0.5, 10**30, "x", None, -3):
             with self.subTest(rank=bad):
@@ -1949,7 +1950,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
                 self.assertEqual(sum(1 for n in w.notifier.sent if n["artifact_refs"]["check"] == "free_space"), 1)
 
     def test_50g8q8_a_floor_of_zero_is_no_floor_and_a_bad_one_names_its_key(self):
-        from qpg import watchdog as wd_module
+        from qpg import watchdog_host as wd_module
         self.addCleanup(setattr, wd_module.shutil, "disk_usage", wd_module.shutil.disk_usage)
         wd_module.shutil.disk_usage = lambda path: shutil._ntuple_diskusage(10**12, 0, 0)
         self.write_config({("watchdog", "free_space_floor_gb"): "0"})
@@ -2176,7 +2177,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
 
     def test_50g8r_a_flapping_check_is_noticed_once_per_window(self):
         self.write_config({("watchdog", "free_space_floor_gb"): "30"})
-        from qpg import watchdog as wd_module
+        from qpg import watchdog_host as wd_module
         self.addCleanup(setattr, wd_module.shutil, "disk_usage", wd_module.shutil.disk_usage)
         sent = []
         for minute, free_gb in ((0, 29), (1, 31), (2, 29), (3, 31), (62, 29)):

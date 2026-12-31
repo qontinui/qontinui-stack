@@ -209,21 +209,21 @@ MUTATIONS = {
     ),
     # A2 item 6: the watchdog stops reading replica identities.
     "watchdog-no-replica-identity": (
-        "lib/qpg/watchdog.py",
+        "lib/qpg/watchdog_subscriber.py",
         "offenders = replica_identity_offenders(self.pub, self.cfg.publication)",
         "offenders = []",
         ["test_ops.WatchdogTest"],
     ),
     # Orphaned tablesync slots: the watchdog stops reading them.
     "watchdog-no-orphan-sync-slots": (
-        "lib/qpg/watchdog.py",
+        "lib/qpg/watchdog_subscriber.py",
         "found = orphan_sync_slots(self.pub)",
         "found = []",
         ["test_ops.WatchdogTest"],
     ),
     # The own-subscription exclusion removed: a table still syncing reads as an orphan.
     "orphan-no-syncing-exclusion": (
-        "lib/qpg/watchdog.py",
+        "lib/qpg/watchdog_subscriber.py",
         "own = [o for o in found if o[0] in syncing]",
         "own = []",
         ["test_ops.WatchdogTest"],
@@ -231,14 +231,14 @@ MUTATIONS = {
     # The subscriber's system_identifier dropped from the own-slot match: a dead
     # cluster's orphan with a reused subid/relid reads as INFO and is never noticed.
     "orphan-match-ignores-sysid": (
-        "lib/qpg/watchdog.py",
+        "lib/qpg/watchdog_subscriber.py",
         "own = [o for o in found if o[0] in syncing]",
         "own = [o for o in found if any(o[0].rsplit('_', 1)[0] == s.rsplit('_', 1)[0] for s in syncing)]",
         ["test_ops.WatchdogTest"],
     ),
     # The LIKE pattern unescaped: '_' becomes a wildcard and look-alike names match.
     "orphan-pattern-unescaped": (
-        "lib/qpg/watchdog.py",
+        "lib/qpg/watchdog_subscriber.py",
         "LIKE 'pg\\\\_%\\\\_sync\\\\_%'",
         "LIKE 'pg_%_sync_%'",
         ["test_ops.WatchdogTest"],
@@ -607,19 +607,19 @@ MUTATIONS = {
         ["test_installer.PgBackRestReposTest"],
     ),
     "watchdog-recovery-reads-ok": (
-        "lib/qpg/watchdog.py",
+        "lib/qpg/watchdog_host.py",
         "        if in_recovery == \"t\":\n",
         "        if in_recovery == \"never\":\n",
         ["test_watchdog_primary.PrimaryWatchdogTest"],
     ),
     "watchdog-postgres-down-dedupes-on-error-text": (
-        "lib/qpg/watchdog.py",
+        "lib/qpg/watchdog_host.py",
         "            return Check(c.name, c.status, c.message, dedupe=\"the cluster does not answer\")\n",
         "            return c\n",
         ["test_watchdog_primary.PrimaryWatchdogTest"],
     ),
     "watchdog-primary-never-asks-postgres": (
-        "lib/qpg/watchdog.py",
+        "lib/qpg/watchdog_host.py",
         "            checks.append(guard(\"postgres\", self.check_postgres))\n",
         "            pass\n",
         ["test_watchdog_primary.PrimaryWatchdogTest"],
@@ -638,67 +638,67 @@ MUTATIONS = {
     ),
     # The nightly logical dump going stale (plan 2026-12-23-devops-the-nightly-logical-dump-...).
     "watchdog-logical-dump-not-run": (
-        "lib/qpg/watchdog.py",
+        "lib/qpg/watchdog_host.py",
         "            checks.append(guard(\"logical_dump\", self.check_logical_dump))\n",
         "            pass\n",
         ["test_watchdog_primary.PrimaryWatchdogTest"],
     ),
     "watchdog-logical-dump-on-subscriber": (
-        "lib/qpg/watchdog.py",
-        "        if not subscriber:\n",
-        "        if True:\n",
+        "lib/qpg/watchdog_host.py",
+        "        if role == \"primary\":\n            checks.append(guard(\"logical_dump\"",
+        "        if True:\n            checks.append(guard(\"logical_dump\"",
         ["test_watchdog_primary.PrimaryWatchdogTest"],
     ),
     "watchdog-logical-dump-no-age-limit": (
-        "lib/qpg/watchdog.py",
+        "lib/qpg/watchdog_host.py",
         '"ALERT" if age > limit else "OK"',
         '"OK"',
         ["test_watchdog_primary.PrimaryWatchdogTest"],
     ),
     "watchdog-logical-dump-none-is-ok": (
-        "lib/qpg/watchdog.py",
+        "lib/qpg/watchdog_host.py",
         'Check("logical_dump", "ALERT", f"{path} holds',
         'Check("logical_dump", "OK", f"{path} holds',
         ["test_watchdog_primary.PrimaryWatchdogTest"],
     ),
     "watchdog-logical-dump-future-counts": (
-        "lib/qpg/watchdog.py",
+        "lib/qpg/watchdog_host.py",
         "if at <= now and (newest",
         "if at < math.inf and (newest",
         ["test_watchdog_primary.PrimaryWatchdogTest"],
     ),
     "watchdog-logical-dump-empty-counts": (
-        "lib/qpg/watchdog.py",
+        "lib/qpg/watchdog_host.py",
         " and os.path.getsize(os.path.join(path, name)):",
         ":",
         ["test_watchdog_primary.PrimaryWatchdogTest"],
     ),
     "watchdog-logical-dump-part-counts": (
-        "lib/qpg/watchdog.py",
+        "lib/qpg/watchdog_host.py",
         "_LOGICAL_DUMP.fullmatch(name)",
         "_LOGICAL_DUMP.match(name)",
         ["test_watchdog_primary.PrimaryWatchdogTest"],
     ),
     "watchdog-logical-dump-pruned-breaks": (
-        "lib/qpg/watchdog.py",
+        "lib/qpg/watchdog_host.py",
         "except (ValueError, FileNotFoundError):",
         "except ValueError:",
         ["test_watchdog_primary.PrimaryWatchdogTest"],
     ),
     "watchdog-logical-dump-default-too-short": (
-        "lib/qpg/watchdog.py",
+        "lib/qpg/watchdog_host.py",
         '.strip() or "26"',
         '.strip() or "1"',
         ["test_watchdog_primary.PrimaryWatchdogTest"],
     ),
     "watchdog-logical-dump-wrong-directory": (
-        "lib/qpg/watchdog.py",
+        "lib/qpg/watchdog_host.py",
         'LOGICAL_DUMP_DIR = "/data/prod/backups/logical"',
         'LOGICAL_DUMP_DIR = "/data/prod/backups"',
         ["test_watchdog_primary.PrimaryWatchdogTest"],
     ),
     "watchdog-logical-dump-dedupes-on-age": (
-        "lib/qpg/watchdog.py",
+        "lib/qpg/watchdog_host.py",
         "text, dedupe=newest[1])",
         "text)",
         ["test_watchdog_primary.PrimaryWatchdogTest"],
@@ -706,8 +706,8 @@ MUTATIONS = {
     # Phase 3: the primary still opens the subscriber-era publisher connection.
     "watchdog-primary-reads-publisher": (
         "lib/qpg/watchdog.py",
-        'self.pub = cfg.publisher("qontinui-pg-watchdog") if self.role == "subscriber" else None',
-        'self.pub = cfg.publisher("qontinui-pg-watchdog")',
+        'SubscriberChecks(cfg, admin, self.state) if self.role == "subscriber" else None',
+        'SubscriberChecks(cfg, admin, self.state)',
         ["test_watchdog_primary.PrimaryWatchdogTest"],
     ),
     # 2026-12-18 plan, Phase 3: install.sh must not restart a running cluster by
