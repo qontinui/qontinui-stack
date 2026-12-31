@@ -249,7 +249,8 @@ services:
     container_name: qontinui-prod-frontend
     profiles: [frontend]
     # A proxied upload is held in memory before anyone is authenticated (a 64 MB
-    # body took about 128 MB, measured for qontinui-web #2875; the Caddyfile's
+    # body took about 128 MB, measured for qontinui-web #2875 and recorded in coord
+    # gate 3da4cc5c-bc20-44fa-abfa-43246e3e95b0; the Caddyfile's
     # @frontend caps one body at 100 MiB), so many at once
     # must cost this container a restart and not take memory from coord, web and
     # Postgres in the same slice. No swap: the two values are equal.
