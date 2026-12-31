@@ -112,6 +112,11 @@ class Compose(unittest.TestCase):
         limits = re.findall(r"(?m)^    (mem_limit|memswap_limit): (\d+)g$", SERVICES["frontend"])
         self.assertEqual([name for name, _ in limits], ["mem_limit", "memswap_limit"])
         self.assertEqual(limits[0][1], limits[1][1], "a higher memswap_limit lets it swap")
+        self.assertLessEqual(int(limits[0][1]), 16, "a quarter of the slice's MemoryMin")
+        # The heap is set, not derived from the limit, and leaves room for the uploads.
+        heap = re.search(r"(?m)^      NODE_OPTIONS: --max-old-space-size=(\d+)$", SERVICES["frontend"])
+        self.assertIsNotNone(heap)
+        self.assertLessEqual(int(heap.group(1)), int(limits[0][1]) * 1024 // 2)
 
     @unittest.skipIf(shutil.which("docker") is None or subprocess.run(
         ["docker", "compose", "version"], capture_output=True).returncode != 0, "docker compose not installed")

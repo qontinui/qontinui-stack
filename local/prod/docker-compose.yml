@@ -248,8 +248,9 @@ services:
     image: qontinui-prod-frontend:${FRONTEND_TAG:-not-deployed}
     container_name: qontinui-prod-frontend
     profiles: [frontend]
-    # A proxied upload is held in memory, about twice its size, before anyone is
-    # authenticated (Caddyfile, @frontend, caps one at 100 MiB), so many at once
+    # A proxied upload is held in memory before anyone is authenticated (a 64 MB
+    # body took about 128 MB, measured for qontinui-web #2875; the Caddyfile's
+    # @frontend caps one body at 100 MiB), so many at once
     # must cost this container a restart and not take memory from coord, web and
     # Postgres in the same slice. No swap: the two values are equal.
     mem_limit: 8g
@@ -270,6 +271,9 @@ services:
       # CF-Connecting-IP names the visitor: the edge sets it on every request
       # (Caddyfile, @frontend), so no caller chooses it.
       QONTINUI_TRUSTED_EDGE: cloudflare
+      # Node sizes its heap from mem_limit: 8g would give about 2 GB where no limit
+      # gave about 4. Upload buffers are outside the heap, in the rest.
+      NODE_OPTIONS: --max-old-space-size=4096
     # The relay's bus and rate limits (UI_BRIDGE_RELAY_REDIS_URL, db 2).
     depends_on:
       redis:

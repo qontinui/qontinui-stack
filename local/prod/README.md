@@ -238,11 +238,12 @@ unit (`journalctl -u qontinui-prod` shows it). Until the first deploy nothing
 needs its env file or image, `apply.sh` skips it, and the edge answers its hosts
 with the error page.
 
-**What a large upload can cost.** Next.js holds a proxied body in memory, about
-twice its size, before it knows who is asking. The edge refuses a body over
-100 MiB (413), which is where Cloudflare stops a visitor anyway, and the
-container may use 8 GB (`mem_limit`). Past that the kernel kills it and Docker
-starts it again; coord, web and Postgres keep their memory.
+**What a large upload can cost.** Next.js holds a proxied body in memory before
+it knows who is asking (a 64 MB body took about 128 MB, measured for qontinui-
+web #2875). The edge refuses a body over 100 MiB (413), about where Cloudflare's
+Free and Pro plans stop a visitor anyway, and the container may use 8 GB
+(`mem_limit`). Past that the kernel kills it and Docker starts it again; coord,
+web and Postgres keep their memory.
 
 **Two env files, for two readers:**
 
@@ -257,7 +258,7 @@ and mode, with the CI bot's login for the workflow's signed-in smoke test.
 The two upstreams are in both because `next.config.mjs` writes them into the
 image's rewrites at build time, while server code reads them at run time. At run
 time the compose file sets them, along with `PORT`, `HOSTNAME`,
-`UI_BRIDGE_REQUIRE_AUTH=1` and `QONTINUI_TRUSTED_EDGE=cloudflare`, whatever the
+`UI_BRIDGE_REQUIRE_AUTH=1`, `QONTINUI_TRUSTED_EDGE=cloudflare` and `NODE_OPTIONS`, whatever the
 env file says. `frontend.env` must also carry, beside the application's own
 variables:
 
