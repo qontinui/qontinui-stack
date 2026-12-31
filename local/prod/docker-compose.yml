@@ -258,6 +258,12 @@ services:
     image: qontinui-prod-frontend:${FRONTEND_TAG:-not-deployed}
     container_name: qontinui-prod-frontend
     profiles: [frontend]
+    # A proxied upload is held in memory, about twice its size, before anyone is
+    # authenticated (Caddyfile, @frontend, caps one at 100 MiB), so many at once
+    # must cost this container a restart and not take memory from coord, web and
+    # Postgres in the same slice. No swap: the two values are equal.
+    mem_limit: 8g
+    memswap_limit: 8g
     env_file: [/data/prod/secrets/frontend.env]
     # environment: overrides env_file:. The first four are what the image and this
     # network need, whatever the exported file carries. The upstreams are
