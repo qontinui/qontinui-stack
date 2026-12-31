@@ -566,6 +566,14 @@ MUTATIONS = {
         "        except ZeroDivisionError as exc:\n            return self._failed(exc)\n",
         ["test_watchdog_primary.PrimaryWatchdogTest"],
     ),
+    # A lost state file is replaced by an empty one, and nothing says a drop may be forgotten.
+    "watchdog-lost-state-forgets-the-drop": (
+        "lib/qpg/watchdog.py",
+        "        self._note_drop(state, self.clock(), f\"the watchdog state was unreadable ({why}); an earlier dropped WAL \"\n"
+        "                        \"may have been forgotten\", unknown=True)\n",
+        "        pass\n",
+        ["test_watchdog_primary.PrimaryWatchdogTest"],
+    ),
     # A notice's dedupe: a figure that moves every run must not make each run news.
     "watchdog-unknown-clause-keeps-error-text": (
         "lib/qpg/watchdog.py",

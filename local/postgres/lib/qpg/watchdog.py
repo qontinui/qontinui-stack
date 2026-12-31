@@ -328,7 +328,7 @@ def _pinned(slots: list[tuple[str, str, int]]) -> str:
 
 
 class Watchdog:
-    def __init__(self, cfg: Config, notifier: Notifier | None = None, runner=None, clock=None):
+    def __init__(self, cfg: Config, notifier: Notifier | None = None, runner=None, clock=None, admin=None):
         self.cfg = cfg
         self.role = (cfg.get("watchdog", "role", fallback="subscriber") or "subscriber").strip()
         if self.role not in ROLES:
@@ -336,7 +336,7 @@ class Watchdog:
         self.notifier = notifier or Notifier(cfg)
         # A primary has no publisher to connect to (its subscriber-era checks read RDS).
         self.pub = cfg.publisher("qontinui-pg-watchdog") if self.role == "subscriber" else None
-        self.admin = cfg.sub_admin("qontinui-pg-watchdog")
+        self.admin = admin if admin is not None else cfg.sub_admin("qontinui-pg-watchdog")
         self.runner = runner or _run
         self.clock = clock or time.time
         self._lag_armed: set[str] = set()  # repositories whose lag clock started in this run

@@ -160,9 +160,8 @@ class PrimaryWatchdogTest(unittest.TestCase):
 
     def watchdog(self) -> Watchdog:
         cfg = qconfig.load(self.conf)
-        w = Watchdog(cfg, Notifier(cfg), runner=self.host, clock=lambda: self.now)  # [notify] enabled = false
-        w.admin = self.cluster
-        return w
+        # [notify] enabled = false
+        return Watchdog(cfg, Notifier(cfg), runner=self.host, clock=lambda: self.now, admin=self.cluster)
 
     def run_checks(self) -> dict:
         return {c.name: c for c in self.watchdog().run()}
@@ -198,6 +197,88 @@ class PrimaryWatchdogTest(unittest.TestCase):
         self.write_config({("watchdog", "role"): "replica"})
         with self.assertRaises(qconfig.ConfigError):
             self.watchdog()
+
+    # -- what an operator and the next run depend on, as literals ---------------------
+    def subscriber(self, cluster=None) -> Watchdog:
+        """A subscriber whose publisher and local cluster are both the fake."""
+        self.write_config({("watchdog", "role"): "subscriber", ("publisher", "dsn"): "host=192.0.2.1 dbname=x",
+                           ("watchdog", "reverse_subscription"): "rev"})
+        if cluster is not None:
+            self.cluster = cluster
+        w = self.watchdog()
+        w.pub = self.cluster
+        return w
+
+    def test_04_the_checks_run_in_this_order(self):
+        self.assertEqual([c.name for c in self.watchdog().run()],
+                         ["postgres", "free_space", "logical_dump", "archiver", "archiver.repo1", "archiver.repo2",
+                          "archiver.dropped_wal"])
+        self.assertEqual([c.name for c in self.subscriber().run()],
+                         ["slot", "orphan_sync_slots", "apply_lag", "follower", "free_space", "archiver",
+                          "archiver.repo1", "archiver.repo2", "archiver.dropped_wal", "replica_identity", "reverse"])
+
+    def state_keys(self) -> set:
+        with open(os.path.join(self.tmp, "state.json"), encoding="utf-8") as fh:
+            return set(json.load(fh))
+
+    def test_05_the_state_file_holds_these_keys(self):
+        self.host.info[2] = info_json(max_wal="000000010000000A000000E0")  # behind
+        self.run_checks()
+        archiver = {"archive_waiting", "backup_running", "backup_seen", "dropped_wal_cleared_through",
+                    "pgbackrest_log_marks", "repo_info"}
+        self.assertEqual(self.state_keys(), archiver | {"sent"})
+        self.drop(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(NOW - 60)))
+        self.run_checks()
+        self.assertEqual(self.state_keys(), archiver | {"sent", "dropped_wal"})
+
+        class Subscriber(FakeCluster):
+            def rows(self, sql, canonical=False):
+                if "pg_stat_subscription_stats" in sql:
+                    return [["3", "5"]]
+                if "s.subenabled" in sql:
+                    return [["false", "", "false"]]
+                return super().rows(sql, canonical)
+        w = self.subscriber(Subscriber())
+        w.cfg.reverse = lambda *a: self.cluster
+        checks = {c.name: c for c in w.run()}
+        self.assertEqual((checks["apply_lag"].status, checks["reverse"].status), ("OK", "OK"))
+        self.assertEqual(self.state_keys(),
+                         archiver | {"sent", "dropped_wal", "disabled_since", "reverse_apply_errors"})
+
+    def test_06_the_notices_read_like_this(self):
+        def notices(w):
+            w.run()
+            return [(n["title"], n["artifact_refs"], n["body"]) for n in w.notifier.sent]
+        self.only_dump(NOW - 30 * HOUR)
+        stale = (f"{self.dumps}: the newest logical dump is qontinui_db-noncoord-20270114T020000Z.dump, 30.0 h old "
+                 "(limit 26 h)")
+        self.assertEqual(notices(self.watchdog()), [
+            ("local/postgres watchdog ALERT: logical_dump",
+             {"check": "logical_dump", "status": "ALERT", "role": "primary"}, stale)])
+        self.cluster.in_recovery = "maybe"
+        self.assertEqual(notices(self.watchdog()), [
+            ("local/postgres watchdog UNKNOWN: postgres",
+             {"check": "postgres", "status": "UNKNOWN", "role": "primary"}, "pg_is_in_recovery() read 'maybe'")])
+        w = self.watchdog()
+        w._run = lambda: (_ for _ in ()).throw(MemoryError("boom"))
+        self.assertEqual(notices(w), [
+            ("local/postgres watchdog UNKNOWN: watchdog",
+             {"check": "watchdog", "status": "UNKNOWN", "role": "primary"},
+             "the watchdog run failed (MemoryError: boom): its checks were not all reported. If the state file "
+             f"{self.tmp}/state.json is the cause, move it aside: the next run then reports an earlier dropped WAL "
+             "as possibly forgotten")])
+        # A subscriber's notices end with the RDS line; its failed run's does not.
+        w = self.subscriber()
+        self.assertIn(("local/postgres watchdog UNKNOWN: follower",
+                       {"check": "follower", "status": "UNKNOWN", "role": "subscriber"},
+                       "could not read: AssertionError: unexpected query: SELECT status, coalesce(reason, ''), "
+                       "extract(epoch FROM now() - updated_at)::bigint::text, coalesce(extract(epoch FROM now() - "
+                       "head_mismatch_since)::bigint::text, '') FROM follower.state\n"
+                       "RDS AllocatedStorage: UNKNOWN (no allocated_storage_cmd configured on this host)"),
+                      notices(w))
+        w = self.subscriber()
+        w._run = lambda: (_ for _ in ()).throw(ValueError("another failure"))
+        self.assertNotIn("RDS", notices(w)[0][2])
 
     # -- healthy ------------------------------------------------------------------
     def test_10_healthy_is_all_ok_and_notices_nothing(self):
@@ -1686,8 +1767,8 @@ class PrimaryWatchdogTest(unittest.TestCase):
     def test_50g8m_a_forced_dry_run_does_not_use_up_a_notice(self):
         self.drop("2027-01-15 08:00:00")
         cfg = qconfig.load(self.conf)
-        dry = Watchdog(cfg, Notifier(cfg, force_dry_run=True), runner=self.host, clock=lambda: self.now)
-        dry.admin = self.cluster
+        dry = Watchdog(cfg, Notifier(cfg, force_dry_run=True), runner=self.host, clock=lambda: self.now,
+                       admin=self.cluster)
         dry.run()
         self.assertIn("archiver.dropped_wal", json.dumps(dry.notifier.sent))
         self.now += 60
@@ -2131,8 +2212,8 @@ class PrimaryWatchdogTest(unittest.TestCase):
         w = self.watchdog()
         w._save_state = lambda state: (_ for _ in ()).throw(OSError(28, "No space left on device"))
         w.run()
-        dry = Watchdog(cfg, Notifier(cfg, force_dry_run=True), runner=self.host, clock=lambda: self.now)
-        dry.admin = self.cluster
+        dry = Watchdog(cfg, Notifier(cfg, force_dry_run=True), runner=self.host, clock=lambda: self.now,
+                       admin=self.cluster)
         dry._save_state = w._save_state
         dry.run()
         self.assertIn("archiver.dropped_wal", json.dumps(dry.notifier.sent))
