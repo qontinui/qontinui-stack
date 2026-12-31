@@ -38,6 +38,29 @@
 	}
 }
 
+# coord has one container, so a deploy leaves it away between the old one's stop
+# and the new one's first answer (8 to 71 s, measured 2026-12-27 to 12-31). The
+# edge holds a request for up to 60 s and dials again every second instead of
+# answering 502 (plan 2026-12-31-devops-each-coord-deploy-refuses-every-caller-
+# until-the-new-container-answers).
+#   lb_retry_match  Caddy redials after a failed dial whatever this says, and by
+#                   default also re-sends a GET whose connection broke. `false`
+#                   stops that. (Go's client still repeats a GET once when a
+#                   reused idle connection breaks, as it did without the hold.)
+#   request_buffers a small body is read before the first dial, so a caller that
+#                   gives up while held is noticed and its write is not delivered
+#                   later. A body over 1 MiB is not covered.
+(coord_upstream) {
+	reverse_proxy coord:9870 {
+		lb_try_duration 60s
+		lb_try_interval 1s
+		lb_retry_match {
+			expression false
+		}
+		request_buffers 1MiB
+	}
+}
+
 {
 	auto_https off
 	admin off
@@ -101,7 +124,7 @@
 		header X-Metrics-Token {$METRICS_TOKEN}
 	}
 	handle @metrics_authorized {
-		reverse_proxy coord:9870
+		import coord_upstream
 	}
 	handle @metrics {
 		respond 403
@@ -151,7 +174,7 @@
 	}
 
 	handle {
-		reverse_proxy coord:9870
+		import coord_upstream
 	}
 
 	# The edge's OWN failure to reach the frontend (a restart, a crash). A 5xx the

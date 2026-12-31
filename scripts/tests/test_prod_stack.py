@@ -364,11 +364,23 @@ class Caddy(unittest.TestCase):
         self.assertIn("X-Metrics-Token {$METRICS_TOKEN}", CADDY)
         # Caddy keeps named-matcher `handle` blocks in written order, so the
         # authorized block must come before the refusing one.
-        authorized = re.search(r"handle @metrics_authorized \{\s*reverse_proxy coord:9870", CADDY)
+        authorized = re.search(r"handle @metrics_authorized \{\s*import coord_upstream\s*\}", CADDY)
         refused = re.search(r"handle @metrics \{\s*respond 403", CADDY)
         self.assertIsNotNone(authorized)
         self.assertIsNotNone(refused)
         self.assertLess(authorized.start(), refused.start())
+
+    def test_the_edge_holds_coord_requests_and_only_those(self) -> None:
+        # What the directives do is shown by scripts/edge-hold-check.py (its own CI job).
+        snippet = re.search(r"(?ms)^\(coord_upstream\) \{$(.*?)^\}$", CADDY)
+        self.assertIsNotNone(snippet)
+        for line in (r"reverse_proxy coord:9870 \{", "lb_try_duration 60s", "lb_try_interval 1s",
+                     r"lb_retry_match \{\n\t\t\texpression false\n\t\t\}", "request_buffers 1MiB"):
+            self.assertRegex(snippet.group(1), rf"(?m)^\t+{line}$")
+        # Both coord routes, and no other way to coord or to a hold.
+        self.assertEqual(len(re.findall(r"(?m)^\t\timport coord_upstream$", CADDY)), 2)
+        self.assertEqual(len(re.findall(r"(?m)^\s*reverse_proxy coord:9870", CADDY)), 1)
+        self.assertEqual(len(re.findall(r"(?m)^\s*lb_try_duration", CADDY)), 1)
 
     def test_web_hosts_go_to_web(self) -> None:
         self.assertRegex(CADDY, r"@web host[^\n]*api\.qontinui\.io")
@@ -399,7 +411,7 @@ class Caddy(unittest.TestCase):
         self.assertNotRegex(self.frontend(), r"(?m)^\s*(header_up Host|flush_interval|encode)")
         self.assertRegex(CADDY, r"@www host www\.qontinui\.io\n\thandle @www \{\n\t\tredir https://qontinui\.io\{uri\} 308\n")
         # An unknown host still falls to coord.
-        self.assertRegex(CADDY, r"\n\thandle \{\n\t\treverse_proxy coord:9870\n\t\}\n")
+        self.assertRegex(CADDY, r"\n\thandle \{\n\t\timport coord_upstream\n\t\}\n")
 
     def test_no_caller_chooses_the_frontends_visitor_address(self) -> None:
         block = self.frontend()

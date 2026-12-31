@@ -250,6 +250,21 @@ jobs:
           path: s3-conformance-results/
           if-no-files-found: warn
 
+  # The production edge holds coord's requests while a deploy has coord away: the
+  # pinned edge image with the real local/prod/Caddyfile, and a stand-in for coord,
+  # on a throwaway Docker network (scripts/edge-hold-check.py says what is shown).
+  # The second step removes the hold and must see the first check fail.
+  edge-hold:
+    name: edge holds coord requests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 released: 2026-07-20 pinned: 2026-12-09
+      - name: requests sent while coord is away are answered once it is back
+        run: python3 scripts/edge-hold-check.py
+      - name: without the hold the same requests fail
+        run: python3 scripts/edge-hold-check.py --without-hold
+
   # qworld (worlds/, plan 2026-12-08-generated-worlds-rehearse-coord-data-changes-against-a-known-answer,
   # in qontinui-dev-notes): the generated worlds
   # rehearse coord's data changes against their effect declarations. This job runs the whole

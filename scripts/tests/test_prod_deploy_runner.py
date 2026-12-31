@@ -803,11 +803,24 @@ case "$1 $2" in
   "image ls") awk -v r="$3" '$1 == r {print $2}' "$T/images"; exit 0 ;;
   "image rm") ref=$3; awk -v r="$ref" '$1":"$2 != r' "$T/images" > "$T/images.new"; mv "$T/images.new" "$T/images"; exit 0 ;;
   "image prune"|"builder prune") exit 0 ;;
-  "stop -t") exit 0 ;;
+  "stop -t")
+    if [ "$4" = qontinui-prod-coord ]; then
+      touch "$T/stopping"
+      # Like the daemon, it finishes a stop whose client or caller is gone.
+      while [ -e "$T/stop_holds" ]; do /bin/sleep 0.05; done
+      if [ ! -e "$T/stop_rc" ]; then echo stopped > "$T/running"; fi
+    fi
+    exit "$(cat "$T/stop_rc" 2>/dev/null || echo 0)" ;;
+  "inspect -f")
+    if [ "$3" = "{{.State.Running}}" ]; then cat "$T/coord_before" 2>/dev/null || echo true; exit 0; fi
+    cat "$T/coord_state" 2>/dev/null; exit $? ;;
+  "logs -t") echo "COORD-LOG-SECRET"; exit "$(cat "$T/logs_rc" 2>/dev/null || echo 0)" ;;
+  "logs --since") cat "$T/edge_log" >&2; exit $? ;;
 esac
 if [ "$1" = compose ]; then
   echo "COMPOSE-NOISE $*"
   if [[ " $* " == *" --profile frontend config -q "* ]]; then exit "$(cat "$T/config_rc" 2>/dev/null || echo 0)"; fi
+  if [[ " $* " == *"compose.env config -q "* ]]; then exit "$(cat "$T/coord_config_rc" 2>/dev/null || echo 0)"; fi
   if [[ " $* " == *" run --rm migrator "* ]]; then exit "$(cat "$T/migrate_rc" 2>/dev/null || echo 0)"; fi
   if [[ " $* " == *" up -d --no-deps "* ]]; then
     svc=${!#}; key=$(echo "$svc" | tr a-z A-Z)_TAG
@@ -875,6 +888,7 @@ class DeployBehaviour(unittest.TestCase):
                   for i, tag in ((1, self.OLD), (9, self.NEW))]
         (t / "images").write_text("\n".join(images) + "\n")
         (t / "running").write_text(self.OLD + "\n")
+        (t / "coord_state").write_text("false 0 false\n")   # the stopped coord
         (t / "healthy").write_text(self.OLD + "\n" + self.NEW + "\n")
 
     def tearDown(self) -> None:
@@ -1027,7 +1041,7 @@ class DeployBehaviour(unittest.TestCase):
             (self.t / "curls").unlink(missing_ok=True)
             self.assertEqual(self.deploy(svc, self.NEW).returncode, 0)
             self.assertEqual((self.t / "curls").read_text().splitlines(),
-                             [f"-fsS -o /dev/null --max-time 5 -H Host: {host} http://127.0.0.1:8080{path}"], svc)
+                             [f"-fsS -o /dev/null --max-time 5 -A qontinui-deploy-probe -H Host: {host} http://127.0.0.1:8080{path}"], svc)
 
     def test_an_unreadable_compose_env_is_not_no_previous_tag(self) -> None:
         # Python ends with 1 when it crashes; "absent" is 3.
@@ -1106,6 +1120,24 @@ recreate_edge'''
         self.assertEqual(rc, 1, out)
         self.assertIn("FAIL qontinui.io/api/health", out)
 
+    def test_only_coords_wait_after_an_edge_change_is_bounded_by_time(self) -> None:
+        # The edge holds coord's probes, so each costs its full time.
+        fn = re.search(r"(?ms)^recreate_edge\(\) \{\n.*?^\}$", APPLY.read_text(encoding="utf-8")).group(0)
+        (self.t / "opt" / "local" / "prod").mkdir(parents=True)
+        (self.t / "opt" / "local" / "prod" / "Caddyfile").write_text("x")
+        for down, tries in (("coord.qontinui.io", 18), ("api.qontinui.io", 36)):
+            script = f'''set -uo pipefail
+OPT={self.t}/opt; COMPOSE_ENV=x; DEPLOY_LOCK={self.t}/l; tmp={self.t}
+sleep() {{ :; }}
+timeout() {{ :; }}
+docker() {{ sha256sum $OPT/local/prod/Caddyfile; }}
+curl() {{ case "$*" in *"Host: {down}"*) echo try; SECONDS=$((SECONDS + 10)); return 1 ;; esac; }}
+{fn}
+recreate_edge'''
+            r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=30)
+            self.assertEqual((r.returncode, r.stdout.count("try\n")), (1, tries), r.stdout + r.stderr)
+            self.assertIn(f"FAIL {down}", r.stdout)
+
     def test_preconditions_exit_2_and_change_nothing(self) -> None:
         before = (self.t / "secrets" / "compose.env").read_text()
         for args in ([], ["coord"], ["nope", self.NEW], ["coord", "3" * 40], ["coord", self.NEW, "--x"],
@@ -1134,6 +1166,147 @@ recreate_edge'''
         r = self.deploy("coord", self.NEW)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("unexpected failure (exit 2)", r.stderr)
+
+    # How coord stopped (deploy.sh header, HOW COORD STOPPED).
+
+    @staticmethod
+    def edge_line(status: int = 502, host: str = "coord.qontinui.io", agent: str = "x", logger: str = "http.log.error") -> str:
+        return json.dumps({"logger": logger, "msg": "dial tcp: lookup coord", "status": status,
+                           "request": {"host": host, "headers": {"User-Agent": [agent]}}}) + "\n"
+
+    def deploys_log(self) -> str:
+        return (self.t / "logs" / "deploys.log").read_text()
+
+    def stopped_logs(self) -> list[Path]:
+        return sorted((self.t / "logs").glob("coord-stopped-*"))
+
+    def test_a_coord_deploy_records_how_the_old_one_stopped(self) -> None:
+        (self.t / "coord_state").write_text("false 137 true\n")
+        (self.t / "edge_log").write_text(
+            self.edge_line() + "not json\n" + self.edge_line(host="coord.qontinui.io:80") + '{"logger": "x"}\n[1]\n'
+            + self.edge_line(status=504) + self.edge_line(host="api.qontinui.io")
+            + self.edge_line(agent="qontinui-deploy-probe") + self.edge_line(logger="http.log.access"))
+        r = self.deploy("coord", self.NEW)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for text in (self.deploys_log(), r.stdout):
+            self.assertRegex(text, r"stopped=\d+s exit=137 oom=true refused=2\n")
+        calls = self.calls()
+        order = [next(i for i, c in enumerate(calls) if want in c) for want in (
+            "compose.env config -q", "docker stop -t 60 qontinui-prod-coord", "docker inspect -f {{.State.Running}} {{",
+            "docker logs -t --tail 500 qontinui-prod-coord", " up -d --no-deps coord", "docker logs --since ")]
+        self.assertEqual(order, sorted(order))
+        self.assertIn("-A qontinui-deploy-probe", (self.t / "curls").read_text())
+
+    def test_the_old_coords_log_is_root_only_and_never_printed(self) -> None:
+        for i in range(12):
+            (self.t / "logs" / f"coord-stopped-20260101T0000{i:02d}Z.aaaaaa").write_text("old")
+        r = self.deploy("coord", self.NEW)
+        self.assertNotIn("COORD-LOG-SECRET", r.stdout + r.stderr)
+        kept = self.stopped_logs()
+        self.assertEqual(len(kept), 10)
+        self.assertIn("COORD-LOG-SECRET", kept[-1].read_text())
+        self.assertEqual(kept[-1].stat().st_mode & 0o777, 0o600)
+
+    def test_a_docker_that_answers_nothing_still_starts_the_new_coord(self) -> None:
+        (self.t / "stop_rc").write_text("1")
+        (self.t / "logs_rc").write_text("1")   # and no edge_log
+        (self.t / "coord_state").unlink()
+        r = self.deploy("coord", self.NEW)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((self.t / "running").read_text().strip(), self.NEW)
+        self.assertIn("stopped=UNKNOWN exit=UNKNOWN refused=UNKNOWN\n", self.deploys_log())
+
+    def test_a_container_that_still_runs_has_no_exit_code(self) -> None:
+        (self.t / "stop_rc").write_text("1")
+        (self.t / "coord_state").write_text("true 0 false\n")
+        self.deploy("coord", self.NEW)
+        self.assertIn("stopped=UNKNOWN exit=UNKNOWN", self.deploys_log())
+        # The stop may still land: `up` must not keep that container.
+        self.assertTrue([c for c in self.calls() if " up -d --no-deps --force-recreate coord" in c])
+
+    def test_a_coord_that_was_already_down_is_not_this_deploys_kill(self) -> None:
+        (self.t / "coord_before").write_text("false\n")
+        (self.t / "coord_state").write_text("false 137 false\n")
+        self.deploy("coord", self.NEW)
+        self.assertIn("stopped=already exit=137", self.deploys_log())
+        self.assertFalse([c for c in self.calls() if "--force-recreate" in c])
+
+    def test_an_unwritable_log_file_still_starts_the_new_coord(self) -> None:
+        self.write(self.t / "bin" / "mktemp", "#!/bin/sh\nexit 1\n")
+        r = self.deploy("coord", self.NEW)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((self.t / "running").read_text().strip(), self.NEW)
+
+    def test_a_compose_file_that_does_not_resolve_leaves_coord_running(self) -> None:
+        (self.t / "coord_config_rc").write_text("15")
+        r = self.deploy("coord", self.NEW)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertEqual(self.tag(), self.OLD)
+        self.assertFalse([c for c in self.calls() if c.startswith("docker stop")])
+
+    def test_only_coord_is_stopped_first(self) -> None:
+        r = self.deploy("web", self.NEW)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse([c for c in self.calls() if c.startswith("docker stop")])
+        self.assertNotIn("stopped=", self.deploys_log())
+
+    def interrupted_stop(self, cancel) -> tuple[int, str]:
+        (self.t / "stop_holds").write_text("")
+        p = subprocess.Popen([BASH, str(self.t / "scripts" / "deploy.sh"), "coord", self.NEW], env=self.env(),
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+        deadline = time.time() + 20
+        while not (self.t / "stopping").exists():
+            self.assertLess(time.time(), deadline, "deploy.sh never stopped coord")
+            time.sleep(0.05)
+        cancel(p)
+        time.sleep(0.5)   # what the signal ends at once must not outrun the stop
+        (self.t / "stop_holds").unlink()
+        rc = p.wait(timeout=60)
+        for f in (p.stdout, p.stderr):
+            f.close()
+        return rc, (self.t / "running").read_text().strip()
+
+    def test_an_interrupt_during_the_stop_ends_with_a_running_coord(self) -> None:
+        def close(p) -> None:
+            p.stdout.close()
+            p.stderr.close()
+        def group(sig):
+            return lambda p: os.killpg(p.pid, sig)
+        for name, cancel in (("SIGTERM", lambda p: p.send_signal(signal.SIGTERM)), ("no reader", close),
+                             ("a closed terminal", group(signal.SIGHUP)), ("Ctrl-C", group(signal.SIGINT)),
+                             ("SIGTERM to the group", group(signal.SIGTERM))):
+            with self.subTest(name):
+                (self.t / "stopping").unlink(missing_ok=True)
+                self.assertEqual(self.interrupted_stop(cancel), (3, self.OLD))
+                self.assertEqual(self.tag(), self.OLD)
+
+    def test_an_interrupt_during_a_stop_docker_did_not_finish_recreates_coord(self) -> None:
+        (self.t / "stop_rc").write_text("1")
+        (self.t / "coord_state").write_text("true 0 false\n")
+        self.assertEqual(self.interrupted_stop(lambda p: p.send_signal(signal.SIGTERM)), (3, self.OLD))
+        ups = [c for c in self.calls() if " up -d " in c]
+        self.assertEqual(len(ups), 1)
+        self.assertIn("--force-recreate coord", ups[0])
+
+    def test_an_interrupt_during_the_stop_with_no_previous_tag_starts_coord(self) -> None:
+        env = self.t / "secrets" / "compose.env"
+        env.write_text(re.sub(r"(?m)^COORD_TAG=.*\n", "", env.read_text()))
+        self.assertEqual(self.interrupted_stop(lambda p: p.send_signal(signal.SIGTERM)), (1, self.NEW))
+
+    def probes(self, svc: str, elapsed: int) -> int:
+        """How many probes healthy() makes when each one takes `elapsed` seconds."""
+        func = re.search(r"^healthy\(\) \{\n.*?^\}\n", DEPLOY.read_text(encoding="utf-8"), re.S | re.M).group(0)
+        script = (f"svc={svc} host=h path=/p PROBE_AGENT=a; sleep() {{ :; }}; reader_gone() {{ :; }}\n"
+                  f"curl() {{ SECONDS=$((SECONDS + {elapsed})); return 1; }}\n{func}healthy || exit 7\n")
+        r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 7, r.stderr)
+        return r.stderr.count("deploy: probing ")
+
+    def test_only_coords_health_wait_is_bounded_by_time(self) -> None:
+        self.assertEqual(self.probes("coord", 10), 18)
+        for svc in ("web", "frontend"):
+            self.assertEqual(self.probes(svc, 10), 36)
+        self.assertEqual(self.probes("coord", 0), 36)
 
     def test_sigterm_while_rolling_puts_the_previous_tag_back(self) -> None:
         (self.t / "hang_once").write_text(self.NEW)

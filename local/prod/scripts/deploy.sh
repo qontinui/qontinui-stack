@@ -43,7 +43,7 @@
 #      ended the script. Read /data/prod/logs/deploys.log.
 #   2  usage or precondition refused (not root, unknown service, image
 #      missing, secrets/frontend.env missing or unparseable (frontend only), or -- coord
-#      only -- move-pem-env-to-files.sh did not finish
+#      only -- compose does not resolve the stack, or move-pem-env-to-files.sh did not finish
 #      moving coord's PEM keys out of coord.env), or interrupted before the
 #      service was touched. The service was not changed (coord.env may have
 #      been moved: that script's exit 3, recorded as pem-move-refused).
@@ -114,6 +114,24 @@
 # environment variable, and nothing of it reaches the caller: application logs
 # can hold secrets. Best-effort: it never changes the exit code, usually takes about two
 # seconds, 7 s when docker does not answer at all, and 22 s at the very most.
+#
+# HOW COORD STOPPED. coord is stopped here, before `up` replaces it, because
+# replacing a container discards how it ended. So a coord deploy, `current` and
+# the tag already running included, always restarts coord. Its deploys.log line
+# and the job log carry
+#   stopped=<n>s  how long `docker stop` took (it kills coord after 60 s);
+#                 `already` when coord was not running before this deploy
+#   exit=<code>   coord's exit code; 137 means it was killed. oom=true follows
+#                 when the kernel killed it for memory
+#   refused=<n>   on a healthy deploy: requests for coord.qontinui.io the edge
+#                 failed with 502 since the stop began, without this script's
+#                 probes. The edge holds requests for 60 s and logs nothing when
+#                 a caller gives up meanwhile, so those are not in the count
+# and UNKNOWN for whatever docker did not answer. The old container's last 500
+# log lines go to /data/prod/logs/coord-stopped-<UTC time>.XXXXXX (root only, the
+# newest 10 kept), never to the caller. All of it is best-effort: no failure
+# here keeps the new coord from being started. A compose file that does not
+# resolve is refused before the stop (exit 2).
 set -euo pipefail
 set -E   # the ERR trap below also covers functions
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -144,23 +162,29 @@ esac
 # running) -> migrated (web only: schema moved, web not yet) -> rolling (the
 # service tag switched) -> deployed (healthy; only retention left) or rollback
 # (putting the previous tag back).
-phase=pre
+phase=pre logged=0
 prev="" prev_m=""
 dc() { docker compose -f "$here/../docker-compose.yml" --env-file "$S/compose.env" "$@" >>"$LOGDIR/deploy-$svc.out" 2>&1; }
 set_tag() { printf '{"%s": "%s"}' "$1" "$2" | "$here/set-compose-env.sh" >/dev/null; }
+PROBE_AGENT=qontinui-deploy-probe   # edge_refused leaves these requests out
 healthy() {
-  local i
+  local i end=$((SECONDS + 180))
   for i in $(seq 1 36); do
+    # The edge holds a request for coord while coord is away, so there a probe
+    # costs its full 5 s and 36 of them twice the time they were chosen for.
+    if [ "$svc" = coord ] && [ "$SECONDS" -ge "$end" ]; then return 1; fi
     # Also the cancel detector: with the reader gone this write raises SIGPIPE
     # (see the header); if PIPE was ignored when this started, it fails with
     # EPIPE instead, and reader_gone acts on that.
     echo "deploy: probing $host$path ($i/36)" >&2 || reader_gone
-    curl -fsS -o /dev/null --max-time 5 -H "Host: $host" "http://127.0.0.1:8080$path" && return 0
+    curl -fsS -o /dev/null --max-time 5 -A "$PROBE_AGENT" -H "Host: $host" "http://127.0.0.1:8080$path" && return 0
     sleep 5
   done
   return 1
 }
-log() { printf '%s %s %s %s -> %s %s\n' "$(date -u +%FT%TZ)" "$svc" "$1" "${prev:-none}" "$tag" "${2:-}" >> "$LOGDIR/deploys.log"; }
+# Set by a coord deploy only (HOW COORD STOPPED above).
+stop_note="" refused="" recreate=""
+log() { printf '%s %s %s %s -> %s %s\n' "$(date -u +%FT%TZ)" "$svc" "$1" "${prev:-none}" "$tag" "${2:+$2 }$stop_note${refused:+ refused=$refused}" >> "$LOGDIR/deploys.log"; }
 
 # keep_carrier_tally: append the running web container's ws_auth_carrier counts.
 # Nothing is appended unless the whole log was read.
@@ -233,6 +257,68 @@ state={{json .State}}' "$1" 2>/dev/null)"; then
   echo "deploy: kept a record of the failed container in $f" >&2
 }
 
+# keep_stopped_coord <note>: save the stopped container's last log lines.
+keep_stopped_coord() {
+  local f p
+  f="$(umask 077; mktemp "$LOGDIR/coord-stopped-$(date -u +%Y%m%dT%H%M%SZ).XXXXXX")" || return 1
+  {
+    echo "coord ${prev:-none}, being replaced by $tag: $1"
+    docker_soon logs -t --tail 500 qontinui-prod-coord 2>&1 | tail -c 20000000
+    echo "docker logs: exit ${PIPESTATUS[0]}"
+  } >"$f" || { rm -f "$f"; return 1; }
+  # The names sort by time.
+  find "$LOGDIR" -maxdepth 1 -type f -name 'coord-stopped-*' | sort -r | tail -n +11 \
+    | while read -r p; do rm -f "$p"; done
+}
+
+# stop_coord: stop the running coord and print how it ended (HOW COORD STOPPED).
+# Call it as $(trap '' INT TERM HUP PIPE; stop_coord) || true: a subshell, so
+# that not even a fatal shell error in here can end the deploy with coord
+# stopped, and one no signal ends early: docker would finish the stop after the
+# rollback had found coord still running. It writes nothing to the caller
+# itself: a reader that is gone must be met by the script, not in here.
+stop_coord() {
+  local t0 state running="" code="" oom="" note
+  note="stopped=UNKNOWN"
+  running="$(docker_soon inspect -f '{{.State.Running}}' qontinui-prod-coord 2>/dev/null)" || running=""
+  t0="$(date +%s)"
+  if ( trap - INT TERM HUP PIPE; exec timeout -k 5 90 docker stop -t 60 qontinui-prod-coord ) >/dev/null 2>&1; then
+    # Its exit code then says nothing about this deploy's stop.
+    if [ "$running" = false ]; then note="stopped=already"; else note="stopped=$(( $(date +%s) - t0 ))s"; fi
+  fi
+  running=""
+  if state="$(docker_soon inspect -f '{{.State.Running}} {{.State.ExitCode}} {{.State.OOMKilled}}' qontinui-prod-coord 2>/dev/null)"; then
+    read -r running code oom <<<"$state"
+  fi
+  # A container that still runs reports exit code 0.
+  if [ "$running" = false ] && [ -n "$code" ]; then note="$note exit=$code"; else note="$note exit=UNKNOWN"; fi
+  if [ "$oom" = true ]; then note="$note oom=true"; fi
+  printf '%s\n' "$note"
+  ( keep_stopped_coord "$note" ) 2>/dev/null ||
+    echo "deploy: the stopped coord's log was not kept" >>"$LOGDIR/deploy-coord.out" 2>/dev/null
+}
+
+# edge_refused <epoch seconds>: how many requests for coord the edge failed with
+# 502 since then. Fails, printing nothing, when the edge's whole log was not read.
+edge_refused() {
+  local n
+  [ -n "$1" ] || return 1   # `--since ""` would count the edge's whole log
+  n="$(timeout -k 5 20 docker logs --since "$1" qontinui-prod-edge 2>&1 | python3 -I -c '
+import json, sys
+n = 0
+for line in sys.stdin.buffer:
+    try:
+        e = json.loads(line)
+        r = e["request"]
+        n += (e["logger"] == "http.log.error" and e["status"] == 502
+              and r["host"].lower().split(":")[0] == "coord.qontinui.io"
+              and r["headers"].get("User-Agent") != [sys.argv[1]])
+    except (ValueError, KeyError, TypeError, AttributeError):
+        pass
+print(n)' "$PROBE_AGENT")" || return 1
+  printf '%s\n' "$n"
+}
+
 # rollback <reason>: put the previous tag back and exit 3 (healthy) or 1.
 # Runs with every signal ignored and errexit off: it must finish.
 rollback() {
@@ -259,15 +345,18 @@ rollback() {
     exit 1
   fi
   if [ -z "$prev" ]; then
+    # An interrupt can arrive with the old coord stopped and the new one not started.
+    if [ "$svc" = coord ]; then dc up -d --no-deps ${recreate:+"$recreate"} coord; fi
     log failed-no-previous "$1"; echo "deploy: no previous $key to put back; $svc is left on $tag" >&2; exit 1
   fi
   if ! set_tag "$key" "$prev"; then
+    if [ "$svc" = coord ]; then dc up -d --no-deps ${recreate:+"$recreate"} coord; fi   # as above
     log rollback-failed "$1: could not record $key=$prev"; echo "deploy: could not record $key=$prev" >&2; exit 1
   fi
   if [ "$svc" = web ]; then
     ( keep_failed_web qontinui-prod-web "$1" ) || echo "deploy: no record kept of the failed container" >&2
   fi
-  if dc up -d --no-deps "$svc" && healthy; then
+  if dc up -d --no-deps ${recreate:+"$recreate"} "$svc" && healthy; then
     log rolled-back "$1"; echo "deploy: $svc back on $prev and healthy" >&2; exit 3
   fi
   log rollback-unhealthy "$1"; echo "deploy: $svc on $prev is not healthy either" >&2; exit 1
@@ -287,7 +376,9 @@ on_signal() {
   echo "$(date -u +%FT%TZ) deploy $svc $tag interrupted by $1 during $phase"
   case "$phase" in
     pre) log interrupted-unchanged "$1"; exit 2 ;;
-    deployed) exit 0 ;;   # deployed and healthy; only the retention tail was cut short
+    deployed)   # deployed and healthy; only the refused= count or the retention tail was cut short
+      [ "$logged" = 1 ] || log ok
+      exit 0 ;;
     migrating)
       # Whether the migration ran, failed or finished is unknown (a relayed
       # signal waits for it to return): MIGRATOR_TAG stays on the requested tag
@@ -401,14 +492,42 @@ retention() {
   return 0
 }
 
+if [ "$svc" = coord ]; then
+  # `up` resolves the same file: what it would refuse must be refused while the
+  # old coord still runs. Compose's own words can quote a secret.
+  if ! timeout -k 5 60 docker compose -f "$here/../docker-compose.yml" --env-file "$S/compose.env" config -q >/dev/null 2>&1; then
+    log compose-refused
+    echo "deploy: compose does not resolve the stack; coord not changed" >&2 || true
+    exit 2
+  fi
+  echo "deploy: stopping coord (killed after 60 s), then starting $tag" || reader_gone
+fi
+
 phase=rolling
 set_tag "$key" "$tag"
+if [ "$svc" = coord ]; then
+  # From here to `up` coord is down: nothing may end the script without a rollback.
+  # Until coord is known to be stopped, `up` must recreate it, in a rollback too:
+  # a stop docker has yet to finish would take down a container that `up` left in
+  # place because its tag did not change. Set first: a trap runs right after the stop.
+  recreate=--force-recreate
+  switched="$(date +%s)" || switched=""
+  stop_note="$(trap '' INT TERM HUP PIPE; stop_coord)" || true
+  [ -n "$stop_note" ] || stop_note="stopped=UNKNOWN exit=UNKNOWN"
+  case "$stop_note" in *exit=UNKNOWN*) ;; *) recreate="" ;; esac
+  echo "deploy: the old coord: $stop_note" || reader_gone
+fi
 # `up` failing (a bad image, a port clash) goes the same rollback way as an
 # unhealthy service: under set -e it would otherwise exit with the new tag
 # recorded, and the next boot would start it.
-if dc up -d --no-deps "$svc" && healthy; then
+if dc up -d --no-deps ${recreate:+"$recreate"} "$svc" && healthy; then
   phase=deployed
-  log ok || true; echo "deploy: $svc now $tag (was ${prev:-none})" || true
+  if [ "$svc" = coord ]; then
+    refused=UNKNOWN   # what an interrupt during the count records
+    n="$(edge_refused "$switched")" && refused="$n"
+  fi
+  log ok || true; logged=1
+  echo "deploy: $svc now $tag (was ${prev:-none})${stop_note:+; $stop_note refused=$refused}" || true
   retention || true   # in this shell: its `exec 9>&-` must release OUR lock fd
   exit 0
 fi

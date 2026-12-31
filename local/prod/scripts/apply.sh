@@ -454,7 +454,7 @@ recreate_edge() {
   if ! { exec 9<"$DEPLOY_LOCK" && flock -w 900 9; }; then
     echo "FAIL the deploy lock stayed held for 15 min"; return 1
   fi
-  local r=0 want got h i routes=("coord.qontinui.io /livez" "api.qontinui.io /api/v1/health/live")
+  local r=0 want got h i end routes=("coord.qontinui.io /livez" "api.qontinui.io /api/v1/health/live")
   # Only if it answers now: a frontend never deployed, or left broken by its first
   # deploy, must not block an edge change that coord and web need.
   if curl -fsS -o /dev/null --max-time 5 -H "Host: qontinui.io" http://127.0.0.1:8080/api/health 2>/dev/null; then
@@ -469,9 +469,11 @@ recreate_edge() {
   fi
   if [ "$r" = 0 ]; then
     for h in "${routes[@]}"; do
+      end=$((SECONDS + 180))
       for i in $(seq 1 36); do
         curl -fsS -o /dev/null --max-time 5 -H "Host: ${h% *}" "http://127.0.0.1:8080${h#* }" && break
-        [ "$i" = 36 ] && { echo "FAIL ${h% *}${h#* } did not answer through the edge"; r=1; break 2; }
+        # coord by elapsed time: the edge holds its probes (deploy.sh, healthy).
+        { [ "$i" = 36 ] || { [ "${h% *}" = coord.qontinui.io ] && [ "$SECONDS" -ge "$end" ]; }; } && { echo "FAIL ${h% *}${h#* } did not answer through the edge"; r=1; break 2; }
         sleep 5
       done
     done

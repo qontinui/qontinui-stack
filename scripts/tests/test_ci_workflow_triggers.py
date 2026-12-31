@@ -108,6 +108,8 @@ JOB_NAMES = {
     # Added by plan 2026-11-22-fetches-stop-depending-on-upstreams Phase 2:
     # the object store and its fallback pass the D7 subset on every PR.
     "s3-store-conformance": "s3 store conformance",
+    # The production edge holds coord's requests during a deploy (scripts/edge-hold-check.py).
+    "edge-hold": "edge holds coord requests",
     # Added by plan 2026-12-08-generated-worlds-rehearse-coord-data-changes-against-a-known-answer
     # (qontinui-dev-notes; the qworld integration stage):
     # the worlds suite and the six recorded coord cases on every PR. Not a required check yet.
