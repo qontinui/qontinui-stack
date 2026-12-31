@@ -114,11 +114,16 @@ services:
       # candidate walls of 2026-12-13 to 2026-12-27; the older values ended
       # candidates whose CI had not finished (plan
       # 2026-12-03-merge-ci-timeout-is-below-the-candidate-envelope-p90).
-      # coord.env still carries the older pair. Change the two together: coord
+      # coord 10800 -> 25200 (2026-12-31): coord-db-tests may run for 250 minutes
+      # and rust-ci for 240, and either can wait over two hours for a machine
+      # first. At three hours coord gave up on 21 of its own candidates in nine
+      # days, all with CI still queued or running. Five of them passed
+      # afterwards; five others already had a failed job.
+      # coord.env still carries the old map and cap. Change the two together: coord
       # drops an entry at or above the cap, and the cap keeps 25% headroom over
       # the largest entry (scripts/tests/test_prod_coord_ci_timeouts.py).
-      COORD_MERGE_CI_TIMEOUT_BY_REPO: "qontinui/qontinui-runner=15600,qontinui/qontinui-web=14400,qontinui/qontinui-claude-config=3600,qontinui/qontinui-coord=10800"
-      COORD_MERGE_CANDIDATE_CI_HARD_CAP_SECS: "19500"
+      COORD_MERGE_CI_TIMEOUT_BY_REPO: "qontinui/qontinui-runner=15600,qontinui/qontinui-web=14400,qontinui/qontinui-claude-config=3600,qontinui/qontinui-coord=25200"
+      COORD_MERGE_CANDIDATE_CI_HARD_CAP_SECS: "31500"
       # coord checks every 5 minutes which of its own switches are set but have
       # no effect. coord.env switched this check off together with the AWS
       # watchers when coord moved to Nilan. Outside ECS it makes no AWS call: it
