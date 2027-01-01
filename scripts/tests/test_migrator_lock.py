@@ -50,9 +50,10 @@ def dockerfile_violations(text: str) -> list[str]:
     # any other; one entry per command, so a chained one is seen.
     joined = re.sub(r"[ \t]+", " ", re.sub(r"\\\n", " ", text))
     joined = re.sub(r"(?m)^RUN (\[.*\]) ?$", _shell_form, joined)
-    # A trailing shell comment must not lend a command the flags it lacks.
-    commands = [re.sub(r"(?:^| )#.*", "", c).strip()
-                for c in re.split(r"(?<![<>])&&?|\|\|?|;|\n", joined)]
+    # A trailing shell comment must not lend a command the flags it lacks, and
+    # runs to the end of the line, so it goes before the line is split.
+    joined = re.sub(r"(?m)(?:^| )#.*", "", joined)
+    commands = [c.strip() for c in re.split(r"(?<![<>])&&?|\|\|?|;|\n", joined)]
     poetry = r"\bpoetry (?:(?:-C|-P|--directory|--project) \S+ |-\S+ )*"
     copy = re.search(r"^COPY qontinui-stack/migrator/poetry\.lock /app/poetry\.lock$", joined, re.MULTILINE)
     install = re.search(poetry + r"install\b", joined)
@@ -66,10 +67,14 @@ def dockerfile_violations(text: str) -> list[str]:
     lock = r"(?<![\w.-])poetry\.lock\b|\*\.lock\b|\bpoetry\.\*"
     allowed = "COPY qontinui-stack/migrator/poetry.lock /app/poetry.lock"
     out += [f"touches the lock: {c}" for c in commands if c != allowed and re.search(lock, c)]
-    # A directory copied onto /app afterwards can bring another lock with it.
+    # A directory or archive put onto /app afterwards can bring another lock.
     after = joined[copy.end():] if copy else ""
-    onto = r"(?m)^(?:COPY|ADD) .* (?:/app|\.)/?$"
-    out += [f"may overwrite the lock: {c}" for c in re.findall(onto, after)]
+    for line in re.findall(r"(?m)^(?:COPY|ADD) .*$", after):
+        *sources, target = [t for t in line.split()[1:] if not t.startswith("--")]
+        if target in ("/app", "/app/", "/app/.", ".", "./") and not all(
+            re.search(r"\.(?:ini|py|toml|sh|txt)$", s) for s in sources
+        ):
+            out.append(f"may overwrite the lock: {line}")
     pips = [c for c in commands if re.search(r"(?:\b|-m)pip[\d.]* (?:\S+ )*?install\b", c)]
     if not pips:
         out.append("no `pip install` of Poetry")
@@ -140,10 +145,19 @@ class RuleCanFailTests(unittest.TestCase):
             "COPY qontinui-web/backend/poetry.lock /app/poetry.lock",
             "COPY qontinui-web/backend/poetry.* /app/",
             "COPY qontinui-web/backend/ /app/",
+            "COPY qontinui-web/backend/ /app/.",
+            "COPY qontinui-web/backend/poetry.* /tmp/",
             "ADD backend.tar .",
         ):
             text = self.GOOD + line + "\n"
             self.assertTrue(dockerfile_violations(text), line)
+
+    def test_harmless_lines_pass(self) -> None:
+        for line in (
+            "COPY qontinui-web/backend/alembic.ini /app/",
+            "RUN pip check # keep the lock; never run poetry lock here",
+        ):
+            self.assertEqual(dockerfile_violations(self.GOOD + line + "\n"), [], line)
 
     def test_flags_in_a_trailing_comment_do_not_count(self) -> None:
         text = self.GOOD + "RUN pip install httpx # --require-hashes -r /tmp/poetry-requirements.txt\n"
