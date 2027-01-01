@@ -7,7 +7,7 @@ an unread signal never passes as healthy.
 ``[watchdog] role``: ``subscriber`` (the default; the logical-replication era)
 runs the checks of ``watchdog_subscriber.py``, ``free_space`` and the
 ``archiver`` checks. ``primary`` (production served from this host, no
-publisher) runs ``postgres``, ``free_space``, ``logical_dump`` and the
+publisher) runs ``postgres``, ``free_space``, ``logical_dump``, ``uploads_backup.repoN`` and the
 ``archiver`` checks and opens no publisher connection: the subscriber-only
 checks read RDS, which is gone.
 

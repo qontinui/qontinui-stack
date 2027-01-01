@@ -7,9 +7,10 @@
 #                                     /opt/qontinui-prod, install prod.slice, the
 #                                     stack unit, the late-unlock unit (enabled: an
 #                                     unlock after boot starts production) and the
-#                                     logical-dump timer, create
-#                                     the qontinui-prod docker network and the
-#                                     /data/prod directories. Does NOT start the
+#                                     logical-dump timer (it also copies web's
+#                                     user files off the host), install restic for
+#                                     it, create the qontinui-prod docker network
+#                                     and the /data/prod directories. Does NOT start the
 #                                     stack (the env files must exist first).
 #   install.sh --enable               install, then enable and start the stack
 #                                     and the timer
@@ -82,6 +83,7 @@ CRYPT_LINE_OLD="$VOL_MAP $VOL_IMG $VOL_KEY luks,nofail,x-systemd.requires=data.m
 # package systemd-cryptsetup, not in cryptsetup; without it nothing reads the
 # file (Nilan stayed down after the 2026-12-23 power-off).
 CRYPT_GEN=/usr/lib/systemd/system-generators/systemd-cryptsetup-generator
+RESTIC=/usr/bin/restic   # scripts/uploads-backup.sh
 UNLOCK_UNIT='systemd-cryptsetup@qontinui\x2dprod.service'
 UNLOCK_TARGET='blockdev@dev-mapper-qontinui\x2dprod.target'
 PASS_FILE=/root/qontinui-prod-luks-offline-passphrase.txt
@@ -185,6 +187,20 @@ ensure_crypttab_generator() {
   [ "$DRY" = 1 ] || [ -x "$CRYPT_GEN" ] || die "systemd-cryptsetup is installed but $CRYPT_GEN is not executable"
 }
 
+# ensure_restic: install restic when it is absent. Debian stable's own version:
+# uploads-backup.sh needs nothing newer.
+ensure_restic() {
+  [ ! -x "$RESTIC" ] || return 0
+  local apt=(env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300)
+  local get=("${apt[@]}" install -y -qq --no-install-recommends --no-remove restic)
+  say "package restic (it copies web's user files off this host)"
+  if ! run "${get[@]}"; then
+    run "${apt[@]}" update -qq || echo "install.sh: WARN apt-get update failed; retrying the install anyway" >&2
+    run "${get[@]}" || die "could not install restic: web's user files would have no copy off this host"
+  fi
+  [ "$DRY" = 1 ] || [ -x "$RESTIC" ] || die "restic is installed but $RESTIC is not executable"
+}
+
 # write_crypttab: put $CRYPT_LINE in $CRYPTTAB, replacing only the exact line
 # this script used to write. Any other line for the volume is somebody's.
 write_crypttab() {
@@ -267,6 +283,7 @@ install_all() {
   fi
   # Before the swap: a refusal here leaves $OPT as it was.
   ensure_crypttab_generator
+  ensure_restic
   write_crypttab
   say "copying the stack to $OPT"
   run rm -rf "$OPT.new"
@@ -287,6 +304,10 @@ install_all() {
   run chown -R root:root "$OPT.new"
   run chmod -R go-w "$OPT.new"
   run rm -rf "$OPT.old"
+  # web's user files, private (web runs as root in its container). Made before the
+  # swap, unlike the directories below: the new compose file will not start web
+  # without them, and a deploy or a boot can use that file from the swap on.
+  run install -d -m 0700 "$VOL_MNT/web" "$VOL_MNT/web/uploads" "$VOL_MNT/web/shared-files" "$VOL_MNT/web/user_projects"
   # The deploy lock (scripts/deploy.sh): a deploy started by CI must not find
   # its own scripts and compose file gone mid-roll.
   if [ "$DRY" = 0 ]; then
@@ -440,6 +461,9 @@ check() {
   else
     echo "INFO no compose.env yet (provide it in $VOL_MNT/secrets with every key docker-compose.yml requires; deploy.sh updates the image tags)"
   fi
+  # The script's own rows: one per repository, FAIL until the first hourly run.
+  if [ "$(id -u)" != 0 ]; then bad "uploads backup: UNKNOWN, its configuration needs root (run --check as root)"
+  elif ! "$HERE/scripts/uploads-backup.sh" --status; then bad "the off-host copies of web's user files are not all healthy (the rows above)"; fi
   if systemctl is-enabled --quiet qontinui-prod.service 2>/dev/null; then ok "qontinui-prod.service enabled"
   else echo "INFO qontinui-prod.service not enabled"; fi
   # A non-root owner anywhere in the tree could edit what root runs.

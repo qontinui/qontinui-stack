@@ -6,8 +6,8 @@
 # public.alembic_version included (about 450 MB in Dec 2026), restorable with
 # plain pg_restore and no pgBackRest. It names only what it leaves out, so a new
 # schema is in the next dump without an edit here. Keeps the newest 14 in
-# /data/prod/backups/logical. The off-machine copy is set up with pgBackRest's
-# repo (D7) and copies this directory as well.
+# /data/prod/backups/logical, on the same volume as the cluster: nothing copies
+# this directory off the machine. Off this host there is pgBackRest's copy only.
 #
 # To restore: run pg_restore as a superuser, because pg_stat_statements and
 # vector are not trusted extensions. The server needs the extension packages

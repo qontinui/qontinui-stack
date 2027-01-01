@@ -14,6 +14,14 @@
                       ``logical_dump_max_age_hours`` (26), or none at all
                       (an empty file is none), is
                       an ALERT; a directory that cannot be listed is UNKNOWN.
+* ``uploads_backup.repoN`` — primary only, per enabled repository: local/prod's
+                      uploads-backup.sh writes ``repoN.ok`` after each hourly
+                      copy of web's user files and ``repoN.checked`` after each
+                      day's prune and check, both in ``uploads_backup_dir``.
+                      Older than ``uploads_backup_max_age_hours`` (26) or
+                      ``uploads_backup_check_max_age_hours`` (50), absent, or
+                      about another target is an ALERT; a stamp that cannot be
+                      read is UNKNOWN.
 """
 
 from __future__ import annotations
@@ -25,11 +33,13 @@ import shutil
 from collections.abc import Callable
 from datetime import datetime
 
+from . import hostcfg
 from .config import Config, ConfigError
 from .pg import Psql
 from .watchdog_notices import MAX_RANK, Check, guard, unreadable
 
 LOGICAL_DUMP_DIR = "/data/prod/backups/logical"  # where local/prod/scripts/logical-dump.sh writes
+UPLOADS_BACKUP_DIR = "/data/prod/backups/uploads"  # where local/prod/scripts/uploads-backup.sh stamps
 _LOGICAL_DUMP = re.compile(r"qontinui_db-noncoord-(\d{8}T\d{6}Z)\.dump")
 
 
@@ -46,6 +56,7 @@ class HostChecks:
         checks.append(guard("free_space", self.check_free_space))
         if role == "primary":
             checks.append(guard("logical_dump", self.check_logical_dump))
+            checks.extend(self.uploads_backup_checks())
         return checks
 
     def check_postgres(self) -> Check:
@@ -81,15 +92,19 @@ class HostChecks:
         return Check("free_space", "ALERT" if free < floor else "OK", text,
                      dedupe=f"{path}: below the floor of {floor:.0f} GB", rank=band)
 
-    def check_logical_dump(self) -> Check:
-        path = (self.cfg.get("watchdog", "logical_dump_dir", fallback="") or "").strip() or LOGICAL_DUMP_DIR
-        raw = (self.cfg.get("watchdog", "logical_dump_max_age_hours", fallback="") or "").strip() or "26"
+    def _hours(self, key: str, default: str) -> float:
+        raw = (self.cfg.get("watchdog", key, fallback="") or "").strip() or default
         try:
             limit = float(raw)
         except ValueError:
             limit = math.nan
         if not math.isfinite(limit) or limit <= 0:
-            raise ConfigError(f"[watchdog] logical_dump_max_age_hours = {raw}: a finite number of hours over 0")
+            raise ConfigError(f"[watchdog] {key} = {raw}: a finite number of hours over 0")
+        return limit
+
+    def check_logical_dump(self) -> Check:
+        path = (self.cfg.get("watchdog", "logical_dump_dir", fallback="") or "").strip() or LOGICAL_DUMP_DIR
+        limit = self._hours("logical_dump_max_age_hours", "26")
         now, newest = self.clock(), None
         for name in os.listdir(path):
             m = _LOGICAL_DUMP.fullmatch(name)
@@ -106,3 +121,38 @@ class HostChecks:
         text = f"{path}: the newest logical dump is {newest[1]}, {age:.1f} h old (limit {limit:g} h)"
         # Deduped on the file, not on its age: one gap makes one notice per window.
         return Check("logical_dump", "ALERT" if age > limit else "OK", text, dedupe=newest[1])
+
+    def uploads_backup_checks(self) -> list[Check]:
+        if not self.cfg.getbool("pgbackrest", "enabled", False):
+            return []  # no targets to copy to
+        try:
+            repos = hostcfg.pgbackrest_repos(self.cfg)
+        except ConfigError as exc:
+            return [unreadable("uploads_backup", exc, "cannot list the repositories")]
+        return [guard(f"uploads_backup.repo{r.index}", lambda r=r: self.check_uploads_backup(r)) for r in repos]
+
+    def check_uploads_backup(self, repo: hostcfg.Repo) -> Check:
+        name = f"uploads_backup.repo{repo.index}"
+        path = (self.cfg.get("watchdog", "uploads_backup_dir", fallback="") or "").strip() or UPLOADS_BACKUP_DIR
+        opts = dict(repo.options)
+        # As uploads-backup.sh writes it: a stamp for another target is no stamp for this one.
+        target = f"{opts.get('sftp-host')}:{opts.get('sftp-host-port', '22')}:{repo.path.rstrip('/')}/uploads-restic"
+        for suffix, key, default, what in (
+                ("ok", "uploads_backup_max_age_hours", "26", "copied"),
+                ("checked", "uploads_backup_check_max_age_hours", "50", "pruned and checked")):
+            limit, at = self._hours(key, default), None
+            try:
+                with open(os.path.join(path, f"repo{repo.index}.{suffix}"), encoding="utf-8") as fh:
+                    stamp, about = (fh.read().splitlines() + ["", ""])[:2]
+                if about == target:
+                    at = datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%S%z").timestamp()
+            except (FileNotFoundError, ValueError):  # never written; text that is no time
+                pass
+            if at is None or at > self.clock():  # a stamp ahead of the clock proves nothing
+                return Check(name, "ALERT", f"web's user files were never {what} at {target} ({path})")
+            age = (self.clock() - at) / 3600
+            if age > limit:
+                # Deduped on the stamp, not on its age: one gap makes one notice per window.
+                return Check(name, "ALERT", f"web's user files were last {what} at {target} {age:.1f} h ago "
+                             f"(limit {limit:g} h)", dedupe=f"{suffix} {stamp}")
+        return Check(name, "OK", f"web's user files are copied and checked at {target}")

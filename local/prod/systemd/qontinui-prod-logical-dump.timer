@@ -1,5 +1,5 @@
 [Unit]
-Description=Hourly check that tonight's pg_dump of the Qontinui non-coord schemas exists
+Description=Hourly: tonight's pg_dump of the Qontinui non-coord schemas if it is owed, and the off-host copy of web's user files
 
 [Timer]
 # Hourly so a failed night is retried; logical-dump.sh dumps only when the

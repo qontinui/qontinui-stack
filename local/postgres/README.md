@@ -287,6 +287,15 @@ cluster, not a reload; see **Restarts** above) and renders `/etc/pgbackrest/pgba
   (written by `local/prod/scripts/logical-dump.sh`) is older than
   `logical_dump_max_age_hours`, or there is none. The check always runs on a
   primary, so a host without that dump reports it on every window.
+- **The off-host copy of web's user files.** With `role = primary` and pgBackRest
+  enabled, `uploads_backup.repoN` alerts when `local/prod/scripts/uploads-backup.sh`
+  has not copied `/data/prod/web` to that repository for
+  `uploads_backup_max_age_hours`, or not pruned and checked it for
+  `uploads_backup_check_max_age_hours`. It reads the script's stamps in
+  `uploads_backup_dir`; a stamp about another target counts as none. Nothing is
+  notified until this tree is installed on the production host with
+  `role = primary` and `qontinui-pg-watchdog.timer` is enabled; until then a
+  failure shows in `systemctl --failed` and `local/prod/install.sh --check` only.
 - **Archiving with one repository down.** `archive-push` pushes each WAL
   segment to every repository. With `archive-async=y` and pgBackRest 2.60.2
   or newer, a repository that errors is skipped for the rest of the run and

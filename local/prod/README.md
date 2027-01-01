@@ -16,7 +16,7 @@ history. This file covers what each remaining piece is and how to run it.
 | Piece | How it runs | Data |
 |---|---|---|
 | PostgreSQL 16 + pgvector, cluster `16/qontinui` | native, `local/postgres/install.sh`, in `prod.slice` | `/data/prod/pg` |
-| coord, web | compose project `qontinui-prod`, images `qontinui-prod-{coord,web}:<tag>` | coord's `mirrors/`, `merge-scratch/` and `coord-git/` under `/data/prod/coord` (one bind; see below); web stateless |
+| coord, web | compose project `qontinui-prod`, images `qontinui-prod-{coord,web}:<tag>` | coord's `mirrors/`, `merge-scratch/` and `coord-git/` under `/data/prod/coord` (one bind; see below); web's user files (uploads, shared files, project files) under `/data/prod/web`, copied off this host every hour (`scripts/uploads-backup.sh`) |
 | frontend (Next.js, qontinui.io) | compose profile `frontend`, started by name (`deploy.sh`, and the boot once a tag is recorded); image `qontinui-prod-frontend:<tag>`; see "The frontend" below | none |
 | migrator | compose profile `migrate`, run by `scripts/deploy.sh web` | none |
 | redis | compose, no persistence (coord's claims in db 0; web's cache, rate limits and job queue in db 1; the frontend's UI Bridge relay in db 2) | none |
@@ -70,7 +70,8 @@ one credential chain for both.
 | `scripts/move-pem-env-to-files.sh` | Nilan (deploy.sh, install.sh) | moves coord's three PEM private keys from `coord.env` into `secrets/coord-keys/` (compose file secrets); `--check` |
 | `scripts/set-compose-env.sh` | Nilan | upserts the image tags, or the tunnel token, in `compose.env` |
 | `scripts/set-pg-password.sh` | Nilan | sets the local `qontinui_user` password from `/data/prod/secrets/generated.json` |
-| `scripts/logical-dump.sh` | Nilan (timer) | one `pg_dump` a night of every schema except `coord`, so a new schema is included without an edit (due at 03:30 UTC, retried hourly until it succeeds), 14 kept |
+| `scripts/logical-dump.sh` | Nilan (timer) | one `pg_dump` a night of every schema except `coord`, so a new schema is included without an edit (due at 03:30 UTC, retried hourly until it succeeds), 14 kept on the same volume; nothing copies them off this host |
+| `scripts/uploads-backup.sh` | Nilan (the same timer) | an encrypted restic copy of `/data/prod/web` to each pgBackRest target, hourly; prune and check once a day; `--status`, `--restore`. See "Web's user files: the copy off this host" below |
 | `scripts/apply.sh` | Nilan | applies a landed commit of this repo: install, recreate every changed coord / web / frontend / edge service, verify, put the previous commit back on failure (`deploy-stack.yml` runs it) |
 | `deploy-runner/install-deploy-runner.sh` | Nilan | the four production-deploy GitHub Actions runners (coord, web, stack, frontend), each labelled with the memory classes its unit can use; `--check`, `--uninstall` |
 
@@ -438,8 +439,9 @@ it rolls without checking SERVING, and a second host's deploy runners
 (`deploy-runner/`) join the same pools as Nilan's, so
 installing them there lets an ordinary deploy start coord on it. Moving
 production to another host is a cutover of its own (stop and uninstall Nilan's
-runners and services first, then copy the database, JetStream store and object
-store); no script here does it, so plan it.
+runners and services first, then copy the database, JetStream store, object
+store, web's user files (`/data/prod/web`) and coord's own bare repos
+(`/data/prod/coord/coord-git`)); no script here does it, so plan it.
 
 **coord's git areas move onto the one `/data/prod/coord` bind** (plan
 `2026-12-18-coord-merge-scratch-and-coord-git-move-onto-the-luks-volume`).
@@ -470,6 +472,60 @@ before the deploy, with no other coord deploy in between (one that lands first
 recreates the container and the overlay copy is gone), and afterwards check each
 copied bare with `git -C <bare> fsck`: coord is live during the copy, so a push
 that lands mid-copy can leave a bare half-written.
+
+## Web's user files: the copy off this host
+
+`scripts/uploads-backup.sh` copies `/data/prod/web` every hour to a restic
+repository on each pgBackRest target (`<repoN-path>/uploads-restic`), keeping 2
+days of hourly and 35 days of daily copies. It runs in
+`qontinui-prod-logical-dump.service`, after the dump. `uploads-backup.sh
+--status` and `install.sh --check` have one row per repository: FAIL when the
+newest copy is over 26 h old or the last prune and check over 50 h. Both rows
+read FAIL after the first install until the timer has run. A failed run also
+shows in `systemctl --failed`. The watchdog's `uploads_backup.repoN` checks the
+same stamps, but tells nobody until `local/postgres` is installed here with
+`[watchdog] role = primary` and its timer is enabled.
+
+**To restore**, as root on Nilan. This never writes into the live directory:
+
+```bash
+d=$(mktemp -d /data/prod/transfer/web-restore.XXXXXX)
+/opt/qontinui-prod/local/prod/scripts/uploads-backup.sh --restore 1 "$d"   # or 2
+```
+
+`$d` then holds `uploads/`, `shared-files/` and `user_projects/` as they were at
+the newest copy. Put back what is missing with `cp -a --update=none`, then
+delete `$d`.
+
+**From another machine**, when Nilan is gone: install restic 0.18 or newer, and
+have an SSH key the target accepts and the escrowed passphrase of that
+repository (the pgBackRest one) in a root-only file.
+
+```bash
+restic -o sftp.command='ssh -i KEY -p PORT pgbackrest@HOST -s sftp' \
+  -r sftp:pgbackrest@HOST:/repo/uploads-restic --password-file PASSFILE \
+  restore latest:/data/prod/web --target DIR
+```
+
+**Changing a repository's pgBackRest passphrase** locks restic out (exit 12)
+until the new one is added. With the old and the new one each in a root-only
+file, and HOST, PORT, KEY and KNOWN_HOSTS from that repository's `repoN-sftp-*`
+lines in `pgbackrest.conf`, as root on Nilan:
+
+```bash
+restic -o sftp.command='ssh -i KEY -o UserKnownHostsFile=KNOWN_HOSTS -p PORT pgbackrest@HOST -s sftp' \
+  -r sftp:pgbackrest@HOST:/repo/uploads-restic --password-file OLD \
+  key add --new-password-file NEW
+```
+
+**"restic init exit 1" every hour** means a first run was cut off half-way
+through making the repository, so restic finds keys but no repository. Only
+while `repoN.ok` has never been written for that target: remove the key files
+there over SFTP (`rm /repo/uploads-restic/keys/*`), and the next run finishes it.
+
+**"The repository is gone"** means a target that held copies no longer has
+them. The script will not start a new one by itself. Find out why first; the
+message names the stamp to remove to start over.
 
 ## If the volume did not unlock at boot
 
