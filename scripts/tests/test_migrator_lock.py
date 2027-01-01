@@ -52,7 +52,8 @@ def dockerfile_violations(text: str) -> list[str]:
     joined = re.sub(r"(?m)^RUN (\[.*\]) ?$", _shell_form, joined)
     # A trailing shell comment must not lend a command the flags it lacks, and
     # runs to the end of the line, so it goes before the line is split.
-    joined = re.sub(r"(?m)(?:^| )#.*", "", joined)
+    quoted = r""""[^"\n]*"|'[^'\n]*'"""
+    joined = re.sub(rf"({quoted})|(?<!\S)#.*", lambda m: m[1] or "", joined)
     commands = [c.strip() for c in re.split(r"(?<![<>])&&?|\|\|?|;|\n", joined)]
     poetry = r"\bpoetry (?:(?:-C|-P|--directory|--project) \S+ |-\S+ )*"
     copy = re.search(r"^COPY qontinui-stack/migrator/poetry\.lock /app/poetry\.lock$", joined, re.MULTILINE)
@@ -162,6 +163,10 @@ class RuleCanFailTests(unittest.TestCase):
     def test_flags_in_a_trailing_comment_do_not_count(self) -> None:
         text = self.GOOD + "RUN pip install httpx # --require-hashes -r /tmp/poetry-requirements.txt\n"
         self.assertEqual(len(dockerfile_violations(text)), 1)
+
+    def test_a_quoted_hash_hides_nothing(self) -> None:
+        for command in ('echo "build #1" && pip install httpx', "echo '# x' \\\n    && rm poetry.lock"):
+            self.assertEqual(len(dockerfile_violations(self.GOOD + "RUN " + command + "\n")), 1, command)
 
     def test_exec_form_is_read(self) -> None:
         self.assertEqual(len(dockerfile_violations(self.GOOD + 'RUN ["pip", "install", "httpx"]\n')), 1)
