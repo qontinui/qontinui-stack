@@ -1561,12 +1561,13 @@ def compare(expected: Expected, observed: Observation, decl: fx.Declaration, *, 
     return v
 
 
-def mentioned_columns(decl: fx.Declaration, catalog: Catalog) -> set[tuple[str, str]]:
+def mentioned_columns(decl: fx.Declaration, catalog: Catalog, *, writes: bool = True) -> set[tuple[str, str]]:
     """Every ``(table, column)`` a declaration reads or writes: its predicates and values
     (through ``[let]`` names, ``lookup`` and relations), ``set`` targets, ``preserve`` columns,
     insert keys and maps, invariant columns, schema effects and stamps. World P re-draws every
     other non-key column (generator.perturb): a change whose result moves there depends on a
-    column its declaration never mentions."""
+    column its declaration never mentions. ``writes=False``: only what its expressions and
+    invariants read."""
     out: set[tuple[str, str]] = set()
     states = fx.table_states(decl, catalog)
 
@@ -1597,31 +1598,33 @@ def mentioned_columns(decl: fx.Declaration, catalog: Catalog) -> set[tuple[str, 
 
     for index, effect in enumerate(decl.effects):
         if isinstance(effect, fx.SchemaChange):
-            out.add((effect.table, effect.column))
-            if effect.to:
-                out.add((effect.table, effect.to))
+            out.update((effect.table, c) for c in (effect.column, effect.to) if c and writes)
             continue
         if isinstance(effect, (fx.Update, fx.Delete, fx.Preserve, fx.Refuse)):
             read(effect.where, index, effect.table)
         if isinstance(effect, fx.Update):
             for target, value in effect.set:
-                out.add((effect.table, target))
+                if writes:
+                    out.add((effect.table, target))
                 read(value, index, effect.table)
-        if isinstance(effect, fx.Preserve):
+        if isinstance(effect, fx.Preserve) and writes:
             out.update((effect.table, c) for c in effect.columns)
         if isinstance(effect, fx.Invariant):
             read(effect.check, index, effect.table)
             out.update((effect.table, c) for c in (effect.unique or ()) + (effect.acyclic or ()))
         if isinstance(effect, fx.Insert):
-            out.update((effect.table, c) for c in effect.key)
-            for row in effect.rows or ():
-                out.update((effect.table, c) for c, _ in row)
+            if writes:
+                out.update((effect.table, c) for c in effect.key)
+                for row in effect.rows or ():
+                    out.update((effect.table, c) for c, _ in row)
             if effect.source is not None:
                 read(effect.source.where, index, effect.source.table)
                 for target, value in effect.source.map:
-                    out.add((effect.table, target))
+                    if writes:
+                        out.add((effect.table, target))
                     read(value, index, effect.source.table)
-    out.update(decl.frame.stamps)
+    if writes:
+        out.update(decl.frame.stamps)
     return out
 
 

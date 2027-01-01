@@ -5,8 +5,11 @@
 # TYPE  DATABASE  USER  ADDRESS  METHOD
 
 # The unix socket: the local superuser by peer identity (the follower's admin
-# connection, the timers), everyone else by password.
+# connection, the timers), everyone else by password. The world profiler's role
+# (read-only, schema coord; local/prod/scripts/world-profile.sh) has no password:
+# only the system user of the same name is it, and only on this socket.
 local   all  postgres  peer
+local   {database}  qworld_profiler  peer
 local   all  all  scram-sha-256
 
 # D4 (re-vet 2026-10-16): coord connects with tokio-postgres NoTls, so a

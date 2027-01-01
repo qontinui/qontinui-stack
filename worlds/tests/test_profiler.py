@@ -24,17 +24,21 @@ import contextlib  # noqa: E402
 import datetime as dt  # noqa: E402
 import decimal  # noqa: E402
 import io  # noqa: E402
+import itertools  # noqa: E402
 import os  # noqa: E402
 import random  # noqa: E402
 import re  # noqa: E402
 import tempfile  # noqa: E402
+import time  # noqa: E402
 import unittest  # noqa: E402
 import uuid  # noqa: E402
+from concurrent.futures import ThreadPoolExecutor  # noqa: E402
+from fractions import Fraction  # noqa: E402
 from typing import Any, Iterator  # noqa: E402
 from unittest import mock  # noqa: E402
 
 from qworld import catalog as catalog_mod  # noqa: E402
-from qworld import pg, profile, profiler, schema  # noqa: E402
+from qworld import cli, pg, profile, profiler, schema  # noqa: E402
 from qworld.model import Catalog, Column, Json, PgText, Table  # noqa: E402
 
 CLOCK = dt.datetime(2026, 12, 1, tzinfo=dt.timezone.utc)
@@ -294,7 +298,9 @@ class RecordingPsql(pg.Psql):
         self.calls: list[tuple[str, dict[str, str]]] = []
 
     def rows(self, sql: str, db: str | None = None, settings: Any = None) -> list[list[str | None]]:
-        self.calls.append((sql, dict(settings or {})))
+        begin, end = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\n", ";\nCOMMIT;\n"
+        together = sql[len(begin):-len(end)].split(";\n") if sql.startswith(begin) and sql.endswith(end) else [sql]
+        self.calls += [(statement, dict(settings or {})) for statement in together]
         return super().rows(sql, db, settings)
 
 
@@ -454,10 +460,9 @@ class CanaryTests(_WorldCase):
         db, _world, catalog = self.canary_world("coord_alerts_subject_tenant_backfill_01")
         doc, _ = self.profile(db, catalog)
         tables = doc["tables"]
-        severity = tables["coord.alerts"]["columns"]["severity"]["freq"]
+        severity = tables["coord.alerts"]["columns"]["severity"].get("freq", {})
         withheld = {s["path"][5] for s in doc["suppressed"] if s["path"][:5] == ["tables", "coord.alerts", "columns",
                                                                                "severity", "freq"]}
-        self.assertGreaterEqual(len(severity), 2)
         self.assertEqual(set(severity) | withheld, {"info", "warning", "critical"})  # each shown or suppressed
         detail = tables["coord.alerts"]["columns"]["detail"]
         self.assertIn("gate_id", detail["json_keys"])
@@ -465,7 +470,8 @@ class CanaryTests(_WorldCase):
         self.assertIn("gate_continuation_pending", tables["coord.alerts"]["columns"]["kind"]["freq"])
         self.assertIn("out_of_domain", tables["coord.alerts"]["columns"]["kind"])
         self.assertIn("dated_prefix", tables["coord.work_units"]["columns"]["slug"]["shapes"])
-        self.assertTrue(tables["coord.alerts"]["cross"][0]["cells"])
+        crossed = [s["reason"] for s in doc["suppressed"] if s["path"][:3] == ["tables", "coord.alerts", "cross"]]
+        self.assertIn("complementary", crossed)  # 40 rows over its cells: those that could be shown give the rest away
         # a fan-out over fewer than QUANTILE_MIN_ROWS parents is withheld (review finding 12), not dropped
         fanout_withheld = {s["reason"] for s in doc["suppressed"]
                            if s["path"] == ["tables", "coord.tenant_devices", "columns", "device_id", "fanout_q"]}
@@ -596,6 +602,541 @@ class ProfilerRuleTests(_WorldCase):
         self.assertEqual(out["text"], "")
 
 
+def determined(released: list[list[int]], wanted: list[int]) -> bool:
+    """Whether ``wanted`` is a linear combination of ``released`` (exact elimination): what a reader who
+    adds and subtracts released figures can work out."""
+    pivots: list[tuple[int, list[Fraction]]] = []
+
+    def reduce(row: list[Fraction]) -> list[Fraction]:
+        for at, pivot in pivots:
+            if row[at]:
+                factor = row[at]
+                row = [x - factor * y for x, y in zip(row, pivot)]
+        return row
+
+    for vector in released:
+        row = reduce([Fraction(x) for x in vector])
+        at = next((i for i, x in enumerate(row) if x), None)
+        if at is None:
+            continue
+        row = [x / row[at] for x in row]
+        pivots[:] = [(p, [x - pr[at] * y for x, y in zip(pr, row)]) for p, pr in pivots] + [(at, row)]
+    return not any(reduce([Fraction(x) for x in wanted]))
+
+
+class GiveawayTests(unittest.TestCase):
+    """What a table releases, judged by a solver that knows nothing of ``profile.giveaways``: no figure
+    withheld on its own can be worked out from the released ones."""
+
+    #: axes of the joint table, the crosses over them, and an axis whose column also carries shapes
+    LAYOUTS = (
+        ("one partition", (4,), (), None),
+        ("shapes of one column", (5,), (), 0),
+        ("a cross and its columns' figures", (3, 2), ((0, 1),), None),
+        ("a cross of a shaped column", (4, 3), ((0, 1),), 1),
+        ("two crosses that share an axis", (3, 2, 2), ((0, 1), (0, 2)), None),
+        ("two crosses that share two axes", (2, 2, 2, 2), ((0, 1, 2), (0, 1, 3)), None),
+        ("crosses linked through a third", (2, 2, 2, 2), ((0, 1), (1, 2), (2, 3)), None),
+    )
+
+    def table(self, rng: random.Random, axes: tuple[int, ...], crosses: tuple[tuple[int, ...], ...],
+              shaped: int | None, scale: int) -> tuple[list[tuple[list[int], int, int, str | None]], list[list[int]], int, int]:
+        atoms = list(itertools.product(*(range(n) for n in axes)))
+        rows = {a: [rng.choice((0, 0, 0, 3, 10, 20, 40)) * scale if rng.random() < 0.8 else 0 for _ in range(5)] for a in atoms}
+        row: list[str] = []
+        figures: list[Any] = []
+        vectors: list[list[int]] = []
+
+        def part(pred: Any) -> tuple[int, int, int]:
+            per = [sum(rows[a][t] for a in atoms if pred(a)) for t in range(5)]
+            row.extend([str(sum(per)), str(sum(1 for n in per if n)), "0"])
+            return len(row) - 3, len(row) - 2, len(row) - 1
+
+        def add(pointer: list[Any], pred: Any, kind: str = "share") -> None:
+            whole, own = part(lambda a: True), part(pred)
+            parts = [whole, own, part(lambda a: not pred(a))] if kind == "share" else [own, whole]
+            figures.append(profiler._Figure(["tables", "t", *pointer], kind, parts))
+            vectors.append([int(bool(pred(a))) for a in atoms])
+
+        for i, n in enumerate(axes):
+            if i != shaped:
+                for v in range(n):
+                    add(["columns", f"c{i}", "freq", str(v)], lambda a, i=i, v=v: a[i] == v)
+        if shaped is not None:
+            held = [frozenset(v for v in range(axes[shaped]) if rng.random() < 0.5) for _ in range(3)]
+            for k, some in enumerate(held):
+                add(["columns", f"c{shaped}", "shapes", f"s{k}"], lambda a, some=some: a[shaped] in some)
+            add(["columns", f"c{shaped}", "shapes", "$unmatched"], lambda a: not any(a[shaped] in some for some in held))
+            for signs in itertools.product((True, False), repeat=len(held)):
+                some = frozenset(v for v in range(axes[shaped]) if all((v in h) == yes for h, yes in zip(held, signs)))
+                add(["columns", f"c{shaped}", "shapes"], lambda a, some=some: a[shaped] in some, "overlap")
+        for cross in crosses:
+            by = [f"c{i}~s" if i == shaped else f"c{i}" for i in cross]
+            for key in itertools.product(*(range(axes[i]) for i in cross)):
+                add(["cross", by, list(key)], lambda a, cross=cross, key=key: all(a[i] == k for i, k in zip(cross, key)))
+        ctx = mock.Mock(rules=profile.Rules(), suppressed=[])
+        out = profiler._Assembler(ctx)
+        total = sum(map(sum, rows.values()))
+        if total >= 5:
+            out.entry("t")["rows"] = profile.round_significant(total, 2)
+        out.figures(figures, row, True)
+        why = {profile.canonical_json(e["path"]): e["reason"] for e in ctx.suppressed}
+        judged = [(v, int(row[(f.parts[0] if f.kind == "overlap" else f.parts[1])[0]]),
+                   int(row[(f.parts[0] if f.kind == "overlap" else f.parts[1])[1]]),
+                   "overlap" if f.kind == "overlap" else why.get(profile.canonical_json(f.pointer)))
+                  for f, v in zip(figures, vectors)]
+        released = [[1] * len(atoms)] + [v for v, _, _, reason in judged if reason is None]
+        # the validator judges the finished document alike
+        self.assertEqual(profile.giveaways(profile.released_shares(out.tables),
+                                           [(e["path"], e["reason"]) for e in ctx.suppressed],
+                                           {"t": out.tables.get("t", {}).get("rows")}), [])
+        return judged, released, total, len(released) - 1
+
+    def test_no_withheld_figure_can_be_worked_out(self) -> None:
+        for name, axes, crosses, shaped in self.LAYOUTS:
+            for scale in (1, 40):
+                rng = random.Random(f"{name}/{scale}")
+                shown = tables = 0
+                with self.subTest(name, scale=scale):
+                    for _ in range(150):
+                        judged, released, total, n = self.table(rng, axes, crosses, shaped, scale)
+                        if not total:
+                            continue
+                        shown, tables = shown + n, tables + 1
+                        for vector, rows, tenants, reason in judged:
+                            if len(set(vector)) == 1 or (reason == "overlap" and not rows):
+                                continue  # every row, or none: a shape drawn so, which no reader is told
+                            alone = rows >= 5 and tenants < 3  # one or two tenants' rows
+                            few = (rows < 5 or total - rows < 5) and total < profile.MANY_ROWS and reason != "overlap"
+                            if reason is not None and (alone or few):
+                                self.assertFalse(determined(released, vector), (rows, tenants, reason, total))
+                    self.assertGreater(shown, tables // 20)  # and it does not get there by withholding everything
+
+    def released(self, figures: list[Any], row: list[str]) -> dict[str, Any]:
+        ctx = mock.Mock(rules=profile.Rules(), suppressed=[])
+        out = profiler._Assembler(ctx)
+        out.entry("t")["rows"] = profile.round_significant(int(row[0]), 2)
+        out.figures(figures, row, True)
+        return out.tables["t"]["columns"].get("c", {})
+
+    def test_a_single_tenants_label_is_not_bounded_by_the_others(self) -> None:
+        """The third review: with only the smallest label withheld beside it, one tenant's label reads as
+        0.29 to 0.31, since the one withheld with it is at most the smallest one shown."""
+        row, figures = ["2000", "5", "0"], []
+        for label, n, tenants in (("L", 600, 1), ("M", 20, 4), ("N", 40, 4), ("O", 1340, 4)):
+            at = len(row)
+            row += [str(n), str(tenants), "0", str(2000 - n), "5", "0"]
+            figures.append(profiler._Figure(["tables", "t", "columns", "c", "freq", label], "share",
+                                            [(0, 1, 2), (at, at + 1, at + 2), (at + 3, at + 4, at + 5)]))
+        self.assertEqual(self.released(figures, row), {})
+        row[4] = "4"  # four tenants' label: everything may be shown
+        self.assertEqual(set(self.released(figures, row)["freq"]), set("LMNO"))
+
+    def test_a_withheld_null_share_is_not_given_back_by_a_count_of_the_rest(self) -> None:
+        """The third review: out_of_domain over the share the labels leave is the number of non-NULL rows."""
+        base = ["tables", "t", "columns", "c"]
+        row = ["2000", "5", "0", "1600", "4", "0", "400", "1", "0", "96", "4", "0", "1504", "4", "0", "1504", "4", "0"]
+        figures = [profiler._Figure([*base, "null_frac"], "share", [(0, 1, 2), (6, 7, 8), (3, 4, 5)]),
+                   profiler._Figure([*base, "freq", "a"], "share", [(3, 4, 5), (9, 10, 11), (12, 13, 14)]),
+                   profiler._Figure([*base, "out_of_domain"], "count", [(15, 16, 17), (3, 4, 5)])]
+        self.assertEqual(self.released(figures, row), {"freq": {"a": 0.06}})
+        row[7] = "3"
+        self.assertEqual(self.released(figures, row), {"null_frac": 0.2, "freq": {"a": 0.06}, "out_of_domain": 1500})
+
+    def test_every_combination_of_shapes_is_counted_and_judged(self) -> None:
+        ctx = mock.Mock(tenants="none")
+        run = profiler._TableRun(ctx, mock.Mock())
+        shapes = [mock.Mock(**{"sql_predicate.return_value": f"p{i}"}) for i in range(3)]
+        for shape, name in zip(shapes, "abc"):
+            shape.name = name
+        profiler._compile_shapes(run, ["tables", "t", "columns", "c", "shapes"], "t.c", shapes)
+        self.assertEqual([f.kind for f in run.figures], ["share"] * 4 + ["overlap"] * 8)
+        self.assertEqual(len({f.parts[0] for f in run.figures if f.kind == "overlap"}), 8)
+
+    def test_how_many_rows_there_are_needs_tenants_behind_it_too(self) -> None:
+        out = profiler._Assembler(mock.Mock(rules=profile.Rules(), suppressed=[]))
+        parts = [(0, 1, 2), (3, 4, 5), (6, 7, 8)]
+        share = profiler._Figure(["tables", "t", "columns", "c", "null_frac"], "share", parts)
+        count = profiler._Figure(["tables", "t", "columns", "c", "out_of_domain"], "count", [parts[1], parts[0]])
+        for tenants, reason in (("2", "few_tenants"), ("3", "small_cell_of_many")):
+            row = ["5000", tenants, "0", "0", "0", "0", "5000", tenants, "0"]
+            self.assertEqual(out.verdict(share, row, True)[0], reason)
+            self.assertEqual(out.verdict(count, row, True)[0], reason)
+        self.assertEqual(out.verdict(share, row, False)[0], "small_cell_of_many")
+
+    def test_a_small_cell_of_a_large_table_takes_nothing_with_it(self) -> None:
+        rules = profile.Rules()
+        self.assertEqual(rules.share_reason(3, 999), "small_cell")
+        self.assertEqual(rules.share_reason(3, 1000), "small_cell_of_many")
+        self.assertEqual(rules.share_reason(998, 1000), "small_cell_of_many")
+        # the claim behind the threshold: a rounded share stands for more rows than a small cell holds
+        self.assertGreaterEqual(profile.MANY_ROWS * 10 ** -rules.fraction_decimals, 2 * rules.k)
+        base = ["tables", "t", "columns", "c", "freq"]
+        for reason, sets in (("small_cell", [False]), ("few_tenants", [True]), ("small_cell_of_many", [])):
+            found = profile.giveaways([[*base, "a"], [*base, "b"]], [([*base, "x"], reason)], {})
+            self.assertEqual([every for every, _ in found], sets, reason)
+        # one more cell withheld is enough beside a small one, and not beside one tenant's
+        for reason, sets in (("small_cell", []), ("few_tenants", [True])):
+            found = profile.giveaways([[*base, "a"]], [([*base, "x"], reason), ([*base, "y"], "complementary")], {})
+            self.assertEqual([every for every, _ in found], sets, reason)
+        cross = ["tables", "t", "cross", ["c", "d"], ["a", "b"]]
+        for rows, sets in ((900, 1), (1000, 0), (None, 1)):
+            self.assertEqual(len(profile.giveaways([cross], [([*base, "x"], "small_cell")], {"t": rows})), sets, rows)
+
+
+class ProductionTests(_WorldCase):
+    """profile_production, against an UNMARKED database shaped like production (a fixture's schema, canary
+    rows, the role qworld_profiler as the alembic revision creates it) through a DSN of that role."""
+
+    PASSWORD = "qworld-test-not-a-secret"
+
+    def production(self, fixture: str = "coord_alerts_subject_tenant_backfill_01", **kw: Any
+                   ) -> tuple[str, CanaryWorld, Catalog, RecordingPsql]:
+        """A canary world whose scratch mark is taken away, and a client connected as the role."""
+        db, world, catalog = self.canary_world(fixture, **kw)
+        self.psql.run(f"COMMENT ON DATABASE {pg.ident(db)} IS NULL;")
+        self.addCleanup(self.psql.run, f"COMMENT ON DATABASE {pg.ident(db)} IS {pg.lit(pg.scratch_comment(db))};")
+        self.psql.run("CREATE TABLE public.alembic_version (version_num text); "  # as production has: never read
+                      "INSERT INTO public.alembic_version VALUES ('head_01');", db)
+        role = profiler.PRODUCTION_ROLE
+        self.psql.run(f"DO $$ BEGIN IF to_regrole('{role}') IS NULL THEN CREATE ROLE {role}; END IF; END $$;\n"
+                      f"ALTER ROLE {role} LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD {pg.lit(self.PASSWORD)};")
+        self.psql.run(f"GRANT USAGE ON SCHEMA coord TO {role}; GRANT SELECT ON ALL TABLES IN SCHEMA coord TO {role};", db)
+        self.addCleanup(self.psql.run, f"DROP OWNED BY {role};", db)
+        params = pg.parse_dsn(_pg.dsn_for(__name__))
+        params.update(user=role, password=self.PASSWORD)
+        self.role_dsn = " ".join(f"{k}='{v}'" for k, v in params.items())
+        return db, world, catalog, RecordingPsql(self.role_dsn)
+
+    def run_production(self, psql: pg.Psql, db: str, ids: list[uuid.UUID], tenants: str = "qontinui_only",
+                       **kw: Any) -> tuple[dict[str, Any], str]:
+        messages: list[str] = []
+        with captured_output() as printed, mock.patch.object(profiler, "POOLED_HELD", False):
+            doc = profiler.profile_production(psql, db, patterns=self.patterns, observed_at=CLOCK, tenants=tenants,
+                                              profile_id="prod-test", tenant_ids=ids, log=messages.append, **kw)
+        return doc, printed["text"] + "\n".join(messages)
+
+    def ids(self, world: CanaryWorld, n: int) -> list[uuid.UUID]:
+        """``n`` of the world's tenants (a fixture with no coord.tenants has one per row)."""
+        found = world.keys.get("coord.tenants") or sorted({
+            row[0] for name, table in world.catalog().tables.items() if "tenant_id" in table.column_names
+            for row in self.psql.rows(f"SELECT tenant_id::text FROM {pg.qident(name)} WHERE tenant_id IS NOT NULL", world.db)})
+        return [uuid.UUID(k) for k in found[:n]] or [uuid.UUID(int=i + 1) for i in range(n)]
+
+    def test_no_canary_leaves_and_every_row_statement_names_its_tenants(self) -> None:
+        joined = 0
+        for fixture in FIXTURES:
+            db, world, catalog, psql = self.production(fixture)
+            separable = any("tenant_id" in t.column_names for t in catalog.tables.values() if t.schema == "coord")
+            for scope, n in (("qontinui_only", 1), ("pooled_all", 4)):
+                with self.subTest(fixture=fixture, scope=scope):
+                    psql.calls.clear()
+                    ids = self.ids(world, n)
+                    doc, printed = self.run_production(psql, db, ids, scope, revision="lasac_01")
+                    self.assertEqual(leaks(profile.dumps(doc) + printed, world.canaries), [])
+                    self.assertFalse([t for t in ids if str(t) in profile.dumps(doc) + printed])
+                    self.assertEqual((doc["basis"], doc["catalog"]["revision"]), ("production", "lasac_01"))
+                    self.assertEqual(doc["provenance"]["tenant_scope_sha256"],
+                                     profiler.tenant_scope_digest(str(t) for t in ids))
+                    over_rows = [sql for sql, s in psql.calls if "statement_timeout" in s and '"coord".' in sql
+                                 and "pg_relation_size" not in sql]
+                    self.assertEqual(bool(over_rows), separable)
+                    for sql in over_rows:
+                        self.assertRegex(sql, r"\b[tp]\.tenant_id IN \('")
+                    fanouts = [sql for sql in over_rows if " LEFT JOIN " in sql]
+                    for sql in fanouts:  # both sides, or a parent's count would take in other tenants' rows
+                        self.assertRegex(sql, r"ON ch\.\S+ = p\.\S+ AND ch\.tenant_id IN \('.* WHERE p\.tenant_id IN \('")
+                    joined += len(fanouts)
+                    self.assertFalse([sql for sql, _ in psql.calls if "alembic_version" in sql])
+                    self.assertFalse(any("physical" in t for t in doc["tables"].values()))
+                    if scope == "pooled_all" and fixture == FIXTURES[0]:
+                        self.assertGreater(figures(doc), 20)
+        self.assertGreater(joined, 0)
+
+    def test_an_unlisted_tenant_is_in_no_figure_and_does_not_count_toward_t(self) -> None:
+        db, world, _catalog, psql = self.production()
+        ids = self.ids(world, 4)
+        doc, _ = self.run_production(psql, db, ids[:3], "pooled_all")
+        n = int(self.psql.scalar("SELECT count(*) FROM coord.gates WHERE tenant_id IN ("
+                                 + ", ".join(pg.lit(str(t)) for t in ids[:3]) + ")", db) or 0)
+        whole = int(self.psql.scalar("SELECT count(*) FROM coord.gates", db) or 0)
+        self.assertLess(n, whole)
+        self.assertEqual(doc["tables"]["coord.gates"]["rows"], profile.Rules().round_count(n))
+        two, _ = self.run_production(psql, db, ids[:2], "pooled_all")
+        self.assertNotIn("rows", two["tables"]["coord.gates"])
+        self.assertIn({"path": ["tables", "coord.gates", "rows"], "reason": "few_tenants"}, two["suppressed"])
+
+    def test_what_no_tenant_id_separates_is_unknown(self) -> None:
+        db, world, _catalog, psql = self.production()
+        doc, _ = self.run_production(psql, db, self.ids(world, 4), "pooled_all")
+        self.assertIn({"path": ["tables", "coord.agent_sessions"], "reason": "no_tenant_column"}, doc["unknown"])
+        self.assertEqual(set(doc["tables"]["coord.agent_sessions"]), {"columns"})
+        for key in profile.PHYSICAL_KEYS:
+            self.assertIn({"path": ["tables", "coord.gates", "physical", key], "reason": "rows_outside_scope"},
+                          doc["unknown"])
+
+    def test_a_table_row_level_security_hides_is_unknown_never_empty(self) -> None:
+        db, world, _catalog, psql = self.production()
+        role = profiler.PRODUCTION_ROLE
+        ids = self.ids(world, 1)
+        self.psql.run("ALTER TABLE coord.gates ENABLE ROW LEVEL SECURITY;", db)
+        hidden = {"path": ["tables", "coord.gates"], "reason": "row_security"}
+        for policy, seen in (("", False), (f"FOR SELECT TO {role} USING (tenant_id IS NULL)", False),
+                             (f"FOR SELECT TO {role} USING (true)", True)):
+            with self.subTest(policy=policy):
+                self.psql.run("DROP POLICY IF EXISTS p ON coord.gates;"
+                              + (f"CREATE POLICY p ON coord.gates {policy};" if policy else ""), db)
+                doc, _ = self.run_production(psql, db, ids)
+                self.assertEqual("rows" in doc["tables"]["coord.gates"], seen)
+                self.assertEqual(hidden in doc["unknown"], not seen)
+        self.psql.run("CREATE POLICY narrow ON coord.gates AS RESTRICTIVE FOR SELECT USING (false);", db)
+        doc, _ = self.run_production(psql, db, ids)
+        self.assertIn(hidden, doc["unknown"])
+
+    def test_the_role_must_hold_exactly_what_the_ruling_gives(self) -> None:
+        db, world, _catalog, psql = self.production()
+        role = profiler.PRODUCTION_ROLE
+        ids = self.ids(world, 1)
+        # what the alembic revision gives, defaults for later tables included, is not too much
+        self.psql.run(f"ALTER DEFAULT PRIVILEGES IN SCHEMA coord GRANT SELECT ON TABLES TO {role};"
+                      f"GRANT CONNECT ON DATABASE {pg.ident(db)} TO {role};", db)
+        self.addCleanup(self.psql.run, f"REVOKE CONNECT ON DATABASE {pg.ident(db)} FROM {role};")
+        self.run_production(psql, db, ids)
+        with self.assertRaisesRegex(profiler.ProfilerError, "not read-only"):
+            profiler.check_production_role(psql, db, {})
+        admin = pg.Psql(_pg.dsn_for(__name__))
+        with self.assertRaisesRegex(profiler.ProfilerError, "not the role"):
+            self.run_production(admin, db, ids)
+        for give, take, why in (
+            (f"ALTER ROLE {role} BYPASSRLS;", f"ALTER ROLE {role} NOBYPASSRLS;", "BYPASSRLS"),
+            (f"GRANT pg_read_all_stats TO {role};", f"REVOKE pg_read_all_stats FROM {role};", "member of another role"),
+            (f"GRANT INSERT ON coord.gates TO {role};", f"REVOKE INSERT ON coord.gates FROM {role};", "may write"),
+            (f"GRANT UPDATE (tenant_id) ON coord.gates TO {role};", f"REVOKE UPDATE (tenant_id) ON coord.gates FROM {role};",
+             "may write"),
+            (f"GRANT CREATE ON SCHEMA coord TO {role};", f"REVOKE CREATE ON SCHEMA coord FROM {role};", "may write"),
+            (f"GRANT SELECT ON pg_catalog.pg_authid TO {role};", f"REVOKE SELECT ON pg_catalog.pg_authid FROM {role};",
+             "stored credentials"),
+            (f"GRANT SELECT ON pg_catalog.pg_statistic TO {role};",
+             f"REVOKE SELECT ON pg_catalog.pg_statistic FROM {role};", "raw planner statistics"),
+            (f"GRANT EXECUTE ON FUNCTION pg_catalog.pg_read_file(text) TO {role};",
+             f"REVOKE EXECUTE ON FUNCTION pg_catalog.pg_read_file(text) FROM {role};", "beyond SELECT"),
+            (f"GRANT SELECT ON coord.gates TO {role} WITH GRANT OPTION;",
+             f"REVOKE GRANT OPTION FOR SELECT ON coord.gates FROM {role};", "beyond SELECT"),
+            ("GRANT EXECUTE ON FUNCTION pg_catalog.pg_read_file(text) TO PUBLIC;",
+             "REVOKE EXECUTE ON FUNCTION pg_catalog.pg_read_file(text) FROM PUBLIC;", "server files"),
+            ("GRANT SELECT ON pg_catalog.pg_subscription TO PUBLIC;",
+             "REVOKE SELECT (subconninfo) ON pg_catalog.pg_subscription FROM PUBLIC;"
+             "REVOKE SELECT ON pg_catalog.pg_subscription FROM PUBLIC;", "stored credentials"),
+            ("SELECT lo_create(777); GRANT SELECT ON LARGE OBJECT 777 TO PUBLIC;", "SELECT lo_unlink(777);", "large objects"),
+            (f"CREATE SEQUENCE coord.owned; ALTER SEQUENCE coord.owned OWNER TO {role};",
+             "DROP SEQUENCE coord.owned;", "owns an object"),
+            (f"CREATE TABLE public.outside (a int); GRANT SELECT ON public.outside TO {role};",
+             "DROP TABLE public.outside;", "outside schema coord"),
+        ):
+            with self.subTest(why=why):
+                self.psql.run(give, db)
+                try:
+                    with self.assertRaisesRegex(profiler.ProfilerError, why):
+                        self.run_production(psql, db, ids)
+                finally:
+                    self.psql.run(take, db)
+
+    def test_the_cli_door_prints_the_document_and_nothing_else(self) -> None:
+        db, world, _catalog, _psql = self.production()
+        ids = [str(t) for t in self.ids(world, 4)]
+        with tempfile.TemporaryDirectory() as tmp:
+            listed = os.path.join(tmp, "tenants")
+            with open(listed, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(ids))
+            for scope, extra in (("qontinui_only", ["--qontinui-tenant", ids[0]]),
+                                 ("pooled_all", ["--tenant-file", listed, "--previous", "2026-01-01T00:00:00Z"])):
+                argv = ["profile", "--production", "--db", db, "--tenants", scope, "--revision", "head_01", *extra]
+                with self.subTest(scope=scope), mock.patch.dict(os.environ, {"QWORLD_DSN": self.role_dsn}):
+                    with captured_output() as held:
+                        refused = scope == "pooled_all" and cli.main(argv)
+                    self.assertEqual((refused, "is held" in held["text"]), (2, True) if refused else (False, False))
+                    with captured_output() as printed, mock.patch.object(profiler, "POOLED_HELD", False):
+                        code = cli.main(argv)
+                self.assertEqual(code, 0, printed["text"])
+                doc = profile.loads(printed["text"])  # stdout and stderr together are the document alone
+                self.assertEqual((doc["basis"], doc["scope"]["tenants"], doc["catalog"]["revision"]),
+                                 ("production", scope, "head_01"))
+                self.assertEqual(leaks(printed["text"], world.canaries), [])
+
+    def test_a_withheld_cell_is_not_the_rest_of_the_released_ones(self) -> None:
+        db, world, _catalog, psql = self.production()
+        ids = self.ids(world, 4)
+        one = pg.lit(str(ids[0]))
+        self.psql.run(f"""UPDATE coord.gates g SET tenant_id = s.t, verdict = s.v FROM (
+            SELECT ctid AS at, (ARRAY[{', '.join(pg.lit(str(t)) for t in ids)}])[1 + n % 4]::uuid AS t,
+                   CASE WHEN n % 4 = 0 THEN 'failed' WHEN n % 3 = 0 THEN 'cleared' ELSE 'open' END AS v
+              FROM (SELECT ctid, row_number() OVER () AS n FROM coord.gates) o) s WHERE g.ctid = s.at;""", db)
+        self.assertEqual(self.psql.scalar(f"SELECT count(DISTINCT tenant_id) FROM coord.gates WHERE verdict = 'failed' "
+                                          f"AND tenant_id = {one}", db), "1")
+        doc, _ = self.run_production(psql, db, ids, "pooled_all")
+        reasons = {e["path"][5]: e["reason"] for e in doc["suppressed"]
+                   if e["path"][:5] == ["tables", "coord.gates", "columns", "verdict", "freq"]}
+        self.assertEqual(reasons["failed"], "few_tenants")
+        self.assertEqual((reasons["cleared"], reasons["open"]), ("complementary", "complementary"))
+        self.assertNotIn("freq", doc["tables"]["coord.gates"]["columns"]["verdict"])
+        # the validator refuses the document that kept it
+        kept = profile.loads(profile.dumps(doc))
+        kept["tables"]["coord.gates"]["columns"]["verdict"]["freq"] = {"cleared": 0.25}
+        kept["suppressed"] = [e for e in kept["suppressed"] if not (e["path"][1] == "coord.gates" and e["path"][-1] == "cleared")]
+        scoped = profiler._scoped_catalog(psql_catalog(psql, db), ("coord",))
+        self.assertIn("recoverable_by_subtraction", {v.code for v in profile.validate(kept, scoped, None, self.patterns)})
+
+    def test_a_cross_and_its_columns_do_not_give_a_tenant_away(self) -> None:
+        """The second review: (operator, preamble) is freq.operator minus (operator, none), and the withheld
+        (agent, preamble), one tenant's 20 rows, is the preamble's share minus that."""
+        db, _world, catalog, psql = self.production("coord_agent_questions_audience_backfill")
+        table = catalog.tables["coord.agent_questions"]
+        ids = [uuid.UUID(int=i + 1) for i in range(4)]
+        q = pg.qident(table.qualified)
+        loose = self.psql.rows("SELECT conname FROM pg_constraint WHERE conrelid = 'coord.agent_questions'::regclass "
+                               "AND contype IN ('f', 'u')", db)
+        self.psql.run(f"ALTER TABLE {q} DISABLE TRIGGER USER;"
+                      + "".join(f"ALTER TABLE {q} DROP CONSTRAINT {pg.ident(str(name))} CASCADE;" for (name,) in loose)
+                      + f"CREATE TABLE public.keep AS SELECT * FROM {q} LIMIT 1; TRUNCATE {q} CASCADE;", db)
+        columns = [c.name for c in table.columns if not c.is_generated]
+        preamble = "Policy decision required for `pr_fix`: x"
+        for audience, question, tenants, n in (("operator", "plain x", 4, 30), ("operator", preamble, 4, 6),
+                                               ("agent", "plain x", 4, 8), ("agent", preamble, 1, 20),
+                                               ("operator", "x " + preamble, 3, 4), ("agent", "x " + preamble, 3, 4)):
+            for tenant in ids[:tenants]:
+                given = {"tenant_id": pg.lit(str(tenant)) + "::uuid", "audience": pg.lit(audience),
+                         "question": pg.lit(question), table.pk[0]: "gen_random_uuid()"}
+                self.psql.run(f"INSERT INTO {q} ({', '.join(map(pg.ident, columns))}) SELECT "
+                              + ", ".join(given.get(c, pg.ident(c)) for c in columns)
+                              + f" FROM public.keep, generate_series(1, {n});", db)
+        doc, _ = self.run_production(psql, db, ids, "pooled_all")
+        entry = doc["tables"][table.qualified]
+        self.assertEqual(entry["columns"]["audience"]["freq"], {"operator": 0.71, "agent": 0.29})  # each may be shown
+        self.assertEqual([c["by"][1] for c in entry["cross"]], ["question~escalation_agent_domain_quoted"])
+        reasons = {e["reason"] for e in doc["suppressed"] if e["path"][:3] == ["tables", table.qualified, "cross"]}
+        self.assertEqual(reasons, {"few_tenants", "complementary"})
+
+    def test_a_tables_figures_are_of_one_snapshot(self) -> None:
+        db, world, catalog, psql = self.production()
+        ids = self.ids(world, 4)
+        table = catalog.tables["coord.gates"]
+        loose = self.psql.rows("SELECT conname FROM pg_constraint WHERE conrelid = 'coord.gates'::regclass "
+                               "AND contype IN ('f', 'u')", db)
+        self.psql.run("ALTER TABLE coord.gates DISABLE TRIGGER USER;" + "".join(
+            f"ALTER TABLE coord.gates DROP CONSTRAINT {pg.ident(str(name))} CASCADE;" for (name,) in loose), db)
+        columns = [c.name for c in table.columns if not c.is_generated]
+        insert = (f"INSERT INTO coord.gates ({', '.join(map(pg.ident, columns))}) SELECT "
+                  + ", ".join("gen_random_uuid()" if c == table.pk[0] else pg.ident(c) for c in columns)
+                  + f" FROM coord.gates WHERE tenant_id = {pg.lit(str(ids[0]))} LIMIT 20;")
+        real = type(psql).rows
+
+        def rows(self_: Any, sql: str, *args: Any, **kwargs: Any) -> Any:
+            if 'FROM "coord"."gates" AS t' in sql and sql.count("SELECT") > 2 and "count(DISTINCT" in sql:
+                # another session writes while the table is being read: after its first statement
+                first, rest = sql.split(";\n", 2)[:2], sql.split(";\n", 2)[2]
+                with ThreadPoolExecutor(1) as pool:
+                    late = pool.submit(lambda: (time.sleep(0.5), self.psql.run(insert, db)))
+                    out = real(self_, ";\n".join(first) + ";\n\\! sleep 3\n" + rest, *args, **kwargs)
+                    late.result()
+                raced.append(True)
+                return out
+            return real(self_, sql, *args, **kwargs)
+
+        raced: list[bool] = []
+        with mock.patch.object(type(psql), "rows", rows):
+            doc, _ = self.run_production(psql, db, ids, "pooled_all")
+        self.assertEqual(raced, [True])
+        self.assertEqual(doc["tables"]["coord.gates"]["columns"][table.pk[0]]["distinct_frac"], 1.0)
+
+    def test_sampling_is_decided_by_the_scopes_own_rows(self) -> None:
+        db, world, _catalog, psql = self.production()
+        ids = self.ids(world, 1)
+        before, _ = self.run_production(psql, db, ids)
+        self.psql.run("UPDATE pg_catalog.pg_class SET reltuples = 5000000 WHERE oid = 'coord.gates'::regclass;", db)
+        after, _ = self.run_production(psql, db, ids)
+        self.assertEqual(before["tables"], after["tables"])
+        few, _ = self.run_production(psql, db, self.ids(world, 4), "pooled_all", sample_threshold=10, sample_target=1000)
+        self.assertTrue(few["tables"]["coord.gates"]["sampled"])
+
+    def test_every_statement_is_bounded(self) -> None:
+        db, world, _catalog, psql = self.production()
+        psql.calls.clear()
+        self.run_production(psql, db, self.ids(world, 4), "pooled_all")
+        want = {**profiler.PRODUCTION_SETTINGS, "default_transaction_read_only": "on", "statement_timeout": "60s"}
+        unbounded = [sql for sql, s in psql.calls if {k: s.get(k) for k in want} != want]
+        self.assertLessEqual(len(unbounded), 1, unbounded)  # only the look at the scratch mark
+        self.assertFalse([sql for sql in unbounded if "coord" in sql])
+        sorts = [len(re.findall(r"WITHIN GROUP|count\(DISTINCT", sql)) for sql, _ in psql.calls]
+        self.assertGreater(max(sorts), 0)
+        self.assertLessEqual(max(sorts), profiler.SORTS_PER_STATEMENT)
+        self.assertFalse([sql for sql, _ in psql.calls if "count(DISTINCT t.tenant_id)" in sql])
+
+    def test_a_reference_is_judged_inside_the_scope_and_never_through_hidden_rows(self) -> None:
+        db, world, catalog, psql = self.production()
+        ids = self.ids(world, 4)
+        role = profiler.PRODUCTION_ROLE
+        doc, _ = self.run_production(psql, db, ids, "pooled_all")
+        dangling = [sql for sql, _ in psql.calls if "NOT EXISTS" in sql and "AS h WHERE" in sql]
+        homes = {m for sql in dangling for m in re.findall(r'FROM "coord"\."(\w+)" AS h', sql)}
+        self.assertTrue(homes)
+        for sql in dangling:
+            for home, found in re.findall(r'FROM "coord"\."(\w+)" AS h WHERE (.*?)\) IS', sql):
+                if "tenant_id" in catalog.tables[f"coord.{home}"].column_names:
+                    self.assertRegex(found, r"h\.tenant_id IS NULL OR h\.tenant_id IN \('")
+        with mock.patch.object(profiler, "_hidden_tables", return_value=frozenset(f"coord.{h}" for h in homes)):
+            psql.calls.clear()
+            hidden, _ = self.run_production(psql, db, ids, "pooled_all")
+        self.assertFalse([sql for sql, _ in psql.calls if any(f'"coord"."{h}"' in sql for h in homes)])
+        self.assertTrue([u for u in hidden["unknown"] if u["path"][-1] == "dangling_frac" and u["reason"] == "row_security"])
+        parents = {m for sql in (s for s, _ in psql.calls) for m in re.findall(r'FROM "coord"\."(\w+)" AS p LEFT', sql)}
+        psql.calls.clear()
+        self.run_production(psql, db, ids, "pooled_all")
+        parents |= {m for sql, _ in psql.calls for m in re.findall(r'FROM "coord"\."(\w+)" AS p LEFT', sql)}
+        self.assertTrue(parents)
+        with mock.patch.object(profiler, "_hidden_tables", return_value=frozenset(f"coord.{p}" for p in parents)):
+            psql.calls.clear()
+            hidden, _ = self.run_production(psql, db, ids, "pooled_all")
+        self.assertFalse([sql for sql, _ in psql.calls if " AS p LEFT" in sql])
+        self.assertTrue([u for u in hidden["unknown"] if u["path"][-1] == "fanout_q" and u["reason"] == "row_security"])
+        del doc, role
+
+    def test_refused_requests(self) -> None:
+        db, world, _catalog, psql = self.production()
+        ids = self.ids(world, 3)
+        for kw, why in (({"tenants": "none"}, "tenants must be"), ({"ids": []}, "needs its tenant ids"),
+                        ({"ids": ids}, "exactly one"),
+                        ({"ids": ids, "tenants": "pooled_all", "previous": [CLOCK - dt.timedelta(days=6)]}, "7 days")):
+            with self.subTest(why=why), self.assertRaisesRegex(profiler.ProfilerError, why):
+                self.run_production(psql, db, **{"ids": ids[:1], **kw})
+        with self.assertRaises(profile.TierRefused):
+            self.run_production(psql, db, ids[:1], max_tier="B4")
+        marked = self.new_world("marked")
+        with self.assertRaisesRegex(profiler.ProfilerError, "marked world"):
+            profiler.profile_production(self.psql, marked, patterns=self.patterns, observed_at=CLOCK, tenants="qontinui_only",
+                                        profile_id="prod-test", tenant_ids=ids[:1])
+
+    def test_the_validator_refuses_what_production_may_not_say(self) -> None:
+        db, world, catalog, psql = self.production()
+        good, _ = self.run_production(psql, db, self.ids(world, 4), "pooled_all")
+        scoped = profiler._scoped_catalog(psql_catalog(psql, db), ("coord",))
+        self.assertEqual(profile.validate(good, scoped, None, self.patterns), [])
+
+        def broken(change: Any) -> set[str]:
+            doc = profile.loads(profile.dumps(good))
+            change(doc)
+            return {v.code for v in profile.validate(doc, scoped, None, self.patterns)}
+
+        self.assertIn("rows_outside_scope", broken(lambda d: d["tables"]["coord.gates"].update(physical={"heap_bytes": 10})))
+        self.assertIn("no_tenant_column", broken(lambda d: d["tables"]["coord.agent_sessions"].update(rows=40)))
+        self.assertIn("outside_the_production_scope", broken(lambda d: d["scope"].update(tenants="none")))
+        self.assertIn("missing", broken(lambda d: d["provenance"].pop("tenant_scope_sha256")))
+        self.assertIn("key_not_allowed", broken(lambda d: d.update(basis="world")))
+
+
+def psql_catalog(psql: pg.Psql, db: str) -> Catalog:
+    return catalog_mod.read_catalog(psql, db, ("coord",), read_revision=False)
+
+
 class ExactFigureTests(_WorldCase):
     """Hand-built rows with known answers: the compiled SQL means what the document says."""
 
@@ -627,9 +1168,10 @@ class ExactFigureTests(_WorldCase):
         self.assertNotIn("len_q", cols["slug"])
         self.assertEqual(cols["slug"]["distinct_frac"], 1.0)
         self.assertEqual(cols["vet_state"]["null_frac"], 0.5)
-        self.assertEqual(cols["vet_state"]["freq"], {"fresh": 0.5, "gone": 0.5})
+        self.assertEqual(cols["vet_state"]["freq"], {"gone": 0.5})  # both would say no row is out of domain
         suppressed = {tuple(map(str, s["path"])): s["reason"] for s in doc["suppressed"]}
         self.assertEqual(suppressed[("tables", "coord.work_units", "columns", "vet_state", "freq", "moved")], "small_cell")
+        self.assertEqual(suppressed[("tables", "coord.work_units", "columns", "vet_state", "freq", "fresh")], "complementary")
         self.assertEqual(suppressed[("tables", "coord.work_units", "columns", "owner_actor_key", "null_frac")], "small_cell")
         self.assertEqual(cols["title"]["null_frac"], 0.2)
         self.assertEqual(cols["created_at"]["time_of_day"], {"midnight": 0.5, "other": 0.5})

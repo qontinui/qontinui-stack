@@ -239,6 +239,15 @@ class InstallerTest(unittest.TestCase):
         self.edit(self.hba, lambda t: t.replace("local   all  all  scram-sha-256", "local   all  all  trust"))
         self.assert_check_fails("trust is forbidden")
 
+    def test_06b_the_world_profiler_is_its_system_user_on_the_socket(self):
+        # First match wins: after the all/all password line the peer line would never be reached,
+        # and the role has no password. It is for one database and never over the network.
+        with open(self.hba, encoding="utf-8") as fh:
+            rules = [line.split() for line in fh if line.strip() and not line.startswith("#")]
+        mine = [r for r in rules if "qworld_profiler" in r]
+        self.assertEqual(mine, [["local", "qontinui_db", "qworld_profiler", "peer"]])
+        self.assertLess(rules.index(mine[0]), rules.index(["local", "all", "all", "scram-sha-256"]))
+
     def test_07_listen_everywhere_fails(self):
         self.edit(self.pgconf, lambda t: t.replace("listen_addresses = '100.64.0.10'", "listen_addresses = '*'"))
         self.assert_check_fails("listen_addresses")

@@ -11,7 +11,7 @@ This module holds what every producer and consumer of a profile shares:
   the fleet has fewer than 20 tenants) and which statistic belongs to which tier;
 * :class:`Rules`: k = 5, t = 3, counts to 2 significant figures, fractions to 0.01, at least 7
   days between pooled profiles, and whether an exact zero may be shown (default: no, 0 folds into
-  "fewer than 5"). These are the boundary proposal's defaults, pending the operator's ruling;
+  "fewer than 5"). The operator ruled these on 2026-12-31 (:data:`BOUNDARY_RECORD`);
 * the reviewed pattern catalogue (:func:`load_patterns`), whose loader refuses any literal outside
   the catalogue's vocabulary;
 * :func:`validate`: every string in a document must be a schema key, a catalog table or column
@@ -38,7 +38,7 @@ import sys
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 from . import VERSION
 from . import catalog as catalog_mod
@@ -46,6 +46,9 @@ from . import classes as classes_mod
 from .model import Catalog, Column, QworldError, Table, canonical_json
 
 FORMAT = "qworld-profile/v1"
+#: The ruling a basis-production profile stands on (coord prompt document): what may leave
+#: production's boundary, and only inside these rules.
+BOUNDARY_RECORD = "decision_record/production-shape-leaves-only-as-value-free-aggregates"
 PATTERNS_FORMAT = "qworld-patterns/v1"
 PROFILER_RELEASE = f"qworld-profiler/{VERSION}"
 PRIOR_RELEASE = f"qworld-prior/{VERSION}"
@@ -59,6 +62,8 @@ TIERS = ("B0", "B1", "B2", "B2s", "B3")
 REFUSED_TIERS = {"B4": "per-tenant distributions are refused while the fleet has fewer than 20 tenants"}
 BASES = ("prior", "production", "world")
 TENANT_SCOPES = ("none", "qontinui_only", "pooled_all")
+PRODUCTION_SCOPES = ("qontinui_only", "pooled_all")
+PRODUCTION_SCHEMA = "coord"
 CLASSES = ("identifier", "categorical_code", "free_text", "timestamp", "numeric_measure", "boolean", "json",
            "digest", "external_ref", "vector", "other")
 #: Quantile points: fixed, and never 0 or 1 (a minimum or maximum is one row's value).
@@ -109,6 +114,95 @@ def bucket_quantile_rows(n: int) -> int | None:
     return QUANTILE_MIN_ROWS << ((n // QUANTILE_MIN_ROWS).bit_length() - 1)
 
 
+def _share_of_column(pointer: Sequence[Any]) -> bool:
+    """Whether the figure is a share or a count of one column's rows (not an array or a distinct count)."""
+    return (len(pointer) >= 5 and pointer[2] == "columns"
+            and pointer[4] not in QUANTILE_STATS and pointer[4] not in ("distinct_frac", "dangling_frac"))
+
+
+def giveaways(released: Iterable[Sequence[Any]], withheld: Iterable[tuple[Sequence[Any], str]],
+              rows: Mapping[str, int | None]) -> list[tuple[bool, list[Sequence[Any]]]]:
+    """The released figures that give a withheld one away, as sets of pointers: ``(True, set)`` when
+    every one of the set must be withheld too, ``(False, set)`` when one of it is enough.
+
+    - the labels of a ``freq`` with its ``out_of_domain``, a ``json_types`` and a ``time_of_day`` share
+      out a whole: with one more cell withheld, what the others leave is the sum of two. That hides a
+      cell of under k rows; how large one or two tenants' cell is, it would still bound (the one more is
+      the smallest), so beside a cell withheld as ``few_tenants`` every cell goes;
+    - ``out_of_domain`` is a count where its siblings are shares of the non-NULL rows, so with them it
+      says how many of those there are: it goes when ``null_frac`` does;
+    - the shapes of a column (or of one member of it) overlap and contain one another in ways the
+      document does not state, and a label may decide a shape: all or none;
+    - a cross, whose cells add up to its columns' own figures: all or none, and none when a figure of
+      one of its columns is withheld. (Another cross on the same column may stay: where all its cells may
+      be shown, so may their sums, and of the lost one no cell is left to subtract from them.)
+
+    A figure withheld as :data:`SMALL_OF_MANY` gives nothing away: each share is rounded to more rows
+    than the k it stands under. The same holds, against a cross, for a figure of under k rows in a table
+    of at least :data:`MANY_ROWS`. ``rows``: table -> its released rows figure."""
+    shown = list(released)
+    hidden = [(p, why) for p, why in withheld if why not in (COMPLEMENTARY, SMALL_OF_MANY)]
+    out: list[tuple[bool, list[Sequence[Any]]]] = []
+
+    def cells(kind: str, pointers: Iterable[Sequence[Any]]) -> dict[tuple[Any, ...], list[Sequence[Any]]]:
+        found: dict[tuple[Any, ...], list[Sequence[Any]]] = {}
+        for p in pointers:
+            if len(p) < 5 or p[0] != "tables" or p[2] != "columns":
+                continue
+            stat = "freq" if p[4] == "out_of_domain" else p[4]
+            if kind == "whole" and stat in ("freq", "json_types", "time_of_day"):
+                found.setdefault((*p[1:4:2], stat), []).append(p)
+            elif kind == "shapes" and stat in ("shapes", "member_shapes"):
+                found.setdefault((*p[1:4:2], *p[4:-1]), []).append(p)
+        return found
+
+    gone = [p for p, _ in hidden]
+    paired = set(cells("whole", (p for p, why in withheld if why == COMPLEMENTARY)))
+    wholes = cells("whole", gone)
+    single = cells("whole", (p for p, why in hidden if why == "few_tenants"))
+    out += [(key in single, members) for key, members in cells("whole", shown).items()
+            if key in single or (key in wholes and key not in paired)]
+    nulls = {tuple(p[1:4]) for p in gone if _share_of_column(p) and p[4] == "null_frac"}
+    out += [(True, [p]) for p in shown if _share_of_column(p) and p[4] == "out_of_domain" and tuple(p[1:4]) in nulls]
+    shapes = cells("shapes", gone)
+    out += [(True, members) for key, members in cells("shapes", shown).items()
+            if key in shapes or (key[2] == "shapes" and (*key[:2], "freq") in wholes)]
+
+    crosses: dict[tuple[str, str], list[Sequence[Any]]] = {}  # (table, by) -> its released cells
+    columns: dict[tuple[str, str], set[str]] = {}
+    for p in [*shown, *gone]:
+        if p[0] == "tables" and len(p) >= 5 and p[2] == "cross":
+            columns[(p[1], canonical_json(p[3]))] = {re.split(r"[^A-Za-z0-9_]", text, maxsplit=1)[0] for text in p[3]}
+    for p in shown:
+        if p[0] == "tables" and len(p) >= 5 and p[2] == "cross":
+            crosses.setdefault((p[1], canonical_json(p[3])), []).append(p)
+    telling = [p for p, why in hidden
+               if not (why in ("small_cell", "small_denominator") and (rows.get(p[1]) or 0) >= MANY_ROWS)]
+    bare = {(p[1], canonical_json(p[3])) for p in telling if p[2:3] == ["cross"]}
+    told = {(p[1], p[3]) for p in telling if _share_of_column(p)}
+    lost = {key for key, cols in columns.items() if key in bare or any((key[0], c) in told for c in cols)}
+    out += [(True, crosses[key]) for key in sorted(lost) if key in crosses]
+    return out
+
+
+def released_shares(tables: Mapping[str, Any]) -> Iterator[list[Any]]:
+    """The pointer of every released figure :func:`giveaways` knows."""
+    for name, entry in tables.items():
+        for cross in entry.get("cross") or ():
+            for cell in cross["cells"]:
+                yield ["tables", name, "cross", cross["by"], cell["key"]]
+        for column, stats in (entry.get("columns") or {}).items():
+            base = ["tables", name, "columns", column]
+            if "out_of_domain" in stats:
+                yield [*base, "out_of_domain"]
+            for stat in ("freq", "json_types", "time_of_day", "shapes"):
+                for label in stats.get(stat) or ():
+                    yield [*base, stat, label]
+            for key, shares in (stats.get("member_shapes") or {}).items():
+                for label in shares:
+                    yield [*base, "member_shapes", key, label]
+
+
 def is_quantile_rows(value: Any) -> bool:
     """Whether ``value`` is a released quantile-rows figure (QUANTILE_MIN_ROWS times a power of two)."""
     if isinstance(value, bool) or not isinstance(value, int) or value < QUANTILE_MIN_ROWS \
@@ -132,8 +226,19 @@ JSON_TYPES = ("array", "boolean", "null", "number", "object", "string")
 UNMATCHED = "$unmatched"  # shares key: non-null values matching none of the column's patterns
 OTHER = "$other"  # cross cell: a non-null value outside the declared domain
 
-SUPPRESS_REASONS = ("small_cell", "small_denominator", "few_tenants", "small_quantile_denominator")
-UNKNOWN_REASONS = ("timeout", "error", "sampled", "no_tenant_column", "not_applicable", "too_many_cells")
+#: withheld only because a figure it would give away is: see :func:`giveaways`
+COMPLEMENTARY = "complementary"
+#: a small cell among at least MANY_ROWS rows: a share of so many is rounded (to 0.01) to at least twice
+#: the k rows that a small cell stays under
+MANY_ROWS = 1000
+SMALL_OF_MANY = "small_cell_of_many"
+SUPPRESS_REASONS = ("small_cell", "small_denominator", "few_tenants", "small_quantile_denominator", COMPLEMENTARY,
+                    SMALL_OF_MANY)
+#: ``rows_outside_scope``: a figure of the whole relation (its size, its dead rows), which cannot be
+#: limited to the tenants a production profile may describe; ``row_security``: the table's row-level
+#: security hides rows from the profiler's role, so a count of it would be a filtered one
+UNKNOWN_REASONS = ("timeout", "error", "sampled", "no_tenant_column", "not_applicable", "too_many_cells",
+                   "rows_outside_scope", "row_security")
 
 #: Statistic -> the lowest tier that may carry it. Table-level entries are prefixed "table.".
 STAT_TIERS = {
@@ -268,8 +373,7 @@ def tier_allows(tier: str, stat: str) -> bool:
 
 @dataclass(frozen=True)
 class Rules:
-    """Disclosure rules (boundary proposal §3.4; DESIGN.md §7), the proposal's defaults pending
-    the operator's ruling.
+    """Disclosure rules (boundary proposal §3.4; DESIGN.md §7), as :data:`BOUNDARY_RECORD` rules them.
 
     * ``k``: a count below k, a fraction whose denominator is below k, and a fraction whose
       numerator or complement is a small cell (1..k-1 rows, or 0 unless ``exact_zero``) are
@@ -312,7 +416,7 @@ class Rules:
         if denominator < self.k:
             return "small_denominator"
         if self.small(numerator) or self.small(denominator - numerator):
-            return "small_cell"
+            return SMALL_OF_MANY if denominator >= MANY_ROWS else "small_cell"
         return None
 
     def tenant_reason(self, parts: Iterable[tuple[int, int, int]]) -> str | None:
@@ -1189,10 +1293,12 @@ class _Validator:
             scope = fields["scope"] if isinstance(fields["scope"], dict) else {}
             if scope.get("tenants") == "none" and basis != "prior" and tier_rank(self.tier) > tier_rank("B1"):
                 self.fail(["scope", "tenants"], "row_statistics_need_a_tenant_scope")
+            if basis == "production":
+                self.check_production(scope, fields.get("tables"), fields.get("entities"))
         if "catalog" in fields:
             self.check_catalog(fields["catalog"])
         if "provenance" in fields:
-            self.check_provenance(fields["provenance"])
+            self.check_provenance(fields["provenance"], production=basis == "production")
         if "entities" in fields:
             self.check_entities(fields["entities"])
         if "tables" in fields:
@@ -1204,7 +1310,17 @@ class _Validator:
         for listing in ("suppressed", "unknown"):
             if listing in fields:
                 self.check_listing(listing, fields[listing])
+        if not self.violations:  # the shapes are known good: read the figures against each other
+            self.check_giveaways(fields["tables"], fields["suppressed"])
         return self.violations
+
+    def check_giveaways(self, tables: Mapping[str, Any], suppressed: Sequence[Mapping[str, Any]]) -> None:
+        """Refuse the released figures that give a withheld one away (:func:`giveaways`)."""
+        rows = {name: entry.get("rows") for name, entry in tables.items()}
+        for _all, members in giveaways(released_shares(tables), [(e["path"], e["reason"]) for e in suppressed], rows):
+            for pointer in members:
+                self.fail([str(x) if isinstance(x, (str, int)) else canonical_json(x) for x in pointer],
+                          "recoverable_by_subtraction")
 
     def table_allowed(self, name: str) -> bool:
         return name in self.catalog.tables and name.split(".", 1)[0] in self.schemas
@@ -1238,6 +1354,38 @@ class _Validator:
             if self.string(["scope", "schemas", str(i)], schema, known):
                 self.schemas.add(schema)
 
+    def check_production(self, scope: Mapping[str, Any], tables: Any, entities: Any) -> None:
+        """What only a production profile must meet (:data:`BOUNDARY_RECORD`): schema coord alone, the
+        qontinui tenant or all tenants pooled, no figure of a whole relation, and none of a table
+        whose rows no tenant_id separates."""
+        if scope.get("schemas") != [PRODUCTION_SCHEMA]:
+            self.fail(["scope", "schemas"], "outside_the_production_scope")
+        if scope.get("tenants") not in PRODUCTION_SCOPES:
+            self.fail(["scope", "tenants"], "outside_the_production_scope")
+        for entity in entities if isinstance(entities, dict) else ():
+            home = self.catalog.tables.get(ENTITY_HOMES[entity][0]) if entity in ENTITY_HOMES else None
+            if entity in ENTITY_HOMES and (home is None or not has_tenant_column(home)):
+                self.fail(["entities", entity], "no_tenant_column")
+        for name, entry in (tables.items() if isinstance(tables, dict) else ()):
+            table = self.catalog.tables.get(name)
+            if table is None or not isinstance(entry, dict):
+                continue  # refused by name or by type where the table is checked
+            if "physical" in entry:
+                self.fail(["tables", name, "physical"], "rows_outside_scope")
+            columns = entry.get("columns")
+            for column, stats in columns.items() if isinstance(columns, dict) else ():
+                if not isinstance(stats, dict) or "fanout_q" not in stats or column not in table.column_names:
+                    continue
+                parent = fanout_fk(self.catalog, table, table.column(column))
+                if parent is not None and not has_tenant_column(self.catalog.tables[parent[0]]):
+                    self.fail(["tables", name, "columns", column, "fanout_q"], "no_tenant_column")
+            if has_tenant_column(table):
+                continue
+            if set(entry) - {"columns", "latent"} or any(
+                    set(stats) - {"class"} for stats in (columns.values() if isinstance(columns, dict) else ())
+                    if isinstance(stats, dict)):
+                self.fail(["tables", name], "no_tenant_column")
+
     def check_catalog(self, obj: Any) -> None:
         fields = {k: v for k, _, v in self.keys(["catalog"], obj, ("revision", "fingerprint"),
                                                 required=("revision", "fingerprint"))}
@@ -1255,8 +1403,10 @@ class _Validator:
                     and fields["fingerprint"] != expected:
                 self.fail(["catalog", "fingerprint"], "catalog_mismatch")
 
-    def check_provenance(self, obj: Any) -> None:
-        names = ("profiler", "queries_sha256", "pattern_catalog_sha256")
+    def check_provenance(self, obj: Any, production: bool = False) -> None:
+        names: tuple[str, ...] = ("profiler", "queries_sha256", "pattern_catalog_sha256")
+        if production:  # which tenants' rows the figures describe, as a digest: never an id
+            names += ("tenant_scope_sha256",)
         fields = {k: v for k, _, v in self.keys(["provenance"], obj, names, required=names)}
         if "profiler" in fields:
             self.string(["provenance", "profiler"], fields["profiler"], RELEASE_RE)
@@ -1264,6 +1414,8 @@ class _Validator:
             value = fields.get(name)
             if value is not None:
                 self.string(["provenance", name], value, DIGEST_RE)
+        if production and "tenant_scope_sha256" in fields:
+            self.string(["provenance", "tenant_scope_sha256"], fields["tenant_scope_sha256"], DIGEST_RE)
         digest = fields.get("pattern_catalog_sha256")
         if self.patterns is not None and digest is not None and digest != self.patterns.sha256:
             self.fail(["provenance", "pattern_catalog_sha256"], "pattern_catalog_mismatch")

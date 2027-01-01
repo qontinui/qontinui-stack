@@ -13,8 +13,9 @@ What a generated world adds, and where it goes:
   ``clone_release`` goes, as one string, and is repeated as an object under ``release``;
 * ``tau`` carries ``composite: true``: it is uncalibrated (no paired trial against production
   exists), so its value is null, ``n`` is 0 and there is no argmin;
-* ``beta`` carries ``measurement: "seed"`` and a ``reason``: the basis is ``twin_seed`` and the
-  value is null until a probe or a replica measures it.
+* ``beta`` carries ``measurement: "seed"``, a ``reason`` and, when measured, a ``detail``: the
+  basis is ``twin_seed`` and the value is β^seed (``fidelity.py``, equation GW-7), null when the
+  world was drawn from no production profile.
 
 Nothing here reads production; every row a record quotes as a counterexample is synthetic.
 """
@@ -24,6 +25,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import re
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -47,6 +49,15 @@ WORLD_FIELDS = ("kind", "id", "parent", "clone_release", "data_class")
 TAU_FIELDS = ("value", "state", "n", "argmin", "oracle_share")
 BETA_FIELDS = ("value", "basis")
 RESOLUTIONS = ("change_fixed", "declaration_fixed", "world_fixed", "flake", "overridden", "abandoned")
+
+
+#: the numbers a record of a production profile's world keeps (:func:`withhold_sizes`): whole blocks,
+#: and keys. None of them moves with the profile's rows.
+_KEPT_BLOCKS = ("substitution", "firewall", "declaration", "per_effect")
+_KEPT_NUMBERS = ("seed", "run", "reruns", "mutants_listed", "exit_code", "coverage", "min_per_branch")
+_KEPT_TEXT = ("server_version", "clone_release")  # an engine build holds spaces and is no sentence
+_KEPT_VALUES = ("coverage",)  # blocks whose "value" is a share of mutants
+_NUMBER = re.compile(r"(?<![\w.:/-])[+-]?\d+(?:[.,/]\d+)*(?!\w|[:/.-]\d)")  # on its own: not a part of a name, a path or a date
 
 
 class RecordError(QworldError):
@@ -103,6 +114,33 @@ def _utc(value: dt.datetime | str | None) -> str | None:
     return value.astimezone(dt.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
+def withhold_sizes(rec: dict[str, Any]) -> dict[str, Any]:
+    """The record without what gives a production profile's row counts back, when that is the profile its
+    world is drawn from (else the record as it is). The world's rows are the profile's times a scale with
+    a public default, so every count of them is one of production's: each number goes but those named in
+    ``_KEPT_BLOCKS`` and ``_KEPT_NUMBERS``, with the example rows (their ids count too) and the
+    determinism keys (a hash of the scale beside inputs the record names, so a few guesses invert it).
+    In a sentence, N stands for each number."""
+    if (rec.get("profile") or {}).get("basis") != "production":
+        return rec
+
+    def walk(node: Any, block: str) -> Any:
+        if isinstance(node, dict):
+            return {k: v if k in _KEPT_BLOCKS
+                    else ({} if isinstance(v, dict) else None) if k == "counterexamples"
+                    else None if k == "determinism_key"
+                    else v if k in _KEPT_TEXT and isinstance(v, str)
+                    else v if not isinstance(v, (dict, list)) and (k in _KEPT_NUMBERS or (k == "value" and block in _KEPT_VALUES))
+                    else walk(v, k) for k, v in node.items()}
+        if isinstance(node, list):
+            return [walk(v, block) for v in node]
+        if isinstance(node, str) and " " in node:
+            return _NUMBER.sub("N", node)
+        return node if isinstance(node, (bool, str)) else None
+
+    return {**walk(rec, ""), "sizes_withheld": "the profile is of production"}
+
+
 def world_record(world_id: str, truth_meta: Mapping[str, Any], *, created_at: dt.datetime | str,
                  ttl_at: dt.datetime | str | None = None) -> dict[str, Any]:
     """The record of one generated world, from its truth ledger's meta: the cloud_twin
@@ -121,7 +159,7 @@ def world_record(world_id: str, truth_meta: Mapping[str, Any], *, created_at: dt
     }
     if ttl_at is not None:
         event["ttl_at"] = _utc(ttl_at)
-    return {
+    return withhold_sizes({
         "format": WORLD_RECORD_FORMAT,
         "world": block,
         "lifecycle": event,
@@ -135,7 +173,7 @@ def world_record(world_id: str, truth_meta: Mapping[str, Any], *, created_at: dt
         "catalog": dict(truth_meta.get("catalog") or {}),
         "truth": {"sha256": truth_meta.get("sha256"), "rows": sum((truth_meta.get("rows") or {}).values()),
                   "determinism_key": truth_meta.get("determinism_key")},
-    }
+    })
 
 
 def _provenance(decl: fx.Declaration) -> dict[str, Any]:
@@ -194,6 +232,7 @@ def rehearsal_record(world: Mapping[str, Any], decl: fx.Declaration | None, *, s
         "firewall_status": "unknown" if firewall is None else ("ok" if firewall.get("admissible") else "violated"),
         "resolution": None,
     })
+    record = withhold_sizes(record)
     problems = validate(record)
     if problems:
         raise RecordError("; ".join(problems))
@@ -313,5 +352,5 @@ __all__ = [
     "BETA_BASES", "DATA_CLASSES", "FIREWALL_STATUSES", "REHEARSAL_RECORD_FORMAT", "RESOLUTIONS", "RecordError",
     "STRATUM", "TAU_FIELDS", "TAU_STATES", "WORLD_FIELDS", "WORLD_KINDS", "WORLD_RECORD_FORMAT",
     "WORLD_SEED_SOURCES", "BETA_FIELDS", "digest", "rehearsal_record", "release", "release_string", "resolve",
-    "seed_ref", "substitution", "validate", "world_block", "world_record", "write",
+    "seed_ref", "substitution", "validate", "withhold_sizes", "world_block", "world_record", "write",
 ]

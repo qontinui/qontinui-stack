@@ -50,6 +50,34 @@ class SkeletonTests(unittest.TestCase):
             self.assertEqual(cli.main(["profile", "--prior"]), 2)  # no catalog
         self.assertIn("--keep needs a server", err.getvalue())
 
+    def test_the_production_door_refuses_a_malformed_request(self) -> None:
+        tenant = "00000000-0000-4000-8000-000000000001"
+        base = ["profile", "--db", "coord", "--production"]
+        with tempfile.TemporaryDirectory() as tmp:
+            listed, bad = Path(tmp) / "tenants", Path(tmp) / "bad"
+            listed.write_text(f"# the operator's list\n{tenant}  # one\n", encoding="utf-8")
+            bad.write_text(f"{tenant}\nnot-a-tenant-name\n", encoding="utf-8")
+            self.assertEqual([str(t) for t in cli._tenant_file(listed)], [tenant])
+            for argv, env, why in (
+                (base + ["--tenants", "none"], {}, "for qontinui_only or pooled_all"),
+                (base + ["--observed-at", "2026-01-01T00:00:00Z"], {}, "--db now"),
+                (base + ["--tenants", "qontinui_only", "--qontinui-tenant", tenant], {}, "needs a server DSN"),
+                (base + ["--tenants", "qontinui_only"], {"QWORLD_DSN": "host=x"}, "needs --qontinui-tenant"),
+                (base + ["--qontinui-tenant", tenant], {"QWORLD_DSN": "host=x"}, "needs --tenant-file"),
+                (base + ["--tenant-file", str(bad)], {"QWORLD_DSN": "host=x"}, "line 2 of the tenant list"),
+                (["profile", "--db", "w_x_qworld", "--tenant-file", str(listed)], {"QWORLD_DSN": "host=x"},
+                 "belong to --production"),
+            ):
+                with self.subTest(argv=argv), mock.patch.dict(os.environ, env, clear=True), \
+                        contextlib.redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(cli.main(argv), 2)
+                    self.assertIn(why, err.getvalue())
+                    self.assertNotIn("not-a-tenant-name", err.getvalue())
+            for flag, value in (("--qontinui-tenant", "x"), ("--revision", "a b")):
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as caught:
+                    cli.main(base + [flag, value])
+                self.assertEqual(caught.exception.code, 2)
+
     def test_profile_prior_reproduces_the_committed_prior_and_validates(self) -> None:
         catalog_file = _pg.WORLDS / "coord" / "catalog" / "overview_09_spend_connectors.json"
         committed = _pg.WORLDS / "coord" / "profiles" / "prior.json"

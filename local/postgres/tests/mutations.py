@@ -271,6 +271,13 @@ MUTATIONS = {
         "ok = True",
         ["test_installer.InstallerTest"],
     ),
+    # The world profiler's peer line falls behind the password line, where it is never reached.
+    "profiler-peer-line-last": (
+        "templates/pg_hba.conf.tmpl",
+        "local   {database}  qworld_profiler  peer\nlocal   all  all  scram-sha-256\n",
+        "local   all  all  scram-sha-256\nlocal   {database}  qworld_profiler  peer\n",
+        ["test_installer.InstallerTest"],
+    ),
     # A4: --check stops guarding the coord source after Phase 8.
     "no-a4-guard": (
         "lib/qpg/config.py",
