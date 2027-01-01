@@ -16,7 +16,7 @@ history. This file covers what each remaining piece is and how to run it.
 | Piece | How it runs | Data |
 |---|---|---|
 | PostgreSQL 16 + pgvector, cluster `16/qontinui` | native, `local/postgres/install.sh`, in `prod.slice` | `/data/prod/pg` |
-| coord, web | compose project `qontinui-prod`, images `qontinui-prod-{coord,web}:<tag>` | coord's `mirrors/`, `merge-scratch/` and `coord-git/` under `/data/prod/coord` (one bind; see below); web stateless |
+| coord, web | compose project `qontinui-prod`, images `qontinui-prod-{coord,web}:<tag>` | coord's `mirrors/`, `merge-scratch/` and `coord-git/` under `/data/prod/coord` (one bind; see below); web's user files (uploads, shared files, project files) under `/data/prod/web`, which have no copy off this host yet |
 | frontend (Next.js, qontinui.io) | compose profile `frontend`, started by name (`deploy.sh`, and the boot once a tag is recorded); image `qontinui-prod-frontend:<tag>`; see "The frontend" below | none |
 | migrator | compose profile `migrate`, run by `scripts/deploy.sh web` | none |
 | redis | compose, no persistence (coord's claims in db 0; web's cache, rate limits and job queue in db 1; the frontend's UI Bridge relay in db 2) | none |
@@ -446,8 +446,9 @@ it rolls without checking SERVING, and a second host's deploy runners
 (`deploy-runner/`) join the same pools as Nilan's, so
 installing them there lets an ordinary deploy start coord on it. Moving
 production to another host is a cutover of its own (stop and uninstall Nilan's
-runners and services first, then copy the database, JetStream store and object
-store); no script here does it, so plan it.
+runners and services first, then copy the database, JetStream store, object
+store, web's user files (`/data/prod/web`) and coord's own bare repos
+(`/data/prod/coord/coord-git`)); no script here does it, so plan it.
 
 **coord's git areas move onto the one `/data/prod/coord` bind** (plan
 `2026-12-18-coord-merge-scratch-and-coord-git-move-onto-the-luks-volume`).

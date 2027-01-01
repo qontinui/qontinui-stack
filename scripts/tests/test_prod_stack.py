@@ -214,6 +214,25 @@ class Compose(unittest.TestCase):
             self.assertTrue(m.group(1).startswith(target.rstrip("/") + "/"),
                             f"{name}={m.group(1)} is outside the one bind {target}")
 
+    def test_web_user_files_are_on_the_encrypted_volume(self) -> None:
+        # web writes users' files to three directories beside its code: uploads/
+        # (app/services/storage/local_backend.py), shared-files/ (app/api/v1/
+        # endpoints/files_sharing.py) and user_projects/ (app/services/
+        # project_directory.py). With no bind there, each deploy replaced the
+        # container and deleted them (coord finding 14bc342b-820b-41f5-a1ee-18e26606fc80).
+        binds = re.findall(
+            r"- type: bind\n\s+source: (\S+)\n\s+target: (\S+)\n\s+bind:\n\s+create_host_path: (\S+)",
+            SERVICES["web"])
+        names = ("uploads", "shared-files", "user_projects")
+        self.assertEqual(binds, [(f"/data/prod/web/{n}", f"/app/{n}", "false") for n in names])
+        # create_host_path false refuses to start without the directories. The swap
+        # puts the new compose file live and the deploy lock is released after
+        # it, so install.sh must make them first.
+        install = (PROD / "install.sh").read_text(encoding="utf-8")
+        dirs = " ".join(f'"$VOL_MNT/web/{n}"' for n in names)
+        self.assertLess(install.index(f'\n  run install -d -m 0700 "$VOL_MNT/web" {dirs}\n'),
+                        install.index("\n  move_keys_and_swap\n"))
+
     def test_coord_private_keys_are_file_secrets_not_env(self) -> None:
         # coord findings 0f7c4890 / 6b4e87c6: an env print of the container
         # printed the three PEM keys. They are compose file secrets now, read
