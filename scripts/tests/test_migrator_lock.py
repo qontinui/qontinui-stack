@@ -37,17 +37,31 @@ def dockerfile_violations(text: str) -> list[str]:
     """What stops the image from installing exactly the two pinned lists."""
     text = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
     out: list[str] = []
-    copy = re.search(r"^COPY qontinui-stack/migrator/poetry\.lock /app/poetry\.lock$", text, re.MULTILINE)
-    install = re.search(r"\bpoetry install\b", text)
+    # Continuations joined and spacing collapsed, so a wrapped command reads like
+    # any other; one entry per command, so a chained one is seen.
+    joined = re.sub(r"[ \t]+", " ", re.sub(r"\\\n", " ", text))
+    commands = [c.strip() for c in re.split(r"(?<![<>])&&?|\|\|?|;|\n", joined)]
+    poetry = r"\bpoetry (?:(?:-C|-P|--directory|--project) \S+ |-\S+ )*"
+    copy = re.search(r"^COPY qontinui-stack/migrator/poetry\.lock /app/poetry\.lock$", joined, re.MULTILINE)
+    install = re.search(poetry + r"install\b", joined)
     if install is None:
         out.append("no `poetry install`")
     elif copy is None or copy.start() > install.start():
         out.append("poetry.lock is not copied before `poetry install`")
-    out += [f"resolves again: {c}" for c in re.findall(r"\bpoetry (?:lock|update|add)\b", text)]
-    pips = re.findall(r"\bpip3?\s+install\b[^\n]*", text)
+    resolves = poetry + r"(?:(?:self )?(?:lock|update|add|remove)|self install)\b"
+    out += [f"resolves again: {c}" for c in commands if re.search(resolves, c)]
+    drops = r"\b(?:rm|mv)\b.*(?<![\w.-])poetry\.lock\b"
+    out += [f"drops the lock: {c}" for c in commands if re.search(drops, c)]
+    pips = [c for c in commands if re.search(r"(?:\b|-m)pip[\d.]* (?:\S+ )*?install\b", c)]
     if not pips:
         out.append("no `pip install` of Poetry")
-    out += [f"unhashed: {p}" for p in pips if "--require-hashes -r /tmp/poetry-requirements.txt" not in p]
+    # Every requirements file, however `-r` is written: apart, attached or bundled.
+    files = r"(?<!\S)(?:--requirement[ =]|-[A-Za-z]*r[ =]?)(\S+)"
+    out += [
+        f"unhashed: {p}" for p in pips
+        if "--require-hashes" not in p.split()
+        or re.findall(files, p) != ["/tmp/poetry-requirements.txt"]
+    ]
     return out
 
 
@@ -89,6 +103,46 @@ class RuleCanFailTests(unittest.TestCase):
     def test_unhashed_pip_install_fails(self) -> None:
         self.assertTrue(dockerfile_violations(self.GOOD + 'RUN pip install "poetry==2.5.3"\n'))
         self.assertTrue(dockerfile_violations(self.GOOD + "RUN pip3 install httpx\n"))
+
+    def test_unhashed_pip_install_chained_onto_the_hashed_one_fails(self) -> None:
+        hashed = "--require-hashes -r /tmp/poetry-requirements.txt"
+        for joint in (" && ", "; ", " || ", " \\\n    && "):
+            text = self.GOOD.replace(hashed, hashed + joint + "pip install httpx")
+            self.assertEqual(len(dockerfile_violations(text)), 1, text)
+
+    def test_removing_the_lock_fails(self) -> None:
+        for command in ("rm poetry.lock", "rm -f /app/poetry.lock", "mv poetry.lock old.lock"):
+            text = self.GOOD.replace("poetry install", command + " && poetry install")
+            self.assertEqual(len(dockerfile_violations(text)), 1, text)
+
+    def test_a_wrapped_hashed_install_passes(self) -> None:
+        text = self.GOOD.replace("--require-hashes ", "--require-hashes \\\n      --no-deps  ")
+        self.assertEqual(dockerfile_violations(text), [])
+
+    def test_other_ways_to_write_the_good_commands_pass(self) -> None:
+        for old, new in (
+            ("-r /tmp", "-r/tmp"),
+            ("pip install ", "pip install 2>&1 "),
+            ("poetry install", "poetry --no-ansi \\\n    install"),
+        ):
+            self.assertEqual(dockerfile_violations(self.GOOD.replace(old, new)), [], new)
+
+    def test_other_spellings_fail(self) -> None:
+        for command in (
+            "rm -f \\\n    poetry.lock",
+            "pip --no-cache-dir install httpx",
+            "pip3.12 install httpx",
+            "python -mpip install httpx",
+            "pip install --require-hashes -r /tmp/poetry-requirements.txt -r /tmp/other.txt",
+            "poetry self add httpx",
+            "poetry -C /app --no-ansi update",
+            "poetry remove alembic",
+            "poetry self install",
+            "pip --timeout 60 install httpx",
+            "pip install --require-hashes -r /tmp/poetry-requirements.txt -qr/tmp/other.txt",
+        ):
+            text = self.GOOD + "RUN " + command + "\n"
+            self.assertEqual(len(dockerfile_violations(text)), 1, command)
 
     def test_resolving_again_in_the_image_fails(self) -> None:
         text = self.GOOD.replace("poetry install", "poetry lock && poetry install")
