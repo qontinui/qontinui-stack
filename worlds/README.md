@@ -489,8 +489,9 @@ so it raises no claim. With no `--scale`, such a world is kept to a few thousand
 world's rows are the profile's times a scale with a public default, so the record nulls every count
 of them, the scale and the example rows, and writes N for a number in a sentence
 (`record.withhold_sizes`): it says which outcome, which cells and which β^seed, and not how many
-rows. The world itself (`qworld build --out`) is drawn from the profile and does count: keep it with
-the profile, out of any repository. A profile outside git has no authoring session the firewall can
+rows. The world itself (`qworld build --out`) is drawn from the profile and does count, and so do the
+document and messages of `qworld probe` and the messages of a rehearsal: keep them with the profile,
+out of any repository. A profile outside git has no authoring session the firewall can
 read, so unless the caller states the inputs' sessions the rehearsal's independence is UNKNOWN.
 
 `probe.record_production` exists, but nothing in qworld calls it against a live database. It

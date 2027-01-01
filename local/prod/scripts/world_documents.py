@@ -190,6 +190,9 @@ def main(argv: list[str]) -> int:
     except Refused as exc:
         print(f"world_documents: {exc}", file=sys.stderr)
         return 2
+    except OSError as exc:
+        print(f"world_documents: {verb}: {exc}", file=sys.stderr)
+        return 2
     return 0
 
 
