@@ -80,12 +80,15 @@ def sample_doc() -> dict[str, Any]:
     alerts["kind"]["out_of_domain"] = 19
     doc["tables"]["coord.agent_questions"]["cross"] = [
         {"by": ["audience", "question~escalation_agent_domain"],
-         "cells": [{"key": ["operator", False], "share": 0.4}, {"key": ["agent", False], "share": 0.45}]},
+         "cells": [{"key": ["operator", False], "share": 0.4}, {"key": ["operator", True], "share": 0.1},
+                   {"key": ["agent", False], "share": 0.3}, {"key": ["agent", True], "share": 0.2}]},
     ]
+    alerts["severity"]["freq"] = {"info": 0.7}
     doc["suppressed"] = [
-        {"path": ["tables", "coord.alerts", "columns", "kind", "freq", "gate_continuation_pending"], "reason": "small_cell"},
-        {"path": ["tables", "coord.agent_questions", "cross", ["audience", "question~escalation_agent_domain"],
-                  ["agent", True]], "reason": "small_cell"},
+        {"path": ["tables", "coord.alerts", "columns", "severity", "freq", "critical"], "reason": "small_cell"},
+        {"path": ["tables", "coord.alerts", "columns", "severity", "freq", "warning"], "reason": "complementary"},
+        {"path": ["tables", "coord.agent_questions", "cross", ["audience", "question~escalation_agent_domain_quoted"],
+                  ["agent", True]], "reason": "small_cell_of_many"},
         {"path": ["tables", "coord.alerts", "columns", "detail", "member_shapes", "unit_id", "uuid_text_ci"],
          "reason": "few_tenants"},
         {"path": ["tables", "coord.work_units", "physical", "dead_tuples"], "reason": "small_cell"},
@@ -139,7 +142,7 @@ PLANTS: list[Plant] = [
      "key_not_allowed", True),
     ("an unknown top-level key", lambda d: d.__setitem__("note", PLANT), "key_not_allowed", True),
     ("a suppressed path component", lambda d: d["suppressed"].append(
-        {"path": ["tables", "coord.work_units", "columns", "slug", "shapes", PLANT], "reason": "small_cell"}),
+        {"path": ["tables", "coord.work_units", "columns", "slug", "shapes", PLANT], "reason": "complementary"}),
      "string_not_allowed", True),
     ("a suppressed reason", lambda d: d["suppressed"][0].__setitem__("reason", PLANT), "string_not_allowed", True),
     ("a cross cell label", lambda d: d["tables"]["coord.agent_questions"]["cross"][0]["cells"][0]["key"].__setitem__(
@@ -514,11 +517,11 @@ class ValidatorTests(unittest.TestCase):
         orphan = lambda d: title(d).pop("len_q")  # noqa: E731
         self.assertIn("quantile_rows_without_quantiles", codes(orphan))
 
-        def coarse(figures: int) -> Callable[[dict[str, Any]], None]:
+        def coarse(n: int) -> Callable[[dict[str, Any]], None]:
             """Rows 3000 under the document's own rounding: one significant figure allows up to
             3499 rows, so 3200 non-NULL rows are consistent; two allow 3050, so they are not."""
             def mutate(d: dict[str, Any]) -> None:
-                d["rules"]["count_significant_figures"] = figures
+                d["rules"]["count_significant_figures"] = n
                 d["tables"]["coord.work_units"]["rows"] = 3000
                 title(d)["len_q_rows"] = 3200
             return mutate
@@ -692,6 +695,32 @@ class ValidatorTests(unittest.TestCase):
                 doc = copy.deepcopy(self.doc)
                 mutate(doc)
                 self.assertIn(code, {v.code for v in self.violations(doc)}, name)
+
+    def test_a_lone_withheld_label_is_refused(self) -> None:
+        doc = sample_doc()
+        path = ["tables", "coord.agent_questions", "columns", "audience", "freq", "agent"]
+        doc["suppressed"] = [e for e in doc["suppressed"] if e["path"] != path] + [{"path": path, "reason": "few_tenants"}]
+        found = profile.validate(doc, sample_catalog(), None, patterns())
+        self.assertIn("recoverable_by_subtraction", {v.code for v in found})
+
+    def test_a_withheld_cell_its_partition_gives_away_is_refused(self) -> None:
+        cat, pats = sample_catalog(), patterns()
+        questions = ["tables", "coord.agent_questions"]
+        for name, path, reason, codes in (
+                ("nothing says a second label went", ["tables", "coord.alerts", "columns", "severity", "freq", "warning"],
+                 "small_cell", 1),
+                ("a cell of the cross", [*questions, "cross", ["audience", "question~escalation_agent_domain"],
+                                         ["agent", True]], "few_tenants", 1),
+                ("a cell of another cross on its column", [*questions, "cross", [
+                    "audience", "question~escalation_agent_domain_quoted"], ["agent", True]], "few_tenants", 0),
+                ("a figure of one of its columns", [*questions, "columns", "audience", "freq", "agent"], "few_tenants", 1),
+                ("a small cell of many rows", [*questions, "columns", "audience", "freq", "agent"], "small_cell_of_many", 0)):
+            with self.subTest(name):
+                doc = sample_doc()
+                doc["tables"]["coord.agent_questions"]["columns"]["audience"].pop("freq")
+                doc["suppressed"] = [e for e in doc["suppressed"] if e["path"] != path] + [{"path": path, "reason": reason}]
+                got = {v.code for v in profile.validate(doc, cat, None, pats)}
+                self.assertEqual(got, {"recoverable_by_subtraction"} if codes else set())
 
     def test_not_a_document(self) -> None:
         self.assertEqual([v.code for v in profile.validate([PLANT], self.cat, None, self.pats)], ["bad_type"])

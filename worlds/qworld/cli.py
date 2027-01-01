@@ -8,8 +8,9 @@ Verbs:
   record; with a declaration, every scenario world it needs (plants, recipes, made the scenario).
 * ``rehearse``: rehearse a declaration's change (DESIGN.md §15) and write the rehearsal record;
   the exit code is §15's (0, 2, 3, 4, 5, 6). A change with no declaration is Unverifiable (4).
-* ``profile``: profile a marked world (aggregate-only, value-free; worlds only until the
-  boundary ruling), or write the prior profile of a catalog.
+* ``profile``: profile a marked world (aggregate-only, value-free), or with ``--production``
+  production's schema coord under the boundary ruling (README "The boundary ruling"), or write the
+  prior profile of a catalog.
 * ``validate-profile``: validate a profile document (exit 1 when it has violations).
 * ``probe``: compile a declaration's probe, self-check it in the declaration's W_proceed world
   (exit 2 on a disagreement) and write the probe document with its prediction sealed.
@@ -30,6 +31,7 @@ import json
 import os
 import re
 import sys
+import uuid
 from pathlib import Path
 from typing import Any, Iterator, Sequence
 
@@ -62,12 +64,26 @@ def _server_options(p: argparse.ArgumentParser) -> None:
                                    "digest-pinned image)")
 
 
+def _uuid(text: str) -> uuid.UUID:
+    try:
+        return uuid.UUID(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("not a uuid") from None
+
+
+def _revision(text: str) -> str:
+    if not re.fullmatch(r"[a-z0-9_]{1,64}", text):
+        raise argparse.ArgumentTypeError("not an alembic revision id ([a-z0-9_], at most 64)")
+    return text
+
+
 def _world_options(p: argparse.ArgumentParser) -> None:
     from . import rehearse as rh
 
     p.add_argument("--seed", type=int, default=rh.DEFAULT_SEED, help=f"generator seed (default {rh.DEFAULT_SEED})")
-    p.add_argument("--scale", type=float, default=rh.DEFAULT_SCALE,
-                   help=f"rows per table as a share of the profile's (default {rh.DEFAULT_SCALE})")
+    p.add_argument("--scale", type=float,
+                   help=f"rows per table as a share of the profile's (default {rh.DEFAULT_SCALE}; with a production "
+                        f"profile less, so that no table of the declaration gets more than about {rh.PRODUCTION_ROWS})")
     p.add_argument("--clock", type=_clock, default=rh.DEFAULT_CLOCK,
                    help=f"the world's clock T0, an input (default {rh.DEFAULT_CLOCK.isoformat()})")
     p.add_argument("--profile", type=Path,
@@ -224,17 +240,28 @@ def _parser() -> argparse.ArgumentParser:
     _server_options(reh)
 
     prof = sub.add_parser(
-        "profile", help="profile a marked world, or write the prior profile of a catalog",
-        description="Profile a marked world with aggregate-only, value-free statistics (qworld-profile/v1; "
-                    "worlds only until the boundary ruling), or with --prior write the basis-prior profile of a "
-                    "committed catalog. The document is validated before it is written.")
+        "profile", help="profile a marked world (or, with --production, coord), or write a catalog's prior profile",
+        description="Profile a marked world with aggregate-only, value-free statistics (qworld-profile/v1), or with "
+                    "--prior write the basis-prior profile of a committed catalog. --production profiles schema "
+                    "coord of production under the boundary ruling: it runs inside production's boundary as the role "
+                    "qworld_profiler and its document never goes in a git repository (README). The document is "
+                    "validated before it is written.")
     target = prof.add_mutually_exclusive_group(required=True)
-    target.add_argument("--db", help="a marked world database on the --dsn-env server")
+    target.add_argument("--db", help="a marked world database on the --dsn-env server (with --production, "
+                                     "production's)")
     target.add_argument("--prior", action="store_true", help="the prior profile of --catalog (no database)")
     prof.add_argument("--catalog", type=Path, help="a qworld-catalog/v1 file (required with --prior)")
     prof.add_argument("--tier", default="B3", help="highest tier: B0, B1, B2, B2s or B3 (B4 is refused)")
     prof.add_argument("--tenants", default="pooled_all", choices=("pooled_all", "qontinui_only", "none"))
-    prof.add_argument("--qontinui-tenant", help="the tenant uuid for --tenants qontinui_only")
+    prof.add_argument("--qontinui-tenant", type=_uuid, help="the tenant uuid for --tenants qontinui_only")
+    prof.add_argument("--production", action="store_true",
+                      help="--db is production: the role, the scope and the rules are the ruling's (no --observed-at)")
+    prof.add_argument("--tenant-file", type=Path,
+                      help="with --production --tenants pooled_all: the operator's list, one tenant uuid per line "
+                           "(# starts a comment); a tenant not listed is in no figure")
+    prof.add_argument("--revision", type=_revision, help="with --production: the alembic revision to record")
+    prof.add_argument("--previous", type=_clock, action="append", default=[], metavar="OBSERVED_AT",
+                      help="with --production: an earlier pooled profile's observed_at (repeatable)")
     prof.add_argument("--profile-id", help="the document's profile_id")
     prof.add_argument("--observed-at", type=_clock, help="the observation instant (default now)")
     prof.add_argument("--out", type=Path, help="write the document here (default stdout)")
@@ -361,7 +388,8 @@ def _build(args: argparse.Namespace) -> int:
                 cat, profile_mod.local_classes(cat), patterns=profile_mod.load_patterns(),
                 profile_id=rh.prior_profile_id(cat.revision))
             ledger = gen.generate(gen.World(psql, db, engine), cat, classes, profile_doc, seed=args.seed,
-                                  scale=args.scale, clock=args.clock, patterns=profile_mod.load_patterns())
+                                  scale=args.scale if args.scale is not None else rh.default_scale(profile_doc),
+                                  clock=args.clock, patterns=profile_mod.load_patterns())
             ledger.write(args.out)
             _write_json(record_mod.world_record(world_id_of(db), ledger.meta, created_at=now), args.out / "world.json")
             print(f"{args.out} ({ledger.meta['sha256']})" + (f" kept as {db}" if args.keep else ""))
@@ -443,15 +471,61 @@ def _rehearse(args: argparse.Namespace) -> int:
     return result.exit_code
 
 
-def _profile(args: argparse.Namespace) -> int:
-    import uuid
+def _tenant_file(path: Path) -> list[uuid.UUID]:
+    """The tenant uuids of a list file. A line that is neither a uuid nor a comment refuses the file,
+    by its number alone."""
+    from .profiler import ProfilerError
 
+    out: list[uuid.UUID] = []
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        raise ProfilerError("the tenant list could not be read") from None
+    for number, line in enumerate(lines, 1):
+        text = line.split("#", 1)[0].strip()
+        if not text:
+            continue
+        try:
+            out.append(uuid.UUID(text))
+        except ValueError:
+            raise ProfilerError(f"line {number} of the tenant list is not a uuid") from None
+    return out
+
+
+def _profile(args: argparse.Namespace) -> int:
     from . import profile as profile_mod
     from . import profiler
     from .pg import Psql
 
     patterns = profile_mod.load_patterns()
-    if args.prior:
+    if not args.production and (args.tenant_file or args.revision or args.previous):
+        print("qworld profile: --tenant-file, --revision and --previous belong to --production", file=sys.stderr)
+        return EXIT_USAGE
+    if args.production:
+        if args.prior or args.observed_at is not None or args.image or args.tenants == "none":
+            print("qworld profile: --production profiles --db now, for qontinui_only or pooled_all", file=sys.stderr)
+            return EXIT_USAGE
+        dsn = os.environ.get(args.dsn_env)
+        if not dsn:
+            print(f"qworld profile: --production needs a server DSN in ${args.dsn_env}", file=sys.stderr)
+            return EXIT_USAGE
+        if args.tenants == "pooled_all":
+            if args.tenant_file is None or args.qontinui_tenant is not None:
+                print("qworld profile: --production --tenants pooled_all needs --tenant-file alone", file=sys.stderr)
+                return EXIT_USAGE
+            tenant_ids = _tenant_file(args.tenant_file)
+        elif args.qontinui_tenant is None or args.tenant_file is not None:
+            print("qworld profile: --production --tenants qontinui_only needs --qontinui-tenant alone", file=sys.stderr)
+            return EXIT_USAGE
+        else:
+            tenant_ids = [args.qontinui_tenant]
+        doc = profiler.profile_production(
+            Psql(dsn, timeout=3600), args.db, patterns=patterns,  # statement_timeout bounds each statement
+            observed_at=dt.datetime.now(dt.timezone.utc).replace(microsecond=0),
+            profile_id=args.profile_id or "production-" + args.tenants.replace("_", "-"), tenants=args.tenants,
+            tenant_ids=tenant_ids,
+            revision=args.revision, max_tier=args.tier, previous=args.previous)
+    elif args.prior:
         if args.catalog is None:
             print("qworld profile: --prior needs --catalog", file=sys.stderr)
             return EXIT_USAGE
@@ -470,13 +544,12 @@ def _profile(args: argparse.Namespace) -> int:
             print(f"qworld profile: --db needs a server DSN in ${args.dsn_env}", file=sys.stderr)
             return EXIT_USAGE
         psql = Psql(dsn)
-        psql.check_scratch(args.db)  # worlds only, until the operator rules on the boundary proposal
+        psql.check_scratch(args.db)  # a world; production has its own door above (--production)
         observed = args.observed_at or dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
-        tenant = uuid.UUID(args.qontinui_tenant) if args.qontinui_tenant else None
         # profile_database validates the document before it returns (ProfileRefused otherwise)
         doc = profiler.profile_database(psql, args.db, None, patterns=patterns, observed_at=observed,
                                         profile_id=args.profile_id or "world-profile", max_tier=args.tier,
-                                        tenants=args.tenants, qontinui_tenant=tenant)
+                                        tenants=args.tenants, qontinui_tenant=args.qontinui_tenant)
     text = profile_mod.dumps(doc)
     if args.out:
         args.out.write_text(text, encoding="utf-8")

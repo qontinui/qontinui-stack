@@ -28,7 +28,7 @@ META = {
     "generator_release": GENERATOR_RELEASE, "seed": 7, "scale": 0.2, "clock": {"$ts": "2026-01-01T00:00:00.000000+00:00"},
     "profile": {"id": "prior-coord", "digest": DIGEST, "basis": "prior"},
     "catalog": {"fingerprint": "sha256:" + "cd" * 32, "revision": "base_01"},
-    "engine": {"image": "pgvector/pgvector:pg16", "image_digest": "sha256:" + "ef" * 32, "server_version": "16.16"},
+    "engine": {"image": "pgvector/pgvector:pg16", "image_digest": "sha256:" + "ef" * 32, "server_version": "16.16 (Debian 16.16-1.pgdg13+1)"},
     "rows": {"coord.items": 12, "coord.log": 4}, "sha256": "sha256:" + "12" * 32, "determinism_key": "sha256:" + "34" * 32,
 }
 BODY = '''
@@ -99,6 +99,21 @@ class WorldRecordTests(unittest.TestCase):
             mutate(doc)
             problems = record.validate(doc)
             self.assertTrue(any(want in p for p in problems), f"{want!r} not in {problems}")
+
+    def test_a_production_profiles_world_is_recorded_without_its_counts(self) -> None:
+        self.assertEqual(record.withhold_sizes(world()), world())
+        rec = record.world_record("w_demo", {**META, "profile": {**META["profile"], "basis": "production"}}, created_at=CREATED)
+        self.assertEqual((rec["scale"], rec["truth"]["rows"], rec["truth"]["determinism_key"]), (None, None, None))
+        self.assertEqual((rec["seed"], rec["truth"]["sha256"]), (world()["seed"], world()["truth"]["sha256"]))
+        self.assertEqual((rec["release"], rec["world"], rec["lifecycle"]),
+                         (world()["release"], world()["world"], world()["lifecycle"]))
+        self.assertEqual(record.validate(rec), [])
+        examples = {"scenarios": [{"run": 1, "verdict": {"cells": {"matched": 318}, "counterexamples": {"missed": [{"id": 7}]}}}]}
+        said = ["derived table coord.x2 changed (+9600 rows)", "17 row(s) of 48000 match", "3 stamp cell(s), 0.5 of 17/200", "row 7 at 2026-01-01T00:00:00Z", "3.12"]
+        self.assertEqual(record.withhold_sizes({**rec, "caps": said})["caps"],
+                         ["derived table coord.x2 changed (N rows)", "N row(s) of N match", "N stamp cell(s), N of N", "row N at 2026-01-01T00:00:00Z", "3.12"])
+        self.assertEqual(record.withhold_sizes({**rec, **examples})["scenarios"],
+                         [{"run": 1, "verdict": {"cells": {"matched": None}, "counterexamples": {}}}])
 
     def test_a_naive_timestamp_is_refused(self) -> None:
         with self.assertRaises(record.RecordError):
@@ -382,7 +397,7 @@ class CloudTwinAlignmentTests(unittest.TestCase):
         self.assertLessEqual(set(doc["world"]), set(_rust_struct(self.source, "World")))
         self.assertLessEqual(set(doc["lifecycle"]), set(_rust_struct(self.source, "WorldLifecycleEvent")))
         self.assertLessEqual(set(doc["substitution"]["tau"]) - {"composite"}, set(_rust_struct(self.source, "Tau")))
-        self.assertLessEqual(set(doc["substitution"]["beta"]) - {"measurement", "reason"},
+        self.assertLessEqual(set(doc["substitution"]["beta"]) - {"measurement", "reason", "detail"},
                              set(_rust_struct(self.source, "Beta")))
 
 

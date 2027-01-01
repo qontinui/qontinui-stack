@@ -432,10 +432,11 @@ This directory is PUBLIC (AGPL-3.0-or-later with a CLA). The following never go 
 
 - Nothing read from production: no row, value, count or profile of a production database, and no
   probe result.
-  - A profile computed by the profiler is of a **world**.
-  - The profiler runs only against marked worlds until the boundary ruling below.
-  - Probes run only in worlds. qworld itself connects to nothing but a marked world. A rehearsed
-    file is another matter (see "A rehearsed file is executed code").
+  - A profile of production is allowed to exist (see "The boundary ruling" below), but its body
+    never goes in any git repository.
+  - Probes run only in worlds. qworld itself connects to nothing but a marked world, except through
+    `profile --production`. A rehearsed file is another matter (see "A rehearsed file is executed
+    code").
 - No credential. A DSN travels in an environment variable (`--dsn-env`), and a password reaches
   psql only through `PGPASSWORD` in a child environment, never an argv.
 - Nothing a case needs beyond what coord's public migrations already state.
@@ -447,18 +448,50 @@ This directory is PUBLIC (AGPL-3.0-or-later with a CLA). The following never go 
 Generated artefacts are written outside the repository, wherever you point `--out` or `--record`:
 truth ledgers, world and rehearsal records, and probe documents.
 
-## The boundary ruling (pending)
+## The boundary ruling
 
-Running the aggregate-only profiler or a probe against **production** is proposed but not
-decided. The proposal is qontinui-dev-notes
-`investigation-results/2026-12-08-generated-worlds-for-coord-data/design/boundary-proposal.md`
-(DESIGN.md §7–§8): tiers B0–B3 with B4 refused, k = 5, t = 3, two significant figures, fractions
-to 0.01, and seven days between pooled profiles.
-Until the operator rules on it:
+The operator ruled on what may leave production: value-free aggregates only, computed inside
+production's boundary by the compiler in this directory. The ruling is coord's
+`decision_record/production-shape-leaves-only-as-value-free-aggregates`; read it there, it governs
+over this summary. It allows tiers B0–B3 (B4 is refused), with k = 5, t = 3, two significant
+figures, fractions to 0.01, and seven days between pooled profiles.
 
-- every profile is basis `prior` or `world`;
-- `profiler.profile_database` and `probe` refuse any database that is not a marked world;
-- the probe document's prediction is sealed from the world and holds no production count.
+`python3 -m qworld profile --production` is the one door to a production database, and
+`local/prod/scripts/world-profile.sh` is how it is run: on the production host, from a landed
+commit, in the image of `image/Dockerfile`, after the canary tests have passed in that image. The
+profiler refuses to run unless:
+
+- it is connected as the role `qworld_profiler`, which may read schema `coord` and nothing else, may
+  write nothing, owns nothing, holds no other grant, belongs to no other role and cannot bypass
+  row-level security;
+- the session is read-only;
+- its scope is `qontinui_only`, one tenant. The ruling also allows `pooled_all` (the tenants on the
+  operator's list; a tenant not listed is in no figure and does not count toward t). It is held
+  (`profiler.POOLED_HELD`), because a pooled document can still tell what one tenant's figure is: two
+  crosses on one column leave a remainder that is not judged; the reason a figure is withheld for,
+  and the rows a quantile array stands on, bound it.
+
+What it cannot separate by tenant or see whole is UNKNOWN, with the reason in the document: a table
+with no `tenant_id`, a table's physical size, a table whose row-level security hides rows from the
+role. No withheld share is the sum or difference of released ones (`profile.giveaways`; the
+validator refuses a document where one is). Beside a label of under 5 rows the smallest releasable
+one is withheld too; beside a label of fewer than 3 tenants, every label; a column's shapes go all
+together, and so does a cross, also when a figure of one of its columns is withheld; `out_of_domain`
+goes with `null_frac`. Those carry the reason `complementary`. A cell of under 5 rows among a
+thousand or more (`small_cell_of_many`) takes nothing with it: the shares around it are rounded to
+more rows than it holds. `profiler.profile_database` and `probe` still refuse any database that is
+not a marked world.
+
+A rehearsal given a production profile (`rehearse --profile <document>`) records β^seed, the share
+of the profile's statistics its world reproduced, in `substitution.beta` (`qworld/fidelity.py`). It
+names the statistics and holds no figure of the profile. It measures the generator, not production,
+so it raises no claim. With no `--scale`, such a world is kept to a few thousand rows a table. The
+world's rows are the profile's times a scale with a public default, so the record nulls every count
+of them, the scale and the example rows, and writes N for a number in a sentence
+(`record.withhold_sizes`): it says which outcome, which cells and which β^seed, and not how many
+rows. The world itself (`qworld build --out`) is drawn from the profile and does count: keep it with
+the profile, out of any repository. A profile outside git has no authoring session the firewall can
+read, so unless the caller states the inputs' sessions the rehearsal's independence is UNKNOWN.
 
 `probe.record_production` exists, but nothing in qworld calls it against a live database. It
 refuses:

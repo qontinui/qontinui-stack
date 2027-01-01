@@ -136,20 +136,24 @@ SELECT json_build_object(
 
 
 def read_catalog(psql: Psql, db: str, schemas: Iterable[str] | None = ALL_USER_SCHEMAS, *,
-                 revision: str | None = None) -> Catalog:
+                 revision: str | None = None, read_revision: bool = True,
+                 settings: Mapping[str, str] | None = None) -> Catalog:
     """The catalog of ``db``: every table (``r``, ``p``) of the given schemas (default: every
     user schema), extension members excluded. ``revision`` defaults to ``public.alembic_version``
-    when that table exists (a fixture-built database has none: pass the fixture's revision)."""
+    when that table exists (a fixture-built database has none: pass the fixture's revision).
+    ``read_revision=False`` never reads that table (the production profiler's role may read no table
+    outside coord): the revision is then ``revision`` as given, None when it was not. ``settings``: the session's, for the
+    catalog query."""
     sql = _CATALOG_SQL.format(
         schema_filter=sql_user_schema_filter("n.nspname", schemas),
         not_extension=sql_not_extension_member("pg_class", "c.oid"),
         truetype=_TRUETYPE,
     )
-    text = psql.scalar(sql, db)
+    text = psql.scalar(sql, db, settings=settings)
     if text is None:
         raise CatalogError(f"catalog query on {db} returned NULL")
     raw = json.loads(text)
-    if revision is None:
+    if revision is None and read_revision:
         has_version = psql.scalar("SELECT pg_catalog.to_regclass('public.alembic_version') IS NOT NULL", db)
         if has_version == "t":
             revision = psql.scalar(

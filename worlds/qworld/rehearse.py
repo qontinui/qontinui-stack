@@ -81,6 +81,7 @@ from . import GENERATOR_RELEASE
 from . import catalog as catalog_mod
 from . import classes as classes_mod
 from . import effects as fx
+from . import fidelity
 from . import firewall as firewall_mod
 from . import generator as gen
 from . import oracle
@@ -113,6 +114,9 @@ EXIT_PRECEDENCE = (EXIT_USAGE, EXIT_INADMISSIBLE, EXIT_OUTCOME, EXIT_MUTANT, EXI
 
 DEFAULT_SEED = 7
 DEFAULT_SCALE = 0.2
+#: A production profile states production's row counts: with no scale given, it is lowered until the
+#: declaration's largest table gets about this many rows. The scale used is in the record.
+PRODUCTION_ROWS = 5000
 DEFAULT_CLOCK = dt.datetime(2026, 12, 1, tzinfo=UTC)
 #: The window the witness builder assumes the apply falls in (oracle.build_witnesses' default):
 #: coverage is computed over the same window, so it does not depend on when a rehearsal runs.
@@ -142,7 +146,7 @@ class Options:
     ``[rehearsal] confirm`` reference, else ``changes/<change>.sql``)."""
 
     seed: int = DEFAULT_SEED
-    scale: float = DEFAULT_SCALE
+    scale: float | None = None  # None: DEFAULT_SCALE, lowered for a production profile (default_scale)
     clock: dt.datetime = DEFAULT_CLOCK
     profile: Mapping[str, Any] | None = None
     fixture: Path | None = None
@@ -606,6 +610,17 @@ def pin_migrator_image(image: str, *, docker: str = "docker") -> str:
     return found
 
 
+def default_scale(profile_doc: Mapping[str, Any], tables: Iterable[str] | None = None) -> float:
+    """The scale of a world given none: DEFAULT_SCALE, and for a production profile no more than puts
+    PRODUCTION_ROWS rows in the largest of ``tables`` (default: every profiled table)."""
+    if profile_doc.get("basis") != "production":
+        return DEFAULT_SCALE
+    profiled = profile_doc.get("tables") or {}
+    names = set(profiled) if tables is None else set(tables)
+    largest = max((int((profiled.get(q) or {}).get("rows") or 0) for q in names), default=0)
+    return min(DEFAULT_SCALE, PRODUCTION_ROWS / largest) if largest else DEFAULT_SCALE
+
+
 def _materialize(psql: Psql, db: str, decl: fx.Declaration, options: Options, base_dir: Path) -> dict[str, Any]:
     if options.lane == "alembic":
         image = options.migrator_image or os.environ.get(schema_mod.MIGRATOR_IMAGE_ENV)
@@ -658,6 +673,8 @@ class _Builder:
         patterns = profile_mod.load_patterns()
         profile_doc = dict(options.profile) if options.profile is not None else profile_mod.prior_profile(
             cat, profile_mod.local_classes(cat), patterns=patterns, profile_id=prior_profile_id(cat.revision))
+        if options.scale is None:  # resolved once, here: every later use and the record read it
+            options.scale = default_scale(profile_doc, decl.tables)
         mutants = fx.declaration_mutants(decl, cat)
         window = (options.clock.astimezone(UTC), options.clock.astimezone(UTC) + WITNESS_WINDOW)
         started = time.monotonic()
@@ -1266,6 +1283,8 @@ def build_record(prepared: Prepared, subject: SubjectResult, shipped: SubjectRes
     main = next(w for w in prepared.worlds if not w.perturbed)
     now = dt.datetime.now(UTC)
     world = record_mod.world_record(world_id_of(main.db), main.ledger.meta, created_at=now)
+    world["substitution"]["beta"] = fidelity.beta_seed(prepared.decl, prepared.catalog, profile_mod.load_patterns(),
+                                                       prepared.profile, main.ledger, now=now)
     rec = record_mod.rehearsal_record(
         world, prepared.decl, scenarios=[r.scenario() for r in subject.runs], coverage=prepared.coverage,
         sufficiency=claims, mutants=mutants, firewall=dict(fw), clock=encode_value(options.clock), recorded_at=now)
@@ -1298,6 +1317,7 @@ def build_record(prepared: Prepared, subject: SubjectResult, shipped: SubjectRes
         "demonstration": firewall_mod.demonstration(fw),
         "exit_code": code,
     })
+    rec = record_mod.withhold_sizes(rec)
     problems = record_mod.validate(rec)
     if problems:
         raise RehearsalError("the rehearsal record does not validate: " + "; ".join(problems))
@@ -1456,8 +1476,9 @@ def unverifiable_record(psql: Psql, fixture: Path, change: Path, options: Option
         profile_doc = dict(options.profile) if options.profile is not None else profile_mod.prior_profile(
             cat, profile_mod.local_classes(cat), patterns=profile_mod.load_patterns(),
             profile_id=prior_profile_id(cat.revision))
+        scale = options.scale if options.scale is not None else default_scale(profile_doc)
         ledger = gen.generate(gen.World(psql, db, options.engine), cat, classes, profile_doc, seed=options.seed,
-                              scale=options.scale, clock=options.clock)
+                              scale=scale, clock=options.clock)
         now = dt.datetime.now(UTC)
         world = record_mod.world_record(world_id_of(db), ledger.meta, created_at=now)
         verdict = oracle.unverifiable()
