@@ -13,6 +13,7 @@ Stdlib only (runs in the ``python script unit tests`` job).
 
 from __future__ import annotations
 
+import json
 import re
 import tomllib
 import unittest
@@ -33,6 +34,14 @@ def _locked(text: str) -> dict[str, str]:
     return {_name(p["name"]): p["version"] for p in tomllib.loads(text)["package"]}
 
 
+def _shell_form(match: re.Match[str]) -> str:
+    """``RUN ["pip", ...]`` as the command it runs; anything unparsable unchanged."""
+    try:
+        return "RUN " + " ".join(json.loads(match[1]))
+    except (ValueError, TypeError):
+        return match[0]
+
+
 def dockerfile_violations(text: str) -> list[str]:
     """What stops the image from installing exactly the two pinned lists."""
     text = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
@@ -40,7 +49,10 @@ def dockerfile_violations(text: str) -> list[str]:
     # Continuations joined and spacing collapsed, so a wrapped command reads like
     # any other; one entry per command, so a chained one is seen.
     joined = re.sub(r"[ \t]+", " ", re.sub(r"\\\n", " ", text))
-    commands = [c.strip() for c in re.split(r"(?<![<>])&&?|\|\|?|;|\n", joined)]
+    joined = re.sub(r"(?m)^RUN (\[.*\]) ?$", _shell_form, joined)
+    # A trailing shell comment must not lend a command the flags it lacks.
+    commands = [re.sub(r"(?:^| )#.*", "", c).strip()
+                for c in re.split(r"(?<![<>])&&?|\|\|?|;|\n", joined)]
     poetry = r"\bpoetry (?:(?:-C|-P|--directory|--project) \S+ |-\S+ )*"
     copy = re.search(r"^COPY qontinui-stack/migrator/poetry\.lock /app/poetry\.lock$", joined, re.MULTILINE)
     install = re.search(poetry + r"install\b", joined)
@@ -50,8 +62,14 @@ def dockerfile_violations(text: str) -> list[str]:
         out.append("poetry.lock is not copied before `poetry install`")
     resolves = poetry + r"(?:(?:self )?(?:lock|update|add|remove)|self install)\b"
     out += [f"resolves again: {c}" for c in commands if re.search(resolves, c)]
-    drops = r"\b(?:rm|mv)\b.*(?<![\w.-])poetry\.lock\b"
-    out += [f"drops the lock: {c}" for c in commands if re.search(drops, c)]
+    # Only the one COPY may name the lock, by name or by a glob that matches it.
+    lock = r"(?<![\w.-])poetry\.lock\b|\*\.lock\b|\bpoetry\.\*"
+    allowed = "COPY qontinui-stack/migrator/poetry.lock /app/poetry.lock"
+    out += [f"touches the lock: {c}" for c in commands if c != allowed and re.search(lock, c)]
+    # A directory copied onto /app afterwards can bring another lock with it.
+    after = joined[copy.end():] if copy else ""
+    onto = r"(?m)^(?:COPY|ADD) .* (?:/app|\.)/?$"
+    out += [f"may overwrite the lock: {c}" for c in re.findall(onto, after)]
     pips = [c for c in commands if re.search(r"(?:\b|-m)pip[\d.]* (?:\S+ )*?install\b", c)]
     if not pips:
         out.append("no `pip install` of Poetry")
@@ -114,6 +132,25 @@ class RuleCanFailTests(unittest.TestCase):
         for command in ("rm poetry.lock", "rm -f /app/poetry.lock", "mv poetry.lock old.lock"):
             text = self.GOOD.replace("poetry install", command + " && poetry install")
             self.assertEqual(len(dockerfile_violations(text)), 1, text)
+
+    def test_overwriting_the_lock_fails(self) -> None:
+        for line in (
+            "RUN cat /tmp/other > /app/poetry.lock",
+            "RUN rm /app/*.lock",
+            "COPY qontinui-web/backend/poetry.lock /app/poetry.lock",
+            "COPY qontinui-web/backend/poetry.* /app/",
+            "COPY qontinui-web/backend/ /app/",
+            "ADD backend.tar .",
+        ):
+            text = self.GOOD + line + "\n"
+            self.assertTrue(dockerfile_violations(text), line)
+
+    def test_flags_in_a_trailing_comment_do_not_count(self) -> None:
+        text = self.GOOD + "RUN pip install httpx # --require-hashes -r /tmp/poetry-requirements.txt\n"
+        self.assertEqual(len(dockerfile_violations(text)), 1)
+
+    def test_exec_form_is_read(self) -> None:
+        self.assertEqual(len(dockerfile_violations(self.GOOD + 'RUN ["pip", "install", "httpx"]\n')), 1)
 
     def test_a_wrapped_hashed_install_passes(self) -> None:
         text = self.GOOD.replace("--require-hashes ", "--require-hashes \\\n      --no-deps  ")
