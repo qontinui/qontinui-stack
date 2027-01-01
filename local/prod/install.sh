@@ -287,6 +287,10 @@ install_all() {
   run chown -R root:root "$OPT.new"
   run chmod -R go-w "$OPT.new"
   run rm -rf "$OPT.old"
+  # web's user files, private (web runs as root in its container). Made before the
+  # swap, unlike the directories below: the new compose file will not start web
+  # without them, and a deploy or a boot can use that file from the swap on.
+  run install -d -m 0700 "$VOL_MNT/web" "$VOL_MNT/web/uploads" "$VOL_MNT/web/shared-files" "$VOL_MNT/web/user_projects"
   # The deploy lock (scripts/deploy.sh): a deploy started by CI must not find
   # its own scripts and compose file gone mid-roll.
   if [ "$DRY" = 0 ]; then
