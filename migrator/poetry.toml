@@ -1,0 +1,5 @@
+# Every relock keeps the fleet release age: a version enters poetry.lock only once
+# it is 14 days old (coord policy production-and-cost,
+# a-software-pin-moves-only-to-an-aged-release). Poetry reads this from 2.4.0 on.
+[solver]
+min-release-age = 14

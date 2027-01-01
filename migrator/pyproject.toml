@@ -22,6 +22,16 @@ package-mode = false
 #   - qontinui-coord builds this image at the stack commit pinned in its
 #     .github/migrator-pin.conf. A pin bump to a web commit whose models import
 #     a package added here must move the stack pin too.
+#
+# The image installs the versions in poetry.lock, not the newest this list
+# allows. Relock in the same change when you edit this list, when a runtime
+# dependency of qontinui-schemas changes, or to act on an advisory. From this
+# directory, with qontinui-schemas checked out beside qontinui-stack:
+#   uvx --python 3.12 --from poetry==2.5.3 poetry lock            # after an edit
+#   uvx --python 3.12 --from poetry==2.5.3 poetry update --lock <package>
+# Use the Poetry version in poetry-requirements.txt. poetry.toml keeps releases
+# younger than 14 days out. CI runs `poetry check --lock`; it sees an edit to
+# this file, not one to qontinui-schemas.
 [tool.poetry.dependencies]
 python = ">=3.12,<3.14.1 || >3.14.1,<3.15"
 

@@ -129,7 +129,7 @@ docker compose down -v
 docker compose run --rm migrator
 
 # Rebuild migrator after touching qontinui-web/backend/{alembic,app} or
-# migrator/{Dockerfile,pyproject.toml}.
+# migrator/{Dockerfile,pyproject.toml,poetry.lock}.
 docker compose build migrator
 
 # Tail logs
@@ -603,7 +603,8 @@ on-disk. See the Dockerfile header for the full rationale.
 If you add a model that imports a third-party package not in
 `migrator/pyproject.toml`, the build-time smoke test (`python -c 'from
 app.db.base_class import *'`) catches it before the migrator ever ships —
-add the dep to `migrator/pyproject.toml` and rebuild.
+add the dep to `migrator/pyproject.toml`, relock (that file's comment has the
+command) and rebuild. The image installs the versions in `migrator/poetry.lock`.
 
 ### Historical note: pre-consolidation migrator failure
 
