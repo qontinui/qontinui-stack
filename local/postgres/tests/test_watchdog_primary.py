@@ -32,11 +32,14 @@ from qpg.notify import Notifier  # noqa: E402
 from qpg.pg import PgError  # noqa: E402
 from qpg.watchdog import Watchdog  # noqa: E402
 from qpg.watchdog_archiving import STATE_KEYS, dropped_wal_lines, repo_summary  # noqa: E402
-from qpg.watchdog_host import LOGICAL_DUMP_DIR  # noqa: E402
+from qpg.watchdog_host import LOGICAL_DUMP_DIR, UPLOADS_BACKUP_DIR  # noqa: E402
 
 EXAMPLE = os.path.join(SRC, "qontinui-pg.conf.example")
 NOW = 1_800_000_000.0  # a fixed "now" (2027-01-15)
 HOUR = 3600
+# As local/prod/scripts/uploads-backup.sh writes them, for write_config's hosts
+# and the example's ports and paths.
+TARGETS = {1: "10.0.0.1:22:/repo/uploads-restic", 2: "100.64.0.20:2222:/repo/uploads-restic"}
 SUBSCRIBER_ONLY = {"slot", "orphan_sync_slots", "apply_lag", "follower", "replica_identity", "reverse"}
 CURRENT_DONE = "000000010000000A000000FE"  # the last completed segment the fake cluster reports
 
@@ -127,6 +130,11 @@ class PrimaryWatchdogTest(unittest.TestCase):
         self.dumps = os.path.join(self.tmp, "logical")
         os.makedirs(self.dumps)
         self.dump(NOW - HOUR)
+        self.uploads = os.path.join(self.tmp, "uploads")
+        os.makedirs(self.uploads)
+        for repo in TARGETS:
+            self.uploads_stamp(repo, "ok", NOW - HOUR)
+            self.uploads_stamp(repo, "checked", NOW - HOUR)
         self.cluster = FakeCluster()
         self.host = FakeHost()
         self.conf = os.path.join(self.tmp, "qontinui-pg.conf")
@@ -145,6 +153,7 @@ class PrimaryWatchdogTest(unittest.TestCase):
             ("watchdog", "sent_fallback_file"): os.path.join(self.tmp, "run", "sent.json"),
             ("watchdog", "pgbackrest_log_dir"): self.logs,
             ("watchdog", "logical_dump_dir"): self.dumps,
+            ("watchdog", "uploads_backup_dir"): self.uploads,
             ("cluster", "data_directory"): self.tmp,
             ("watchdog", "free_space_floor_gb"): "0",
             ("pgbackrest", "enabled"): "true",
@@ -174,6 +183,10 @@ class PrimaryWatchdogTest(unittest.TestCase):
             fh.write("PGDMP")
         return name
 
+    def uploads_stamp(self, repo: int, suffix: str, at: float, target: str | None = None):
+        with open(os.path.join(self.uploads, f"repo{repo}.{suffix}"), "w", encoding="utf-8") as fh:
+            fh.write(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at)) + "\n" + (target or TARGETS[repo]) + "\n")
+
     def drop(self, when: str):
         with open(self.push_log, "a", encoding="utf-8") as fh:
             fh.write(f"{when}.123 P00   WARN: dropped WAL file '000000010000000A000000F0' because archive "
@@ -186,8 +199,8 @@ class PrimaryWatchdogTest(unittest.TestCase):
         self.assertIsNone(w.subscriber)
         names = {c.name for c in w.run()}
         self.assertFalse(names & SUBSCRIBER_ONLY, names)
-        self.assertEqual(names, {"postgres", "free_space", "logical_dump", "archiver", "archiver.repo1", "archiver.repo2",
-                                 "archiver.dropped_wal"})
+        self.assertEqual(names, {"postgres", "free_space", "logical_dump", "uploads_backup.repo1", "uploads_backup.repo2",
+                                 "archiver", "archiver.repo1", "archiver.repo2", "archiver.dropped_wal"})
 
     def test_02_subscriber_is_still_the_default(self):
         self.write_config({("watchdog", "role"): None})
@@ -213,8 +226,8 @@ class PrimaryWatchdogTest(unittest.TestCase):
 
     def test_04_the_checks_run_in_this_order(self):
         self.assertEqual([c.name for c in self.watchdog().run()],
-                         ["postgres", "free_space", "logical_dump", "archiver", "archiver.repo1", "archiver.repo2",
-                          "archiver.dropped_wal"])
+                         ["postgres", "free_space", "logical_dump", "uploads_backup.repo1", "uploads_backup.repo2",
+                          "archiver", "archiver.repo1", "archiver.repo2", "archiver.dropped_wal"])
         self.assertEqual([c.name for c in self.subscriber().run()],
                          ["slot", "orphan_sync_slots", "apply_lag", "follower", "free_space", "archiver",
                           "archiver.repo1", "archiver.repo2", "archiver.dropped_wal", "replica_identity", "reverse"])
@@ -382,6 +395,71 @@ class PrimaryWatchdogTest(unittest.TestCase):
         names = {c.name for c in w.run()}
         self.assertIn("slot", names)
         self.assertNotIn("logical_dump", names)
+
+    # -- the off-host copy of web's user files ---------------------------------------------
+    def uploads_status(self) -> tuple:
+        checks = self.run_checks()
+        return tuple(checks[f"uploads_backup.repo{n}"].status for n in TARGETS)
+
+    def test_13_each_stamp_has_its_own_limit_per_repository(self):
+        for suffix, hours in (("ok", 26), ("checked", 50)):
+            self.now = NOW
+            self.uploads_stamp(2, suffix, NOW - hours * HOUR)
+            self.assertEqual(self.uploads_status(), ("OK", "OK"), suffix)
+            self.now += 1
+            self.assertEqual(self.uploads_status(), ("OK", "ALERT"), suffix)
+            self.uploads_stamp(2, suffix, NOW - HOUR)
+
+    def test_13b_no_usable_stamp_alerts(self):
+        for suffix in ("ok", "checked"):
+            path = os.path.join(self.uploads, f"repo1.{suffix}")
+            os.remove(path)
+            self.assertEqual(self.uploads_status(), ("ALERT", "OK"), suffix)
+            for text in ("", "not a time\n" + TARGETS[1] + "\n"):
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+                self.assertEqual(self.uploads_status(), ("ALERT", "OK"), (suffix, text))
+            self.uploads_stamp(1, suffix, NOW + HOUR)  # ahead of the clock
+            self.assertEqual(self.uploads_status(), ("ALERT", "OK"), suffix)
+            self.uploads_stamp(1, suffix, NOW - HOUR, target=TARGETS[2])  # the target moved
+            self.assertEqual(self.uploads_status(), ("ALERT", "OK"), suffix)
+            self.uploads_stamp(1, suffix, NOW - HOUR)
+        self.assertEqual(self.uploads_status(), ("OK", "OK"))
+
+    def test_13c_what_cannot_be_read_is_unknown(self):
+        os.remove(os.path.join(self.uploads, "repo1.ok"))
+        os.makedirs(os.path.join(self.uploads, "repo1.ok"))  # open() fails, and not as "not there"
+        self.assertEqual(self.uploads_status(), ("UNKNOWN", "OK"))
+        self.write_config({("watchdog", "uploads_backup_max_age_hours"): "nan"})
+        self.assertEqual(self.uploads_status(), ("UNKNOWN", "UNKNOWN"))
+        self.write_config({("pgbackrest.repo1", "type"): "floppy"})
+        self.assertEqual(self.run_checks()["uploads_backup"].status, "UNKNOWN")
+
+    def test_13d_the_directory_and_limits_fall_back_when_not_configured(self):
+        self.assertEqual(UPLOADS_BACKUP_DIR, "/data/prod/backups/uploads")
+        self.write_config({("watchdog", k): None for k in (
+            "uploads_backup_dir", "uploads_backup_max_age_hours", "uploads_backup_check_max_age_hours")})
+        with mock.patch("qpg.watchdog_host.UPLOADS_BACKUP_DIR", self.uploads):
+            self.uploads_stamp(1, "ok", NOW - 26 * HOUR)
+            self.uploads_stamp(2, "checked", NOW - 50 * HOUR)
+            self.assertEqual(self.uploads_status(), ("OK", "OK"))
+            self.now += 1
+            self.assertEqual(self.uploads_status(), ("ALERT", "ALERT"))
+
+    def test_13e_one_gap_is_one_notice(self):
+        self.uploads_stamp(2, "ok", NOW - 30 * HOUR)
+        titles = []
+        for _ in range(5):
+            w = self.watchdog()
+            w.run()
+            titles += [n["title"] for n in w.notifier.sent]
+            self.now += 6 * 60
+        self.assertEqual(titles, ["local/postgres watchdog ALERT: uploads_backup.repo2"])
+
+    def test_13f_only_a_primary_with_pgbackrest_runs_it(self):
+        self.write_config({("pgbackrest", "enabled"): "false"})
+        self.assertFalse([n for n in self.run_checks() if n.startswith("uploads_backup")])
+        self.assertFalse([c.name for c in self.subscriber().run() if c.name.startswith("uploads_backup")])
 
     # -- (a) pg_stat_archiver -----------------------------------------------------------
     def test_20_archive_failure_newer_than_success_alerts(self):

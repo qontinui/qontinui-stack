@@ -30,6 +30,7 @@ OLD = "qontinui-prod /data/prod.luks /etc/qontinui-prod/luks.key luks,nofail,x-s
 OTHER = "swap /dev/sda2 /dev/urandom swap"
 VERSION = "257.13-1~deb13u1"
 APT = "-o DPkg::Lock::Timeout=300 "
+RESTIC = f"{APT}install -y -qq --no-install-recommends --no-remove restic"
 INSTALL = f"{APT}install -y -qq --no-install-recommends --no-remove systemd-cryptsetup={VERSION}"
 
 STUBS = {
@@ -53,7 +54,9 @@ case "$(cat $T/luks.key)" in right) ;; busy) exit 5 ;; *) exit 2 ;; esac""",
 case "$*" in *" install "*) ;; *) exit 0 ;; esac
 n=$(cat $T/apt_fail 2>/dev/null || echo 0)
 if [ "$n" -gt 0 ]; then echo $((n - 1)) > $T/apt_fail; exit 100; fi
-mkdir -p $T/gen; printf '#!/bin/sh\n' > $T/gen/generator; chmod +x $T/gen/generator""",
+# The binary of the package asked for, and of no other.
+case "$*" in *" restic") f=$T/gen/restic ;; *" systemd-cryptsetup="*) f=$T/gen/generator ;; *) exit 100 ;; esac
+mkdir -p $T/gen; printf '#!/bin/sh\n' > $f; chmod +x $f""",
     # Answers from $T/ctl; $T/ctl/down makes every call fail. The unit is
     # loaded only once the generator exists and a daemon-reload has run.
     "systemctl": r"""[ ! -e $T/ctl/down ] || { echo "Failed to connect to bus" >&2; exit 1; }
@@ -101,6 +104,7 @@ class BootUnlock(unittest.TestCase):
             ("\nCRYPTTAB=/etc/crypttab\n", f"\nCRYPTTAB={t}/crypttab\n", 1),
             ("\nCRYPT_GEN=/usr/lib/systemd/system-generators/systemd-cryptsetup-generator\n",
              f"\nCRYPT_GEN={t}/gen/generator\n", 1),
+            ("\nRESTIC=/usr/bin/restic ", f"\nRESTIC={t}/gen/restic ", 1),
             ("/dev/mapper/$VOL_MAP", f"{t}/mapper/$VOL_MAP", 4),
             ("/etc/fstab", f"{t}/fstab", 8),
             ("9>/run/qontinui-prod-deploy.lock", f"9>{t}/deploy.lock", 1),
@@ -113,6 +117,7 @@ class BootUnlock(unittest.TestCase):
             self.executable(t / "bin" / name, f"T={t}\n{body}\n")
         self.executable(t / "clone/local/prod/deploy-runner/install-deploy-runner.sh", "exit 4\n")
         (t / "opt/marker").write_text("the installed tree\n")
+        self.executable(t / "gen/restic", "")  # its own tests remove it
         self.new = NEW.replace("/data/", f"{t}/").replace("/etc/qontinui-prod/", f"{t}/")
         self.old = OLD.replace("/data/", f"{t}/").replace("/etc/qontinui-prod/", f"{t}/")
         (t / "prod.luks").touch()
@@ -181,6 +186,27 @@ class BootUnlock(unittest.TestCase):
         self.generator()
         self.assert_installed(self.run_it())
         self.assertEqual(self.apt_calls(), [])
+
+    # ---- restic, for uploads-backup.sh -------------------------------------------
+    def test_an_absent_restic_is_installed_once(self) -> None:
+        self.generator()
+        (self.t / "gen/restic").unlink()
+        self.assert_installed(self.run_it())
+        self.assertEqual(self.apt_calls(), ["noninteractive " + RESTIC])
+
+    def test_a_failed_restic_install_updates_and_retries_once(self) -> None:
+        self.generator()
+        (self.t / "gen/restic").unlink()
+        (self.t / "apt_fail").write_text("1\n")
+        self.assert_installed(self.run_it())
+        self.assertEqual(self.apt_calls(), [f"noninteractive {c}" for c in (RESTIC, APT + "update -qq", RESTIC)])
+
+    def test_a_second_restic_failure_refuses_and_leaves_opt(self) -> None:
+        self.generator()
+        (self.t / "gen/restic").unlink()
+        (self.t / "apt_fail").write_text("9\n")
+        self.assert_refused_before_the_swap(self.run_it(), "could not install restic")
+        self.assertEqual(len(self.apt_calls()), 3)
 
     # ---- the keyfile, in the lines apply.sh prints ----------------------------
     def test_the_last_lines_say_whether_the_keyfile_opens_the_volume(self) -> None:

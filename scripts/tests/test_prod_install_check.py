@@ -24,6 +24,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -83,6 +84,26 @@ class ExpectCommit(unittest.TestCase):
 
     def lines(self, res: subprocess.CompletedProcess, prefix: str) -> list[str]:
         return [ln for ln in res.stdout.splitlines() if ln.startswith(prefix)]
+
+    def uploads_rows(self, uid: int, status: str) -> list[str]:
+        """--check's lines about the copy of web's user files, over a stub --status."""
+        stub = self.clone / "local/prod/scripts/uploads-backup.sh"
+        stub.write_text(f"#!/bin/sh\n[ \"$*\" = --status ] || exit 9\n{status}\n", encoding="utf-8")
+        stub.chmod(0o755)
+        fake = self.tmp / "bin"
+        fake.mkdir(exist_ok=True)
+        (fake / "id").write_text(f"#!/bin/sh\necho {uid}\n", encoding="utf-8")
+        (fake / "id").chmod(0o755)
+        with mock.patch.dict(os.environ, PATH=f"{fake}{os.pathsep}{os.environ['PATH']}"):
+            return [ln for ln in self.check().stdout.splitlines() if "uploads backup" in ln or "user files" in ln]
+
+    @unittest.skipIf(os.name == "nt", "a stub id on PATH")
+    def test_check_fails_when_the_user_files_have_no_current_copy(self) -> None:
+        self.assertEqual(self.uploads_rows(0, "echo 'OK   uploads backup repo1'"), ["OK   uploads backup repo1"])
+        self.assertEqual(self.uploads_rows(0, "echo 'FAIL uploads backup repo1'; exit 1"), [
+            "FAIL uploads backup repo1", "FAIL the off-host copies of web's user files are not all healthy (the rows above)"])
+        (row,) = self.uploads_rows(1000, "echo 'OK   uploads backup repo1'")
+        self.assertTrue(row.startswith("FAIL uploads backup: UNKNOWN"), row)
 
     def test_check_prints_the_stamp(self) -> None:
         res = self.check()

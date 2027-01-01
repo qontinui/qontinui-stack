@@ -18,8 +18,9 @@
 #     coord's claims are TTL keys whose history is in coord.claims_audit, and
 #     pub/sub stores nothing. web uses the same server (db 1, since 2026-12-17)
 #     for its cache, rate limits and ARQ job queue, so a Redis restart also
-#     drops web's queued jobs. The frontend's UI Bridge relay uses db 2. One maxmemory and one allkeys-lru pool cover all three
-#     databases: web or relay load can evict coord keys.
+#     drops web's queued jobs. The frontend's UI Bridge relay uses db 2. One
+#     maxmemory and one allkeys-lru pool cover all three databases: web or relay
+#     load can evict coord keys.
 #   * Secrets live in /data/prod/secrets (0700 root): frontend.env (the
 #     frontend's runtime variables, first exported from its Vercel project) and
 #     coord.env, web.env,

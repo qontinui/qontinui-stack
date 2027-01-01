@@ -687,8 +687,8 @@ MUTATIONS = {
     ),
     "watchdog-logical-dump-default-too-short": (
         "lib/qpg/watchdog_host.py",
-        '.strip() or "26"',
-        '.strip() or "1"',
+        'self._hours("logical_dump_max_age_hours", "26")',
+        'self._hours("logical_dump_max_age_hours", "1")',
         ["test_watchdog_primary.PrimaryWatchdogTest"],
     ),
     "watchdog-logical-dump-wrong-directory": (
@@ -701,6 +701,49 @@ MUTATIONS = {
         "lib/qpg/watchdog_host.py",
         "text, dedupe=newest[1])",
         "text)",
+        ["test_watchdog_primary.PrimaryWatchdogTest"],
+    ),
+    # The off-host copy of web's user files (plan 2027-01-01-uploaded-files-survive-...).
+    "watchdog-uploads-not-run": (
+        "lib/qpg/watchdog_host.py",
+        '            checks.extend(self.uploads_backup_checks())\n',
+        '            pass\n',
+        ["test_watchdog_primary.PrimaryWatchdogTest"],
+    ),
+    "watchdog-uploads-any-target": (
+        "lib/qpg/watchdog_host.py",
+        '                if about == target:\n',
+        '                if about:\n',
+        ["test_watchdog_primary.PrimaryWatchdogTest"],
+    ),
+    "watchdog-uploads-future-counts": (
+        "lib/qpg/watchdog_host.py",
+        'if at is None or at > self.clock():',
+        'if at is None:',
+        ["test_watchdog_primary.PrimaryWatchdogTest"],
+    ),
+    "watchdog-uploads-no-age-limit": (
+        "lib/qpg/watchdog_host.py",
+        '            if age > limit:\n',
+        '            if False:\n',
+        ["test_watchdog_primary.PrimaryWatchdogTest"],
+    ),
+    "watchdog-uploads-checked-ignored": (
+        "lib/qpg/watchdog_host.py",
+        '                ("ok", "uploads_backup_max_age_hours", "26", "copied"),\n                ("checked", "uploads_backup_check_max_age_hours", "50", "pruned and checked")):\n',
+        '                ("ok", "uploads_backup_max_age_hours", "26", "copied"),):\n',
+        ["test_watchdog_primary.PrimaryWatchdogTest"],
+    ),
+    "watchdog-uploads-dedupes-on-age": (
+        "lib/qpg/watchdog_host.py",
+        ', dedupe=f"{suffix} {stamp}")',
+        ')',
+        ["test_watchdog_primary.PrimaryWatchdogTest"],
+    ),
+    "watchdog-uploads-wrong-directory": (
+        "lib/qpg/watchdog_host.py",
+        'UPLOADS_BACKUP_DIR = "/data/prod/backups/uploads"',
+        'UPLOADS_BACKUP_DIR = "/data/prod/backups"',
         ["test_watchdog_primary.PrimaryWatchdogTest"],
     ),
     # Phase 3: the primary still opens the subscriber-era publisher connection.

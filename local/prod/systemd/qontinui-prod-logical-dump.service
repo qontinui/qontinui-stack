@@ -1,5 +1,5 @@
 [Unit]
-Description=Qontinui production: pg_dump of the non-coord schemas, one a night
+Description=Qontinui production: nightly pg_dump of the non-coord schemas, hourly off-host copy of web's user files
 # Ordered after the cluster, never requiring it: with Requires= this timer would
 # start a cluster stopped on purpose, a pgBackRest restore writing PGDATA
 # included. Against a down cluster pg_dump fails the run, and the next hour's run
@@ -12,9 +12,14 @@ After=postgresql@16-qontinui.service data-prod.mount
 [Service]
 Type=oneshot
 # A oneshot has no start timeout by default, and a hung run would absorb every
-# later hour's start. A good run takes about a minute.
+# later hour's start. The two limits below (the dump's 25 min, and the 16 min each
+# repository gets in uploads-backup.sh, which copies to them side by side) fit
+# inside this one. Measured 2027-01-01 on the far target, 190 ms away: about 9 min
+# for the run that also prunes and checks, under 1 min for the others.
 TimeoutStartSec=45min
 Slice=prod.slice
 Nice=10
 IOSchedulingClass=idle
-ExecStart=/opt/qontinui-prod/local/prod/scripts/logical-dump.sh
+# One line for both jobs: with two, a failed dump would skip the uploads copy. The
+# copy has no unit of its own because apply.sh can prove only this one live.
+ExecStart=/bin/sh -c 'timeout -k 30 25m /opt/qontinui-prod/local/prod/scripts/logical-dump.sh; dump=$$?; /opt/qontinui-prod/local/prod/scripts/uploads-backup.sh; uploads=$$?; [ "$$dump" = 0 ] && [ "$$uploads" = 0 ]'
