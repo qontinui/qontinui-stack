@@ -165,7 +165,7 @@ class RuleCanFailTests(unittest.TestCase):
         self.assertEqual(len(dockerfile_violations(text)), 1)
 
     def test_a_quoted_hash_hides_nothing(self) -> None:
-        for command in ('echo "build #1" && pip install httpx', "echo '# x' \\\n    && rm poetry.lock"):
+        for command in ('echo "build #1" && pip install httpx', "echo 'a # x' \\\n    && rm poetry.lock"):
             self.assertEqual(len(dockerfile_violations(self.GOOD + "RUN " + command + "\n")), 1, command)
 
     def test_exec_form_is_read(self) -> None:
