@@ -119,7 +119,8 @@ def withhold_sizes(rec: dict[str, Any]) -> dict[str, Any]:
     world is drawn from (else the record as it is). The world's rows are the profile's times a scale with
     a public default, so every count of them is one of production's: each number goes but those named in
     ``_KEPT_BLOCKS`` and ``_KEPT_NUMBERS``, with the example rows (their ids count too) and the
-    determinism keys (a hash of the scale beside inputs the record names, so a few guesses invert it).
+    determinism keys and a probe prediction's seal (unkeyed hashes of the scale, or of a few counts, beside
+    inputs the record names, so some guesses invert them).
     In a sentence, N stands for each number."""
     if (rec.get("profile") or {}).get("basis") != "production":
         return rec
@@ -128,7 +129,7 @@ def withhold_sizes(rec: dict[str, Any]) -> dict[str, Any]:
         if isinstance(node, dict):
             return {k: v if k in _KEPT_BLOCKS
                     else ({} if isinstance(v, dict) else None) if k == "counterexamples"
-                    else None if k == "determinism_key"
+                    else None if k == "determinism_key" or (k == "sha256" and block == "prediction")
                     else v if k in _KEPT_TEXT and isinstance(v, str)
                     else v if not isinstance(v, (dict, list)) and (k in _KEPT_NUMBERS or (k == "value" and block in _KEPT_VALUES))
                     else walk(v, k) for k, v in node.items()}

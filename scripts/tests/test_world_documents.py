@@ -8,8 +8,10 @@ run's own scope is stored. No database and no docker: the script's refusals befo
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import importlib.util
+import io
 import json
 import re
 import stat
@@ -106,6 +108,12 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(len(wd.prune(self.root, NOW + dt.timedelta(days=151))), 1)  # past 180 days
         self.assertEqual(len(self.bodies()), 2)
 
+    def test_a_disk_error_is_a_message_and_exit_2(self) -> None:
+        with mock.patch.object(wd, "prune", side_effect=OSError("read-only")), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(wd.main(["prune", str(self.root)]), 2)
+        self.assertEqual(err.getvalue(), "world_documents: prune: read-only\n")
+
     def test_the_interval_outlives_the_body(self) -> None:
         self.store(NOW - dt.timedelta(days=5), "pooled_all")
         for days in (4, 3, 2):
@@ -153,6 +161,19 @@ class ScriptTests(unittest.TestCase):
             self.assertIn(flag, run.group(1))
         self.assertLess(self.TEXT.index("selftest.sh"), self.TEXT.index("profile --production"))
         self.assertLess(self.TEXT.index("merge-base --is-ancestor"), self.TEXT.index("docker build"))
+
+    def test_a_document_a_killed_run_left_goes_at_the_next_start(self) -> None:
+        """The work directory is in the store, where one line removes what an earlier run left there."""
+        made, clear = re.search(r'mktemp -d "(.*?)X+"', self.TEXT), re.search(r"^ *(rm -rf .*run.*)$", self.TEXT, re.M)
+        assert made is not None and clear is not None
+        with tempfile.TemporaryDirectory() as tmp:
+            left, kept = Path(made.group(1).replace("$DOCS", tmp) + "aB3xYz"), Path(tmp, "profiles")
+            for d in (left, kept):
+                d.mkdir()
+                (d / "profile.json").write_text("{}", encoding="utf-8")
+            subprocess.run(["bash", "-euc", f"DOCS={tmp}\n{clear.group(1)}"], check=True)
+            self.assertEqual([p.name for p in Path(tmp).iterdir()], ["profiles"])
+        self.assertLess(self.TEXT.index("flock -n 9"), clear.start())  # never a running one's
 
     def test_nothing_it_started_outlives_it_and_every_end_is_in_the_ledger(self) -> None:
         """finish(), taken from the script and run with a stub docker and a real store."""

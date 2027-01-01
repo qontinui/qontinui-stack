@@ -115,7 +115,8 @@ EXIT_PRECEDENCE = (EXIT_USAGE, EXIT_INADMISSIBLE, EXIT_OUTCOME, EXIT_MUTANT, EXI
 DEFAULT_SEED = 7
 DEFAULT_SCALE = 0.2
 #: A production profile states production's row counts: with no scale given, it is lowered until the
-#: declaration's largest table gets about this many rows. The scale used is in the record.
+#: declaration's largest table gets about this many rows. That scale is not in the record
+#: (record.withhold_sizes): with the rows it gave, it would state production's.
 PRODUCTION_ROWS = 5000
 DEFAULT_CLOCK = dt.datetime(2026, 12, 1, tzinfo=UTC)
 #: The window the witness builder assumes the apply falls in (oracle.build_witnesses' default):

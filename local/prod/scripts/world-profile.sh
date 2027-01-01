@@ -28,8 +28,9 @@
 #   6. The document goes to /data/prod/world-documents/profiles (root only, never a git repository),
 #      bodies past 180 days or with three newer are deleted (a tmpfiles.d rule deletes them by age when
 #      no run comes), and one ledger line is printed for the document, or for the refusal at any step
-#      after step 1: carry it to the plan's ledger in qontinui-dev-notes. It holds digests and counts of
-#      withheld figures, no figure.
+#      after step 1: carry it to the plan's ledger in qontinui-dev-notes, and post one coord finding for
+#      it (the ruling asks for both; this script posts nothing). It holds digests and counts of withheld
+#      figures, no figure.
 #
 # It changes nothing in the database: every statement is a read-only aggregate with a timeout. Run it
 # off-peak.
@@ -121,6 +122,7 @@ main() {
   trap finish EXIT
   trap 'exit 4' HUP INT TERM
   stage=prune_failed
+  rm -rf "$DOCS"/run.*  # what a killed run left: its document may be there, unvalidated
   store prune "$DOCS"
 
   local ids before
@@ -130,7 +132,7 @@ main() {
   before="$(store previous "$DOCS")" || exit 2
 
   stage=commit_refused
-  tmp="$(mktemp -d /tmp/world-profile.XXXXXX)"
+  tmp="$(mktemp -d "$DOCS/run.XXXXXX")"
   bounded -k 10 600 git clone --quiet "$REMOTE" "$tmp/s" || refuse "clone of $REMOTE failed"
   git -C "$tmp/s" merge-base --is-ancestor "$SHA" refs/remotes/origin/main 2>/dev/null \
     || refuse "$SHA is not on origin/main: only a landed compiler runs here"
@@ -183,7 +185,7 @@ main() {
   fi
   stage=""  # stored, and in the ledger: whatever follows is no refusal
   printf '%s\n' "$line"
-  store prune "$DOCS"
+  store prune "$DOCS" || echo "world-profile.sh: stored, but older bodies were not deleted" >&2
 }
 
 main

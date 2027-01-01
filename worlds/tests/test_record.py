@@ -114,6 +114,10 @@ class WorldRecordTests(unittest.TestCase):
                          ["derived table coord.x2 changed (N rows)", "N row(s) of N match", "N stamp cell(s), N of N", "row N at 2026-01-01T00:00:00Z", "3.12"])
         self.assertEqual(record.withhold_sizes({**rec, **examples})["scenarios"],
                          [{"run": 1, "verdict": {"cells": {"matched": None}, "counterexamples": {}}}])
+        # a probe's seal is an unkeyed hash over its counts: it goes with them, the statement's does not
+        probe = {"document": {"prediction": {"counts": {"a": 3}, "sha256": "sha256:5", "statement_sha256": "sha256:6"}}}
+        self.assertEqual(record.withhold_sizes({**rec, "probe": probe})["probe"],
+                         {"document": {"prediction": {"counts": {"a": None}, "sha256": None, "statement_sha256": "sha256:6"}}})
 
     def test_a_naive_timestamp_is_refused(self) -> None:
         with self.assertRaises(record.RecordError):
