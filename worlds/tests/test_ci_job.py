@@ -232,6 +232,15 @@ class CiJobTests(unittest.TestCase):
         self.assertGreater(count, tests)
         self.assertNotIn("if: always()", self.job[tests:count])
 
+    def test_the_job_self_tests_the_profiler_task_image(self) -> None:
+        """The production host's script builds worlds/image and runs its self-test before it
+        profiles; the job does both first, with no network, so a broken image fails here."""
+        script = step_script(self.job, "the profiler task image passes its self-test")
+        build = script.index("docker build -q -f worlds/image/Dockerfile")
+        run = script.index("--network none --user postgres --entrypoint /worlds/image/selftest.sh")
+        self.assertLess(build, run)
+        self.assertNotIn("|| true", script)
+
 
 class RehearsedCountTests(unittest.TestCase):
     """tests/rehearsed_count.py: declarations and records, counted, both printed."""
