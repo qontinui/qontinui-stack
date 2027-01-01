@@ -14,6 +14,14 @@ package-mode = false
 # `alembic upgrade head` needs only the packages below. (Until 2026-05-17 it
 # also pulled the `qontinui` ML library, with ~3 GB of torch and CUDA.)
 
+# Two other repos depend on this list:
+#   - qontinui-web backend/tests/test_model_graph_import_closure.py copies it as
+#     MIGRATOR_PACKAGES, and its CI refuses a model that imports anything else.
+#     Adding a package: add it here first, then there. Removing one: remove it
+#     there first, then here.
+#   - qontinui-coord builds this image at the stack commit pinned in its
+#     .github/migrator-pin.conf. A pin bump to a web commit whose models import
+#     a package added here must move the stack pin too.
 [tool.poetry.dependencies]
 python = ">=3.12,<3.14.1 || >3.14.1,<3.15"
 
