@@ -12,13 +12,13 @@
 #   * Everything below runs in the `qontinui-prod` compose project, in
 #     prod.slice (cgroup_parent), which outranks the CI and agent slices on
 #     CPU and I/O and reserves 64G of memory (local/prod/systemd/prod.slice).
-#   * State lives under /data/prod (LUKS): nats, s3, and coord's mirrors/,
-#     merge-scratch/ and coord-git/ under the one /data/prod/coord bind. Redis keeps
-#     no state on purpose: coord's claims are TTL keys whose history is in
-#     coord.claims_audit, and pub/sub stores nothing. web uses the same server
-#     (db 1, since 2026-12-17) for its cache, rate limits and ARQ job queue, so
-#     a Redis restart also drops web's queued jobs. The frontend's UI Bridge
-#     relay uses db 2. One maxmemory and one allkeys-lru pool cover all three
+#   * State lives under /data/prod (LUKS): nats, s3, web's user
+#     files under web/, and coord's mirrors/, merge-scratch/ and coord-git/
+#     under the one /data/prod/coord bind. Redis keeps no state on purpose:
+#     coord's claims are TTL keys whose history is in coord.claims_audit, and
+#     pub/sub stores nothing. web uses the same server (db 1, since 2026-12-17)
+#     for its cache, rate limits and ARQ job queue, so a Redis restart also
+#     drops web's queued jobs. The frontend's UI Bridge relay uses db 2. One maxmemory and one allkeys-lru pool cover all three
 #     databases: web or relay load can evict coord keys.
 #   * Secrets live in /data/prod/secrets (0700 root): frontend.env (the
 #     frontend's runtime variables, first exported from its Vercel project) and
@@ -222,6 +222,29 @@ services:
       # here, to a tenant uuid, and never in compose.env, which would fill in
       # this bare key unseen. Not "": web is to parse it as a UUID.
       BUSINESS_ACCEPTANCE_TENANT_ID:
+    volumes:
+      # The three places web writes users' files: stored objects and avatars
+      # (STORAGE_BACKEND=local), files shared between devices, and project files.
+      # Without these binds they are in the container's own layer, and every
+      # deploy deletes them (coord finding 14bc342b). Left in the container on
+      # purpose: render logs (debug data kept 7 days) and what /exports/local writes.
+      # create_host_path false: as for coord above, an unmounted LUKS volume must
+      # stop the start, not put user files on the unencrypted disk underneath it.
+      - type: bind
+        source: /data/prod/web/uploads
+        target: /app/uploads
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /data/prod/web/shared-files
+        target: /app/shared-files
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /data/prod/web/user_projects
+        target: /app/user_projects
+        bind:
+          create_host_path: false
     # web's REDIS_URL is this compose's redis (db 1) since 2026-12-17, not
     # Upstash: start it only once Redis answers.
     depends_on:
