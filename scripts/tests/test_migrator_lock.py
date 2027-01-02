@@ -109,6 +109,9 @@ class MigratorLockTests(unittest.TestCase):
     def test_a_relock_keeps_the_release_age(self) -> None:
         config = tomllib.loads((MIGRATOR / "poetry.toml").read_text())
         self.assertEqual(config["solver"]["min-release-age"], 14)
+        # Poetry before 2.4.0 ignores that setting without a word.
+        project = tomllib.loads((MIGRATOR / "pyproject.toml").read_text())
+        self.assertEqual(project["tool"]["poetry"].get("requires-poetry"), ">=2.4")
 
 
 class RuleCanFailTests(unittest.TestCase):
