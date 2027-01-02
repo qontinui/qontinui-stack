@@ -9,5 +9,11 @@ environment = "staging"
 # cognito_user_pool_arn   = "arn:aws:cognito-idp:us-east-1:<account>:userpool/<pool-id>"
 # ses_sender_identity_arn = "arn:aws:ses:us-east-1:<account>:identity/<domain>"
 
+# The acceptance mailbox receives under acceptance-mail.<domain_name>, in a zone
+# that serves domain_name. It also needs the account's reader ARNs in SSM (see
+# ../README.md, "Running it").
+# domain_name     = "<domain>"
+# route53_zone_id = "<zone-id>"
+
 # budget_monthly_limit   = "100"
 # operator_pager_enabled = true

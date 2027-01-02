@@ -64,6 +64,13 @@ terraform plan
 
 Every variable defaults to production's value, so no tfvars file is needed.
 
+The identity you run it as must be listed in SSM
+`/qontinui/ops/acceptance-mailbox-reader-arns` (eu-central-1); `plan` refuses
+any other, because the acceptance mailbox's bucket policy would deny it
+`s3:ListBucket`. `terraform destroy` does not check: run as an unlisted
+identity, it drops the bucket from state and leaves it behind, possibly without
+its expiry or read Deny.
+
 ## Before the teardown apply (one time)
 
 Terraform destroys a resource that has left the config with the arguments in
