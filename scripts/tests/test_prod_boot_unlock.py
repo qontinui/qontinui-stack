@@ -157,6 +157,25 @@ class BootUnlock(unittest.TestCase):
         self.assertEqual([p.name for p in (self.t / "opt").iterdir()], ["marker"])
         self.assertFalse((self.t / "opt.new").exists())
 
+    # ---- web's user files, whose directories the new compose file needs ----------
+    def test_install_makes_private_user_file_directories_and_keeps_their_files(self) -> None:
+        self.generator()
+        web = self.t / "prod/web"
+        self.assert_installed(self.run_it())
+        for d in (web, web / "uploads", web / "shared-files", web / "user_projects"):
+            self.assertEqual(d.stat().st_mode & 0o7777, 0o700, d)
+        uploads = web / "uploads"
+        (uploads / "kept.md").write_text("an upload\n")
+        self.assert_installed(self.run_it())
+        self.assertEqual((uploads / "kept.md").read_text(), "an upload\n")
+
+    def test_no_user_file_directory_leaves_the_installed_tree(self) -> None:
+        self.generator()
+        (self.t / "prod/web").write_text("not a directory\n")
+        r = self.run_it()
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([p.name for p in (self.t / "opt").iterdir()], ["marker"])
+
     # ---- D1: the package ----------------------------------------------------
     def test_a_present_generator_calls_no_apt(self) -> None:
         self.generator()
