@@ -157,6 +157,17 @@
 			default {client_ip}
 		}
 
+		# Next.js holds a proxied body in memory before it knows who is asking, up
+		# to 512 MB of it. Cloudflare's Free and Pro plans stop a visitor at 100 MB;
+		# this is about the same ceiling for a request that reaches the edge another
+		# way (413). Raise it if the zone moves to a plan that allows more. There is no
+		# lower cap for the paths that take no upload: a caller who wants to fill
+		# memory would pick a path that does. What bounds many such requests
+		# together is the service's mem_limit (docker-compose.yml).
+		request_body {
+			max_size 100MiB
+		}
+
 		# The frontend reads CF-Connecting-IP (QONTINUI_TRUSTED_EDGE in
 		# docker-compose.yml), proxies /api/* to web:8000 and hands
 		# X-Forwarded-For on; web, which trusts this network, rate-limits by it. So
