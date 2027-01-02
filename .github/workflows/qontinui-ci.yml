@@ -372,6 +372,14 @@ jobs:
       - name: every recorded case was rehearsed
         working-directory: worlds
         run: python3 tests/rehearsed_count.py "$RUNNER_TEMP/qworld-records"
+      # the image local/prod/scripts/world-profile.sh builds and self-tests on the production host,
+      # built and self-tested the same way here: without this a file the Dockerfile does not copy,
+      # or a test that fails only inside the image, is first seen on that host
+      - name: the profiler task image passes its self-test
+        run: |
+          docker build -q -f worlds/image/Dockerfile --iidfile "$RUNNER_TEMP/qworld-image" worlds
+          docker run --rm --init --network none --user postgres --entrypoint /worlds/image/selftest.sh \
+            "$(cat "$RUNNER_TEMP/qworld-image")"
       - name: stop postgres
         if: always()
         run: docker rm -fv qworld-ci || true
