@@ -98,24 +98,55 @@ containers, so it is only ever fetched, never pulled, checked out or reset.
 Instead each of the three files is exported from `origin/main` into
 `D:/qontinui-root/.deploy/llama-swap/` with a `.pin` sidecar naming the commit.
 The export goes to a staging directory first and replaces the live files only
-when all three succeeded, so a failed export never leaves a half-exported spec:
+when all three succeeded and the ships were carried over. Until that replacement a
+failure leaves the live files as they were; if the replacement itself fails, the
+block says so:
 
 ```bash
 ST=D:/qontinui-root/qontinui-stack
 DEP=D:/qontinui-root/.deploy/llama-swap
 PRD=D:/qontinui-root/qontinui-claude-config/scripts/lib/pinned-read.sh
+FT=D:/qontinui-root/qontinui-finetune
+CORR=D:/qontinui-root/qontinui-finetune/datasets/vga-corrections   # the correction-loop daemon's directory
 REF=refs/remotes/origin/main   # or a commit sha, for a rollback
-git -C "$ST" fetch -q origin
 STAGE="$DEP/.staging"; rm -rf "$STAGE"; mkdir -p "$STAGE"; ok=1
-for f in config.yaml docker-compose.yml README.md; do
+git -C "$ST" fetch -q origin || { echo "fetch FAILED: live files untouched; do not recreate"; ok=0; }
+[ "$ok" = 1 ] && for f in config.yaml docker-compose.yml README.md; do
   bash "$PRD" --root "$ST" cat "$REF" "local/llama-swap/spaceship/$f" --save "$STAGE/$f" \
     || { echo "export of $f FAILED: live files untouched; do not recreate"; ok=0; break; }
 done
+if [ "$ok" = 1 ]; then
+  QONTINUI_VGA_CORRECTIONS_DIR="$CORR" QONTINUI_VGA_MODELS_DIR=D:/qontinui-root/models \
+    python "$FT/scripts/correction_loop_daemon.py" --carry-ship "$STAGE/config.yaml" \
+    || { echo "carrying the ships over FAILED: live files untouched; do not recreate"; ok=0; }
+fi
 [ "$ok" = 1 ] && for f in config.yaml docker-compose.yml README.md; do
-  mv -f "$STAGE/$f" "$DEP/$f" && mv -f "$STAGE/$f.pin" "$DEP/$f.pin"
+  mv -f "$STAGE/$f" "$DEP/$f" && mv -f "$STAGE/$f.pin" "$DEP/$f.pin" \
+    || { echo "moving $f FAILED: the spec is half-exported; do not recreate, export again"; break; }
 done
 rm -rf "$STAGE"
 ```
+
+The `--carry-ship` step keeps a model that the correction-loop daemon shipped on
+this box. A ship moves the alias `qontinui-grounding` in the live `config.yaml`
+only, so a plain export would undo it. The step follows the recorded ships from the
+model that holds the alias in this spec. If none starts there, the spec wins. So a
+spec replaces what was shipped when it gives the alias to a model that no ship in
+force started from. To go back to an earlier model, use `--withdraw-ship`.
+
+The step needs:
+
+- `$FT` at a commit that has `--carry-ship` (qontinui-finetune#28). An older checkout
+  answers `unrecognized arguments`, and the export stops.
+- `CORR` set to the directory the daemon runs with. A directory that does not exist
+  stops the export; where no daemon has ever run, create it. **An existing but wrong
+  one does not stop it:** the step prints `no ship history` and the export undoes the
+  ship. On a box that has shipped a model, do not recreate after that line: correct
+  `CORR` and export again.
+- A `python` that has PyYAML.
+
+What else makes the step fail, and how to take a ship back, is in
+qontinui-finetune's `README.md`, "Exporting the llama-swap config".
 
 Whether the box still runs main's spec (the recheck does not fetch, so fetch
 first, or CURRENT only means "current as of the last fetch"):
@@ -130,9 +161,17 @@ for f in config.yaml docker-compose.yml README.md; do bash "$PRD" recheck "$DEP/
 
 Read `state=` on each `pin-recheck:` line: `CURRENT` means the export matches
 main; `STALE` means main has moved past it; `EDITED` means the exported bytes
-were changed by hand; `UNKNOWN` means nothing was established. After a rollback
+were changed after the export; `UNKNOWN` means nothing was established. After a rollback
 exported from a commit sha, the sidecar names that sha, so the recheck answers
 about the rollback commit, not about main.
+
+`EDITED` on `config.yaml` is normal once the daemon has shipped a model, while it
+evaluates one, and between a withdrawal and the next export. It does not say whether
+main has moved: compare `saved_blob=` with `current_blob=` on that line, and if they
+differ, an export is due. It does not rule out a hand edit either: to find one,
+stage a new one by hand, run `--carry-ship` on it and compare. A ship itself drops the
+comment lines at the top and keeps the entries of models shipped earlier; those are
+not hand edits.
 
 An export takes effect only on a recreate. Run the recreate right after the
 export, never later (a restart between the two would serve a half-applied spec):
@@ -166,8 +205,13 @@ the audited build, so such a PR updates those literals too.
 ## Rollback
 
 The previous spec is the previous commit of this directory: export the three
-files from that commit (`REF=<sha>` in the export block above) and recreate. Two
-older images stay on the box: `qontinui-llama-swap:18a180dcf200` (id
+files from that commit (`REF=<sha>` in the export block above) and recreate. If
+GitHub does not answer and the commit is already there, leave out the `fetch` line.
+
+**This rolls back the spec, not a shipped model:** the export carries the ship over
+the old spec too. To take a ship back, run `--withdraw-ship` first.
+
+Two older images stay on the box: `qontinui-llama-swap:18a180dcf200` (id
 `sha256:8eaef9003df6…`), which the previous spec runs, and
 `qontinui-llama-swap:pre-2026-12-07` (id `sha256:f0bd9fdd4bc0…`). Do not remove
 either tag while a later image is on trial. Confirm the rollback with
