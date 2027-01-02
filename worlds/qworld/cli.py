@@ -14,12 +14,16 @@ Verbs:
 * ``validate-profile``: validate a profile document (exit 1 when it has violations).
 * ``probe``: compile a declaration's probe, self-check it in the declaration's W_proceed world
   (exit 2 on a disagreement) and write the probe document with its prediction sealed.
+* ``check-record``: ask github.com whether it holds what a rehearsal record rests on (exit 0 held,
+  6 refused, 2 no answer). It reads no database.
 
 Exit 2 is a usage or infrastructure error, including any QworldError. No verb takes a password on
 its command line: a DSN comes from an environment variable named by ``--dsn-env`` (default
 ``QWORLD_DSN``), so it never lands on an argv. Without that variable, a verb that needs
 PostgreSQL starts an ephemeral server (docker; ``--image``, default ``$QWORLD_PG_IMAGE`` or the
-pinned image) and removes it when it is done. No verb connects to anything but a marked world.
+pinned image) and removes it when it is done. No verb reads or writes table data outside a marked
+world, except that ``profile --production`` reads production; the server's maintenance database is
+used only to create, check and drop worlds.
 """
 
 from __future__ import annotations

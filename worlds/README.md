@@ -434,9 +434,10 @@ This directory is PUBLIC (AGPL-3.0-or-later with a CLA). The following never go 
   probe result.
   - A profile of production is allowed to exist (see "The boundary ruling" below), but its body
     never goes in any git repository.
-  - Probes run only in worlds. qworld itself connects to nothing but a marked world, except through
-    `profile --production`. A rehearsed file is another matter (see "A rehearsed file is executed
-    code").
+  - Probes run only in worlds. qworld itself reads and writes table data only in a marked world
+    (the server's maintenance database serves to create, check and drop worlds), except that
+    `profile --production` reads production. A rehearsed file is another matter (see "A rehearsed
+    file is executed code").
 - No credential. A DSN travels in an environment variable (`--dsn-env`), and a password reaches
   psql only through `PGPASSWORD` in a child environment, never an argv.
 - Nothing a case needs beyond what coord's public migrations already state.

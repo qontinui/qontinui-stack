@@ -108,6 +108,11 @@ class SkeletonTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=True), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(cli.main(["catalog", "--db", "w_x_qworld"]), 2)
 
+    def test_the_module_docstring_names_every_verb(self) -> None:
+        for verb in cli.VERBS:
+            with self.subTest(verb=verb):
+                self.assertIn(f"* ``{verb}``:", cli.__doc__ or "")
+
     def test_check_record_refuses_what_names_nothing_the_host_could_hold(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "r.json"
