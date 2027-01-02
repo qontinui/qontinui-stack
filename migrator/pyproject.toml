@@ -4,6 +4,8 @@ version = "0.1.0"
 description = "One-shot alembic upgrade head runner for the canonical qontinui DB"
 authors = ["Joshua Spinak <jspinak@gmail.com>"]
 package-mode = false
+# 2.4.0 added solver.min-release-age (poetry.toml). An older Poetry ignores it without a word.
+requires-poetry = ">=2.4"
 
 # Curated subset of qontinui-web/backend deps — only what alembic env.py and
 # the SQLAlchemy model graph need to load. Mirrors the version constraints in
